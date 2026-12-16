@@ -263,9 +263,49 @@ function readChannelStates(s, channels) {
  * （聴感上の発音可否・実効周波数 Hz・実効レベル 0..15・生の period）を記録する。
  * 併せてチップへの書き込みを onWrite で収集する（同じ高さの再トリガー検出に使う）。
  */
+/**
+ * INIT / PLAY の 1 回の呼び出し（call）の実行上限。
+ * @xromdev/nsf の既定は 1 回の call あたり 1000 万サイクル（約 5.6 秒分）で、
+ * PLAY ルーチンが返らない NSF（例: Door Door）では 1 フレームごとに 1000 万サイクル走り、
+ * 抽出が事実上ハングする（GUI サーバーのメインスレッドもブロックされる）。
+ * PLAY は実機と同じく 1 フレーム分（CPU_HZ / playHz）で打ち切り、INIT は長めの初期化
+ * （サンプルの最大は約 15 万サイクル）に対応するため 100 万サイクルまで許す。
+ */
+const INIT_CALL_CYCLES = 1_000_000
+/** PLAY 1 回あたりの実行上限（1 フレーム分の何倍まで許すか）。正常なドライバは 1 フレーム以内に戻る */
+const PLAY_CALL_FRAME_MULTIPLIER = 4
+/** PLAY が上限に達した回数がこれ以上になったら「PLAY が戻らない曲（再生不可）」として中断する */
+const CAPPED_PLAY_ERROR_COUNT = 3
+/** NsfPlayer が call の戻り先として積む擬似リターンアドレス（player.js の SENTINEL と同じ値） */
+const NSF_SENTINEL = 0x5ff5
+
+class FrameLimitedNsfPlayer extends NsfPlayer {
+  constructor(file, options = {}) {
+    super(file, options)
+    // super() 内の INIT は playCallLimit を使わない（initAddress なので INIT_CALL_CYCLES が使われる）
+    this.playCallCycles = Math.max(1, Math.ceil(CPU_HZ / this.info.playHz))
+    this.playCallLimit = this.playCallCycles * PLAY_CALL_FRAME_MULTIPLIER
+    this.cappedPlayCalls = 0
+  }
+
+  call(address, a, x, at) {
+    const isInit = address === this.info.initAddress
+    const prev = this.options.maxCallCycles
+    this.options.maxCallCycles = isInit ? INIT_CALL_CYCLES : this.playCallLimit
+    try {
+      const result = super.call(address, a, x, at)
+      // PLAY が上限で打ち切られた（戻らなかった）回数を数える
+      if (!isInit && this.cpu.pc !== NSF_SENTINEL) this.cappedPlayCalls++
+      return result
+    } finally {
+      this.options.maxCallCycles = prev
+    }
+  }
+}
+
 function traceApuFrames(file, song, maxFrame, channels) {
   const writes = []
-  const player = new NsfPlayer(file, {
+  const player = new FrameLimitedNsfPlayer(file, {
     sampleRate: ANALYSIS_SAMPLE_RATE,
     oversample: 1,
     onWrite: (w) => writes.push(w),
@@ -289,6 +329,14 @@ function traceApuFrames(file, song, maxFrame, channels) {
     const target = Math.ceil((f + 1) * framePeriod) - 1
     const count = Math.max(1, target - player.now)
     player.renderLevels(count, buf)
+
+    // PLAY ルーチンが 1 フレーム内に戻らない曲（例: Door Door）は、実機の割り込みと異なり
+    // エミュレーションが終わらないため、数フレームで諦めてエラーにする（ハング防止）
+    if (player.cappedPlayCalls >= CAPPED_PLAY_ERROR_COUNT) {
+      throw new Error(
+        'この曲は再生できません（ドライバの PLAY ルーチンが 1 フレーム内に戻らないため、抽出を中断しました）。',
+      )
+    }
 
     states[f] = readChannelStates(player.apu.snapshot(), channels)
   }
