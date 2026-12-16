@@ -190,6 +190,62 @@ function renderFileIndex(files) {
     btn.addEventListener('click', () => jumpToFileLetter(letter))
     bar.append(btn)
   }
+  // Z の隣にサイコロボタン（現在表示中のファイルからランダムに 1 件選んで選択する）
+  const dice = document.createElement('button')
+  dice.type = 'button'
+  dice.className = 'file-index-btn file-index-random'
+  dice.disabled = files.length === 0
+  dice.title = files.length
+    ? `表示中のファイル（${files.length} 件）からランダムにタイトルを選ぶ`
+    : '選べるファイルがありません'
+  dice.setAttribute('aria-label', 'ランダムなタイトルを選択')
+  dice.innerHTML =
+    '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">' +
+    '<rect x="2" y="2" width="12" height="12" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.4"/>' +
+    '<circle cx="5.2" cy="5.2" r="1.05" fill="currentColor"/>' +
+    '<circle cx="10.8" cy="5.2" r="1.05" fill="currentColor"/>' +
+    '<circle cx="8" cy="8" r="1.05" fill="currentColor"/>' +
+    '<circle cx="5.2" cy="10.8" r="1.05" fill="currentColor"/>' +
+    '<circle cx="10.8" cy="10.8" r="1.05" fill="currentColor"/>' +
+    '</svg>'
+  dice.addEventListener('click', pickRandomFile)
+  bar.append(dice)
+}
+
+/** サイコロ: 現在の絞り込み結果からランダムに 1 件選んで選択する（直前と同じものは避ける） */
+async function pickRandomFile() {
+  const files = filteredFiles()
+  if (!files.length) return
+  let candidates = files
+  if (ui.selectedPath && files.length > 1) {
+    const others = files.filter((f) => f.path !== ui.selectedPath)
+    if (others.length) candidates = others
+  }
+  const pick = candidates[Math.floor(Math.random() * candidates.length)]
+  // お気に入りタブを開いているときは「すべての曲」に切り替える（ファイル一覧クリックと同じ）
+  if (ui.tab === 'favorites') {
+    ui.tab = 'all'
+    updateTabs()
+  }
+  const promise = selectNsf(pick.path)
+  // selectNsf が一覧を作り直すので、新しいサイコロボタンをフラッシュさせる
+  const dice = $('file-index').querySelector('.file-index-random')
+  if (dice) {
+    dice.classList.add('flash')
+    setTimeout(() => dice.classList.remove('flash'), 350)
+  }
+  const ok = await promise
+  if (!ok) return
+  // 選んだファイルが一覧の見えない位置なら中央付近へスクロールする
+  const list = $('file-list')
+  const item = [...list.children].find((li) => li.querySelector('.list-item')?.title === pick.path)
+  if (item) {
+    const listRect = list.getBoundingClientRect()
+    const itemRect = item.getBoundingClientRect()
+    if (itemRect.top < listRect.top || itemRect.bottom > listRect.bottom) {
+      list.scrollTop += itemRect.top - listRect.top - (listRect.height - itemRect.height) / 2
+    }
+  }
 }
 
 /** ABC インデックス: 指定の文字で始まる最初のファイルまで一覧をスクロールする */

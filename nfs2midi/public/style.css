@@ -420,6 +420,17 @@ input[type='checkbox'] {
   cursor: default;
 }
 
+/* サイコロ（ランダム選択）ボタン: SVG アイコンを中央に置く */
+.file-index-random {
+  display: grid;
+  place-items: center;
+}
+
+.file-index-random svg {
+  display: block;
+  pointer-events: none;
+}
+
 .list {
   list-style: none;
   margin: 0;

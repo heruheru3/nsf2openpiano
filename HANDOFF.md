@@ -226,9 +226,21 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
     - 326 ファイルのチューニング推定（15 秒）: |offset| >= 0.15 半音は 35 ファイル（Back to the Future +0.375、Last Armageddon +0.355、Time Twist -0.352、Banana -0.343、Niji no Silk Road +0.336、Seirei Gari +0.314、Ys II +0.309、Nekketsu Kakutou Densetsu -0.305 など）。`largeOffset`（>= 0.25 半音）の曲だけ最頻値補正を適用
     - GUI サーバー再起動（PID 25760、MCP 子 PID 49792、`--dir Z:\Music\nsf_all`）。`/api/play` Ys II 曲1 loop:true → ok, notes=14300, durationSeconds=641.6, loop={periodSeconds:63.997, loopStartSeconds:0, matchRate:0.9845, repeats:10, loopNotes:1448}, tempo=112.5 BPM, bass=triangle, delay.removedNotes=0, warnings 60 件（「The hands do not play 60 notes ...」= 1 フレームの低音や高速アルペジオで OpenPiano の手が届かない音。音声には含まれる）。プレイヤーのタイトルは「Ys 2 - Song 1」
   - README 更新（マスターピッチの推定と音名の補正、制限・注意点）
+- **今回の変更: ファイル一覧の ABC インデックスにサイコロ（ランダム選択）ボタンを追加**（`public/app.js` / `public/index.html` / `public/style.css`、サーバー側変更なし）
+  - 要望: 「ファイル一覧のA-ZフィルタのZの隣に、サイコロアイコンでランダムなタイトルの選択を入れて」
+  - `renderFileIndex(files)`: 27 個の文字ボタン（`#` A-Z）の後（Z の隣）に `.file-index-random` ボタンを追加。5 の目サイコロのインライン SVG（12×12、`currentColor`）。`disabled = files.length === 0`、title「表示中のファイル（N 件）からランダムにタイトルを選ぶ」、aria-label「ランダムなタイトルを選択」
+  - `pickRandomFile()`: `filteredFiles()`（現在の検索絞り込み結果。未検索なら全件）からランダムに 1 件選ぶ。選択中のファイル（`ui.selectedPath`）は 2 件以上あるとき除外。お気に入りタブを開いていれば「すべての曲」へ切り替えて `selectNsf(pick.path)`（ファイル一覧クリックと同じ。曲の再生はしない）。`selectNsf` 後、選んだ項目が見えない位置なら一覧を中央付近へスクロール。サイコロボタンは `.flash` で一瞬ハイライト（`selectNsf` が一覧を作り直すので新しいボタンに付け直す）
+  - CSS: `.file-index-random { display: grid; place-items: center }`、`.file-index-random svg { display: block; pointer-events: none }`。300px 幅のファイルパネルでも 28 個（27 + サイコロ）が 2 段（14 + 14）に収まる
+  - 検証（新規タブ→テスト後閉じる、コンソールエラーなし）:
+    - ボタン 28 個、文字列 `#ABCDEFGHIJKLMNOPQRSTUVWXYZ`、サイコロは Z の右隣（Z x=205 / サイコロ x=223、同じ行 y=319）、2 段（offsetTop 297, 319）、横はみ出しなし（idxWidth 307、overflowX -15）
+    - 1577 件で 4 回クリック → Rackets & Rivals → Pinball Quest → Romance of the Three Kingdoms II → Double Dragon III と毎回変わり、一覧が選んだ項目へスクロール（itemVisible true）、`#nsf-info` も更新
+    - 検索「dragon quest」→「5 / 1577 件」・サイコロ title「表示中のファイル（5 件）から…」・クリックで Dragon Warrior [Dragon Quest] を選択（検索は維持）。0 件「zzzznotfound」→ サイコロ disabled・title「選べるファイルがありません」。× でクリアすると全 1577 件に戻る
+    - お気に入りタブでサイコロ → 「すべての曲」タブに切り替わり Rollergames を選択
+  - README 更新（ABC インデックスの項にサイコロボタンの説明を追加）
+  - 補足: ブラウザ確認の初回、GUI サーバー（PID 25760）が `/api/state` に応答しなくなっていた（タイムアウト・CPU 消費大・stderr なし）ため、MCP 子プロセスと一緒に停止して再起動（PID 43972）。ブラウザ確認は再起動後に実施
 
 ## 【未完了のタスク（次に実行するステップ）】
-- **ユーザーに GUI タブをリロードして Ys II 曲1 の音名補正を確認してもらう**（GUI サーバー再起動済み PID 25760、`--dir Z:\Music\nsf_all` で起動。OpenPiano のロード曲は Ys II 曲1。8〜11 秒 Ch1 が G#3, A#3, B3, D4, F4, F#4, G#4… になり、曲2・曲3 は変化なし。Zelda 曲1・Pooyan 曲3 の分割もそのまま）
+- **ユーザーに GUI タブをリロードしてサイコロボタンを確認してもらう**（GUI サーバー再起動済み PID 43972、`--dir Z:\Music\nsf_all` で起動。OpenPiano のロード曲は Ys II 曲1。Ys II 曲1 の音名補正はユーザー確認済み「完璧に直ってる」）
 - マスターピッチ補正の既知の制限: 補正（音符内の最頻値による音名確定）は |offset| >= 25 セントかつ集中度 0.5 以上の曲に限定。25 セント未満の曲はノートオン時の 1 点のままなので、同様のアタック上ずりがあっても補正されない（326 ファイルでは Ys II 14 音と Obocchama-kun 1 音だけが変化）。チューニング推定は曲の開始 15〜240 秒の音程分布から行う。Ys II 曲1 の OpenPiano 送信時は 1 フレームの低音・高速アルペジオにより warnings 60 件（音は鳴る）
 - 同音再アタック分割の既知の制限: 条件は「再トリガー書き込み + 音量上昇（+1 でも）」「同じ period + 周波数下位レジスタ書き込み + 音量 +4 以上（ノートオン直後 4 フレーム以内は除外）」「同じ period + 音量 +6 以上」。音量エンベロープだけで +1〜+3 の上げ幅かつ書き込みなしの再アタックは 1 音のまま残る。326 ファイルでは 60 ファイル +519 音（減少 0）の変化。全曲での見た目の確認は未実施
 - ディレイ除去の既知の制限: 同音程・同程度の長さ・1 フレーム以上の重なり・4 音以上連続・2 音程以上という条件の自動判定。オクターブ違いのディレイ、遅延 30 フレーム（0.5 秒）超、3 音以下のディレイは対象外。意図的な 2ch ユニゾンや同じ伴奏パターンを 2ch でずらす曲は誤って除去される可能性があるため、その場合は GUI のチェックを OFF か `--no-remove-delay` にする。d=1〜3 フレーム（17〜50ms）の短い重複（Wai Wai World, Zunou Senkan Galg, Gemfire 等）も除去対象になる
@@ -323,9 +335,10 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
 - サンプル NSF ディレクトリは `nfs2midi/nsffile_sample/`（326 ファイル）
 - **起動中のプロセス**:
   - OpenPiano dev サーバー: http://127.0.0.1:5173/（PID 36336、vite）
-  - GUI サーバー: http://127.0.0.1:5180/（PID 25760、`node gui-server.mjs --dir Z:\Music\nsf_all`、stdout/stderr は `%TEMP%\gui-server.out.log` / `.err.log`）
-  - GUI サーバーが起動した OpenPiano MCP サーバー（stdio 子プロセス、PID 49792、WS ブリッジ 4177）
+  - GUI サーバー: http://127.0.0.1:5180/（PID 43972、`node gui-server.mjs --dir Z:\Music\nsf_all`、stdout/stderr は `%TEMP%\gui-server.out.log` / `.err.log`）
+  - GUI サーバーが起動した OpenPiano MCP サーバー（stdio 子プロセス、PID 50928、WS ブリッジ 4177）
   - ブラウザに GUI タブと OpenPiano タブが開いている（MCP 再起動後は GUI タブのリロードが必要な場合がある）
+  - GUI サーバーが `/api/state` に応答しなくなることがある（MCP 再接続待ちと思われる）。その場合は GUI サーバーと MCP 子プロセスを止めて `node gui-server.mjs --dir Z:\Music\nsf_all` で再起動する（引数なしだと既定の `nsffile_sample` に戻るので注意）
 - **ユーザー設定**: `settings.json` は現在 `{"masterVolume":0.8,"bassVolume":0.7,"otherVolume":0.7,"durationScale":0.5,"lengthThreshold":1,"pianoExpression":true,"pianoDynamic":"mf","sustainPedal":true,"pedalStyle":"dry","removeDelay":true}`（removeDelay は今回追加。ユーザーが GUI で変更した他の値は触らないこと）
 - ループ検出・連結の実装メモ:
   - `detectLoopFromNotes(notes, playHz, maxFrame, options)`: 既定 `checkSeconds=30`、`minMatchRate=0.98`、`minTailGroups=16`、`minPeriodSeconds=1`、`minPeriodEvents=4`
