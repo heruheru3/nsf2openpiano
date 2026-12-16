@@ -238,9 +238,17 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
     - お気に入りタブでサイコロ → 「すべての曲」タブに切り替わり Rollergames を選択
   - README 更新（ABC インデックスの項にサイコロボタンの説明を追加）
   - 補足: ブラウザ確認の初回、GUI サーバー（PID 25760）が `/api/state` に応答しなくなっていた（タイムアウト・CPU 消費大・stderr なし）ため、MCP 子プロセスと一緒に停止して再起動（PID 43972）。ブラウザ確認は再起動後に実施
+- **今回の変更: GUI サーバーが応答しなくなる問題の対策（MCP 接続タイムアウト）**（`src/openpiano-mcp.mjs`）
+  - 症状: ユーザー報告「http://127.0.0.1:5180/ が応答無いぞ」。GUI サーバー（PID 43972）が静的ファイル（`/style.css`）も `/api/state` も返さず、CPU を消費（372 秒）・stderr なし。Z ドライブは正常（readdir 1577 件 113ms）。再起動で復旧。同様の停止は PID 25760 でも起きており今回で 2 回目
+  - 原因（推定）: `connectOpenPiano`（`src/openpiano-mcp.mjs`）の `client.connect(transport)` にタイムアウトがなく、MCP 子プロセスの起動・initialize がハングすると `ensureMcp()` の `mcpConnecting` が永遠に pending になり、`/api/state` などの MCP 呼び出しがすべて待ち続ける。ブラウザの 900ms ポーリングでリクエストが積み重なり、サーバーが応答しなくなる
+  - 対策: `withTimeout(promise, ms, label)` ヘルパーと `DEFAULT_CONNECT_TIMEOUT_MS = 10000` を追加。`connectOpenPiano` の HTTP / stdio 両モードの `client.connect` を 10 秒でタイムアウトさせ、タイムアウト時は `transport.close()` で起動途中の子プロセスを止めてエラーを投げる（`options.timeoutMs` で変更可）。GUI サーバーの `ensureMcp()` は失敗時に `mcpConnecting = null` に戻るので、次のリクエストで再接続を再試行する
+  - 検証:
+    - 新コードで GUI サーバー再起動（PID 64852、MCP 子 PID 67000、`--dir Z:\Music\nsf_all`）。`/style.css` 28ms、`/app.js` 4ms、`/api/nsf` 2ms、`/api/state` 49ms
+    - MCP 子プロセスを kill する復旧テスト: t+1s に `/api/state` が 512ms で応答（`connected:false`）、t+2s に新しい子プロセスで `connected:true`・`player: Commando - Song 3` に自動復旧（state 27ms）。並行して `/style.css` 3ms。固まらず復旧することを確認
+    - テスト後、ユーザーは「Commando - Song 3」を再生したまま（OpenPiano タブは WS ブリッジ 4177 に自動再接続）
 
 ## 【未完了のタスク（次に実行するステップ）】
-- **ユーザーに GUI タブをリロードしてサイコロボタンを確認してもらう**（GUI サーバー再起動済み PID 43972、`--dir Z:\Music\nsf_all` で起動。OpenPiano のロード曲は Ys II 曲1。Ys II 曲1 の音名補正はユーザー確認済み「完璧に直ってる」）
+- **ユーザーに GUI タブをリロードして確認してもらう**（GUI サーバー再起動済み PID 64852、`--dir Z:\Music\nsf_all` で起動。サイコロボタン（Z の隣）と、GUI サーバーの応答不能対策を確認。ユーザーは「Commando - Song 3」を再生中。Ys II 曲1 の音名補正はユーザー確認済み「完璧に直ってる」）
 - マスターピッチ補正の既知の制限: 補正（音符内の最頻値による音名確定）は |offset| >= 25 セントかつ集中度 0.5 以上の曲に限定。25 セント未満の曲はノートオン時の 1 点のままなので、同様のアタック上ずりがあっても補正されない（326 ファイルでは Ys II 14 音と Obocchama-kun 1 音だけが変化）。チューニング推定は曲の開始 15〜240 秒の音程分布から行う。Ys II 曲1 の OpenPiano 送信時は 1 フレームの低音・高速アルペジオにより warnings 60 件（音は鳴る）
 - 同音再アタック分割の既知の制限: 条件は「再トリガー書き込み + 音量上昇（+1 でも）」「同じ period + 周波数下位レジスタ書き込み + 音量 +4 以上（ノートオン直後 4 フレーム以内は除外）」「同じ period + 音量 +6 以上」。音量エンベロープだけで +1〜+3 の上げ幅かつ書き込みなしの再アタックは 1 音のまま残る。326 ファイルでは 60 ファイル +519 音（減少 0）の変化。全曲での見た目の確認は未実施
 - ディレイ除去の既知の制限: 同音程・同程度の長さ・1 フレーム以上の重なり・4 音以上連続・2 音程以上という条件の自動判定。オクターブ違いのディレイ、遅延 30 フレーム（0.5 秒）超、3 音以下のディレイは対象外。意図的な 2ch ユニゾンや同じ伴奏パターンを 2ch でずらす曲は誤って除去される可能性があるため、その場合は GUI のチェックを OFF か `--no-remove-delay` にする。d=1〜3 フレーム（17〜50ms）の短い重複（Wai Wai World, Zunou Senkan Galg, Gemfire 等）も除去対象になる
@@ -335,10 +343,10 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
 - サンプル NSF ディレクトリは `nfs2midi/nsffile_sample/`（326 ファイル）
 - **起動中のプロセス**:
   - OpenPiano dev サーバー: http://127.0.0.1:5173/（PID 36336、vite）
-  - GUI サーバー: http://127.0.0.1:5180/（PID 43972、`node gui-server.mjs --dir Z:\Music\nsf_all`、stdout/stderr は `%TEMP%\gui-server.out.log` / `.err.log`）
-  - GUI サーバーが起動した OpenPiano MCP サーバー（stdio 子プロセス、PID 50928、WS ブリッジ 4177）
+  - GUI サーバー: http://127.0.0.1:5180/（PID 64852、`node gui-server.mjs --dir Z:\Music\nsf_all`、stdout/stderr は `%TEMP%\gui-server.out.log` / `.err.log`）
+  - GUI サーバーが起動した OpenPiano MCP サーバー（stdio 子プロセス、PID 67000、WS ブリッジ 4177）
   - ブラウザに GUI タブと OpenPiano タブが開いている（MCP 再起動後は GUI タブのリロードが必要な場合がある）
-  - GUI サーバーが `/api/state` に応答しなくなることがある（MCP 再接続待ちと思われる）。その場合は GUI サーバーと MCP 子プロセスを止めて `node gui-server.mjs --dir Z:\Music\nsf_all` で再起動する（引数なしだと既定の `nsffile_sample` に戻るので注意）
+  - GUI サーバーが `/api/state` に応答しなくなることがあった（MCP 接続のハングが原因と推定。`src/openpiano-mcp.mjs` の `client.connect` に 10 秒のタイムアウトを追加済み）。それでも応答しない場合は GUI サーバーと MCP 子プロセスを止めて `node gui-server.mjs --dir Z:\Music\nsf_all` で再起動する（引数なしだと既定の `nsffile_sample` に戻るので注意）
 - **ユーザー設定**: `settings.json` は現在 `{"masterVolume":0.8,"bassVolume":0.7,"otherVolume":0.7,"durationScale":0.5,"lengthThreshold":1,"pianoExpression":true,"pianoDynamic":"mf","sustainPedal":true,"pedalStyle":"dry","removeDelay":true}`（removeDelay は今回追加。ユーザーが GUI で変更した他の値は触らないこと）
 - ループ検出・連結の実装メモ:
   - `detectLoopFromNotes(notes, playHz, maxFrame, options)`: 既定 `checkSeconds=30`、`minMatchRate=0.98`、`minTailGroups=16`、`minPeriodSeconds=1`、`minPeriodEvents=4`

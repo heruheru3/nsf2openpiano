@@ -13,6 +13,19 @@ import { ROOT_DIR } from './lib/args.mjs'
 
 export const DEFAULT_OPENPIANO_DIR = resolve(ROOT_DIR, '..', 'openpiano')
 const CLIENT_INFO = { name: 'nfs2openpiano', version: '0.1.0' }
+/** MCP サーバーへの接続（initialize 完了まで）の待ち時間の既定値（ミリ秒） */
+const DEFAULT_CONNECT_TIMEOUT_MS = 10000
+
+/** Promise にタイムアウトを付ける（タイムアウト時は reject。元の Promise はそのまま） */
+function withTimeout(promise, ms, label) {
+  let timer = null
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} がタイムアウトしました（${ms}ms）`)), ms)
+  })
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
+}
 
 /** callTool の結果から structuredContent、なければ JSON テキストを取り出す */
 export function unwrapToolResult(result) {
@@ -57,13 +70,22 @@ function makeHandle(client, transport, mode, getStderr) {
  */
 export async function connectOpenPiano(options = {}) {
   const client = new Client(CLIENT_INFO)
+  const timeoutMs =
+    Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : DEFAULT_CONNECT_TIMEOUT_MS
 
   if (options.httpUrl) {
     const url = String(options.httpUrl)
     const transport = new StreamableHTTPClientTransport(new URL(url))
     try {
-      await client.connect(transport)
+      await withTimeout(client.connect(transport), timeoutMs, `OpenPiano MCP HTTP サーバー (${url}) への接続`)
     } catch (err) {
+      try {
+        transport.close().catch(() => {})
+      } catch {
+        // 無視
+      }
       throw new Error(
         `OpenPiano MCP HTTP サーバー (${url}) に接続できません: ${err instanceof Error ? err.message : err}\n` +
           '先に OpenPiano リポジトリで `pnpm mcp:http` を起動してください。',
@@ -102,8 +124,17 @@ export async function connectOpenPiano(options = {}) {
   })
 
   try {
-    await client.connect(transport)
+    // 子プロセス（tsx の起動を含む）が initialize に応答しない場合に備えてタイムアウトを設ける。
+    // これがないと ensureMcp() の Promise が永遠に pending になり、GUI サーバーの API が
+    // すべて MCP 待ちで応答しなくなる（GUI サーバーが固まる）。
+    await withTimeout(client.connect(transport), timeoutMs, 'OpenPiano MCP サーバーの起動')
   } catch (err) {
+    // タイムアウト・失敗時に起動途中の子プロセスを止める（await しない）
+    try {
+      transport.close().catch(() => {})
+    } catch {
+      // 無視
+    }
     throw new Error(
       `OpenPiano MCP サーバーの起動に失敗しました: ${err instanceof Error ? err.message : err}\n${stderrText}`,
     )
