@@ -1,7 +1,7 @@
 # HANDOFF
 
 ## 【最終ゴール】
-NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を抽出し、MCP で接続した OpenPiano に送って再生する中間アプリを動かす。ループ曲は自動検出して流しっぱなし再生できるようにする。NSF 一覧→NSF 選択→曲選択→再生を行う GUI アプリを提供する。
+NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を抽出し、MCP で接続した OpenPiano に送って再生する中間アプリを動かす。ループ曲は自動検出して流しっぱなし再生できるようにする。NSF 一覧→NSF 選択→曲選択→再生を行う GUI アプリを提供する。矩形波2chで同じ旋律を遅らせて重ねるディレイ（エコー）は遅れて鳴る側の音符を自動除去して演奏しやすくする。
 
 ## 【完了したこと】
 - `openpiano/` に qiao/openpiano を配置・セットアップ済み
@@ -150,8 +150,45 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
   - README 更新（ピアノ表現 ON 時の音量スライダー無効化・倍率なし）
   - 注意: ピアノ表現 ON では音量倍率が掛からなくなったため、以前の 0.7×0.7 倍より約 2 倍大きくなる（mf の平均 68/127 ≈ 0.54、最大 0.79）。音量を下げたい場合は「強弱」を `p`〜`mp` に下げるか、ピアノ表現をオフにしてスライダーを使う
   - 検証: DQ1 song1 15 秒で OFF = velocity 0.37/0.415/0.42（最小/平均/最大、従来の 0.7×0.7 倍）、ON = 0.26/0.537/0.79（倍率なし・mf）。ブラウザ（新規タブ）でピアノ表現 ON のとき 3 スライダーが `disabled`・ラベル `.disabled`・opacity 0.4、音の長さとしきい値は有効のまま。`/api/expression` で一時的に OFF にするとスライダーが有効（opacity 1）に戻り、ON に戻すと再びグレーアウトすることを確認（設定は ON に戻済み）。コンソールエラーなし。テストタブは閉じた
+- **今回の変更: 矩形波2chのディレイ（遅延重複）音符を自動除去**（コミット `ccdc3b4`）
+  - 背景: ユーザー要望「矩形波2chを使い、一つの旋律を微妙にずらしてディレイを出している曲がある。この曲は OpenPiano で上手く弾けない。このような音楽の場合はディレイチャンネルを消して演奏に変換して欲しい」。具体例として The Legend of Zelda 曲1、SD Gundam - Gachapon Senshi 3 曲20 が挙げられた
+  - 実データ分析:
+    - Zelda 曲1: pulse2 の冒頭旋律（A#4 F4 A#4 G#4 F#4 G#4 A#4 F#4 A#4 A4 G4 A4 の 12 音）を pulse1 が 5 フレーム（0.0833s）遅れて同じ音量でなぞる。pulse1 の残りの音（640f 以降の F3/A#2 などの低音パート）はディレイではないので残す必要がある → チャンネル丸ごとではなく **ディレイになっている音符（フレーズ）だけを除去**する方式にした
+    - SD Gundam 3 曲20: pulse1 の旋律を pulse2 が 5 フレーム遅れ・小さめの音量でなぞる（曲の冒頭フレーズとループ後半の合計 114 音/30s）。その後 pulse2 は別パートに戻る
+  - 実装（`src/extract.mjs`）:
+    - `DELAY_DEFAULTS = { maxDelayFrames: 30, minRun: 4, durationTolerance: 2, minOverlapFrames: 1, minDistinctPitches: 2 }`、`DELAY_PAIRS = [['pulse1','pulse2'], ['vrc6_pulse1','vrc6_pulse2'], ['mmc5_pulse1','mmc5_pulse2']]`
+    - `detectDelayNotes(notes, options)` / `removeDelayNotes(notes, options)`: 各ペアの両方向（A→B, B→A）を調べ、遅延 d=1..30f ごとに「dst の音符 b が src の音符 a と同音程・`b.startFrame === a.startFrame + d`・長さの差 ±2f 以内・重なり（`min(a.endFrame,b.endFrame) - b.startFrame >= 1f`）」を判定。dst の音符列でこれが連続するランを求め、`minRun` 音以上かつユニーク音程 `minDistinctPitches` 種類以上のランだけを有効とする。有効ランの音符数が最大の d を採用（同数なら小さい d）。有効ランに含まれる dst 音符だけを除去
+    - 交互奏法（FF1 プレリュード等のアルペジオ受け渡し）は重なり条件で除外。同音連打だけの偶然一致（Nantettatte!! Baseball '91 の C5×4）は 2 音程条件で除外
+    - `extractNsfNotes(file, options)` に `options.removeDelay`（既定 true）と `options.delayOptions` を追加。`detectNotesFromApu` の直後・`detectBassPart` / `estimateTempo` の前に除去を適用（統計・ベース・テンポ・ループ検出すべて除去後の音符で計算される）。戻り値と `stats.delay` に `{ enabled, detectedNotes, removedNotes, segments: [{ source, target, delayFrames, delaySeconds, fromFrame, toFrame, fromSeconds, toSeconds, notes, distinctPitches }] }` を追加。旧 `options.writes` は従来どおり無視
+    - `src/loop-detect.mjs`: `detectNsfLoop` が `options.removeDelay` / `options.delayOptions` を `extractNsfNotes` に渡すように変更（`recalculateStats` は baseStats の delay を引き継ぐ）
+  - CLI（`nsf2openpiano.mjs`）: `--no-remove-delay` を追加（既定は除去する）。抽出表示に「ディレイ除去: 有効 — 矩形波2 → 矩形波1（遅延 5f = 0.083s、12 音・1 区間） の遅延音符を除去（検出 646 音 → 634 音）」等を追加。`--json` に `delay` を追加。ヘルプ更新
+  - GUI サーバー（`gui-server.mjs`）:
+    - settings に `removeDelay`（既定 true、`--no-remove-delay` で起動時のみ false）を追加。`POST /api/delay { removeDelay: boolean }` を追加（`handleDelay`、バリデーションあり、settings.json に保存）
+    - `buildScore` の引数に `removeDelay` を追加し、`detectNsfLoop` / `extractNsfNotes` へ渡す。`result.delay` を返す。`playback.delay` に `{ enabled, removedNotes, detectedNotes, segments（sourceLabel/targetLabel 付き）}` を保存し、`/api/play` の戻り値・`/api/state.playback.delay` に含める
+    - 起動ログと `--help` にディレイ除去を追加
+  - GUI UI（`public/index.html` / `public/app.js`）:
+    - 再生パネルのオプションにチェック `#remove-delay-check`「矩形波2chのディレイ（遅延重複）を除去」（既定 ON）を追加
+    - 状態カードに「ディレイ除去」行 `#st-delay` を追加。`delaySummary(dl)` で「63 音を除去 — 矩形波1 → 矩形波2（遅延 5f = 0.083s、63 音・1 区間）」形式に表示（再生完了メッセージにも同内容を追加）
+    - `applyDelayControls()` / `setRemoveDelay(value)`: 変更時に `POST /api/delay` → `POST /api/reapply` で再生中の曲へ即時適用。`applyState` で `settings.removeDelay` を同期
+  - README 更新（GUI のチェック、オプション表、抽出の仕組み「ディレイ（エコー）音符の除去」、制限・注意点）
+  - 検証:
+    - Zelda 曲1 30 秒: OFF 223 音 → ON 211 音（pulse2→pulse1, d=5f=0.0833s, 12 音・1 区間 0.083s〜10.533s）。消えたのは pulse1 の冒頭ディレイ 12 音（pulse1@5 A#4 / @105 F4 / @145 A#4 / @165 G#4 / @175 F#4 / @185 G#4 / @325 A#4 / @425 F#4 / @465 A#4 / @485 A4 / @495 G4 / @505 A4）だけ。pulse1 の後半低音パート（640f 以降）と pulse2 の原旋律は残る。テンポ confidence 0.81→0.91
+    - SD Gundam 3 曲20 30 秒: OFF 513 音 → ON 399 音（pulse1→pulse2, d=5f, 114 音・2 区間 [0.1〜10.6s, 21.4〜29.9s]）。テンポ confidence 0.51→0.78
+    - ループ検出（120 秒プローブ）: Zelda 曲1 = 周期 79.997s / イントロ 0 / 一致率 100% / 632 音/周 × 10 周 = 6320 音（ON。OFF は 646 音/周）。SD Gundam 3 曲20 = 周期 21.332s / イントロ 0.017s / 100% / 294 音/周 × 10 = 2940 音（ON。OFF は 359 音/周）。どちらも ON/OFF で周期は同じ
+    - 回帰: Dragon Warrior（DQ1）song1 15 秒は ON 93 音（除去 0）で OFF と notes が完全一致。構文チェック（extract.mjs / loop-detect.mjs / gui-server.mjs / nsf2openpiano.mjs / app.js）すべて OK
+    - CLI dry-run: Zelda 曲1 30s = 211 音（矩形波1 76 / 矩形波2 35 / 三角波 100）、`--no-remove-delay` = 223 音（88/35/100）、SD Gundam 3 曲20 30s = 399 音（181/61/157）、Zelda 曲1 `--loop --dry-run` = 6320 音・「ディレイ除去: 検出 646 音 → 634 音」
+    - GUI サーバー再起動（PID 57224、`node gui-server.mjs --dir Z:\Music\nsf_all`）。`/api/state.settings` に removeDelay:true、`/api/delay` の不正値（文字列・未指定）はエラー、false→true で settings.json に保存（既存のユーザー設定値は不変、removeDelay:true が追記）
+    - `/api/play` Zelda 曲1 loop:true → ok, notes=6100, durationSeconds=801.5, loop={periodSeconds:79.997, repeats:10, loopNotes:632}, delay.removedNotes=12, warnings 0。SD Gundam 3 曲20 loop:true → ok, notes=2940, durationSeconds=214.7, loop={periodSeconds:21.332, repeats:10, loopNotes:294}, delay.removedNotes=63
+    - `/api/reapply`（SD Gundam 3 曲20 で確認）: removeDelay false→ notes=3570・delay.removedNotes=0、true→ notes=2940・delay.removedNotes=63。設定は true に戻済み
+    - ブラウザ（新規タブ→テスト後閉じる）: チェック ON、ラベル表示、状態カード「ディレイ除去: 63 音を除去 — 矩形波1 → 矩形波2（遅延 5f = 0.083s、63 音・1 区間）」、UI から OFF→「オフ」・「ディレイ除去を無効に設定しました。再生中の曲に適用しました。」、ON→「63 音を除去 — …」・「…有効に設定しました。再生中の曲に適用しました。」、コンソールエラーなし、再生パネルのレイアウト崩れなし（横はみ出しなし）
+    - サンプル 326 ファイル（nsffile_sample）の開始曲 15 秒スキャン（最終条件）: ヒット 14 ファイル・エラー 0・18.6 秒。内訳: Bonks Adventure JP（d=16, 4 音）/ Final Fantasy III 曲1（d=10, 6 音）/ Gemfire (Royal Blood)（d=3, 130 音）/ Gyruss FDS（d=3, 5 音）/ Hi no Tori Houou-hen（d=6, 24 音）/ Namco Classic II（d=6, 38 音）/ Nekketsu Kakutou Densetsu 曲33（d=9, 10 音）/ SD Gundam Gaiden（d=5, 16 音）/ STED（d=12, 12 音）/ Shanghai（d=4, 20 音）/ Wai Wai World（d=1, 10 音）/ Warpman（d=5, 8 音）/ What's Michael FDS（d=3, 16 音）/ Zunou Senkan Galg（d=2, 37 音）
+    - **Z:\Music\nsf_all 全体（1577 ファイル）のスキャンは 17 分以上完了せず中断**（タイムアウト付きの抽出が未実装で、極端に重い NSF がある模様）。Z 側は Zelda 曲1 と SD Gundam 3 曲20 の個別検証のみ
 
 ## 【未完了のタスク（次に実行するステップ）】
+- **ユーザーに GUI タブをリロードしてディレイ除去を確認してもらう**（GUI サーバー再起動済み PID 57224、`--dir Z:\Music\nsf_all` で起動。チェック「矩形波2chのディレイ（遅延重複）を除去」と状態カード「ディレイ除去」が新しい UI。検証で Zelda 曲1・SD Gundam 3 曲20 を送信したため、OpenPiano のロード曲は SD Gundam Gachapon Senshi 3 - Song 20（一時停止中）になっている。再起動前は「Nekketsu Koukou Sakkaahen - Song 5」がロードされていた）
+- ディレイ除去の既知の制限: 同音程・同程度の長さ・1 フレーム以上の重なり・4 音以上連続・2 音程以上という条件の自動判定。オクターブ違いのディレイ、遅延 30 フレーム（0.5 秒）超、3 音以下のディレイは対象外。意図的な 2ch ユニゾンや同じ伴奏パターンを 2ch でずらす曲は誤って除去される可能性があるため、その場合は GUI のチェックを OFF か `--no-remove-delay` にする。d=1〜3 フレーム（17〜50ms）の短い重複（Wai Wai World, Zunou Senkan Galg, Gemfire 等）も除去対象になる
+- Z:\Music\nsf_all 全体（1577 ファイル）のディレイ検出スキャンは 17 分以上完了せず中断した。全曲での誤検出分布を確認したい場合は、ファイルごとに時間制限（例: 一部の重い NSF をスキップ）を付けて再実行する
+- **今回の変更: マスター音量のピアノ表現適用・ファイル一覧の検索＋ABC インデックス・読込ボタンのフォルダ選択**（最新コミットに含む）
 - **今回の変更: マスター音量のピアノ表現適用・ファイル一覧の検索＋ABC インデックス・読込ボタンのフォルダ選択**（最新コミットに含む）
   1. **マスター音量だけはピアノ表現（自動強弱）にも掛かるように変更**
      - `src/piano-expression.mjs` の `applyPianoExpression` に `masterVolume` オプション（0..1、既定 1）を追加。
@@ -242,10 +279,10 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
 - サンプル NSF ディレクトリは `nfs2midi/nsffile_sample/`（326 ファイル）
 - **起動中のプロセス**:
   - OpenPiano dev サーバー: http://127.0.0.1:5173/（PID 36336、vite）
-  - GUI サーバー: http://127.0.0.1:5180/（PID 24748、`node gui-server.mjs`、stdout/stderr は `%TEMP%\gui-server.out.log` / `.err.log`）
-  - GUI サーバーが起動した OpenPiano MCP サーバー（stdio 子プロセス、PID 41692、WS ブリッジ 4177）
+  - GUI サーバー: http://127.0.0.1:5180/（PID 57224、`node gui-server.mjs --dir Z:\Music\nsf_all`、stdout/stderr は `%TEMP%\gui-server.out.log` / `.err.log`）
+  - GUI サーバーが起動した OpenPiano MCP サーバー（stdio 子プロセス、PID 67532、WS ブリッジ 4177）
   - ブラウザに GUI タブと OpenPiano タブが開いている（MCP 再起動後は GUI タブのリロードが必要な場合がある）
-- **ユーザー設定**: `settings.json` は現在 `{"masterVolume":1,"bassVolume":0.7,"otherVolume":0.7,"durationScale":0.5,"lengthThreshold":1,"pianoExpression":true,"pianoDynamic":"mp","sustainPedal":true,"pedalStyle":"dry"}`（ユーザーが GUI で変更した値。触らないこと）
+- **ユーザー設定**: `settings.json` は現在 `{"masterVolume":0.8,"bassVolume":0.7,"otherVolume":0.7,"durationScale":0.5,"lengthThreshold":1,"pianoExpression":true,"pianoDynamic":"mf","sustainPedal":true,"pedalStyle":"dry","removeDelay":true}`（removeDelay は今回追加。ユーザーが GUI で変更した他の値は触らないこと）
 - ループ検出・連結の実装メモ:
   - `detectLoopFromNotes(notes, playHz, maxFrame, options)`: 既定 `checkSeconds=30`、`minMatchRate=0.98`、`minTailGroups=16`、`minPeriodSeconds=1`、`minPeriodEvents=4`
   - 検証区間の末尾は `min(最後の音符のフレーム, maxFrame)` を基準にする（プローブ末尾の無音を無視。曲がプローブ長より前に終わる場合も、鳴っている末尾 30 秒を使う）
