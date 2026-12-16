@@ -125,7 +125,7 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
     - `applyPianoExpression(opNotes, sourceNotes, options)`: opNotes（OpenPiano 形式・秒・velocity 0..1）と、同じ並びの抽出音符 sourceNotes（`bass` フラグ参照）を受け取る
     - 拍へ変換（`time / beatSeconds`、`duration / beatSeconds`、beatSeconds 未指定は 0.5）。入力 velocity は 80 固定（piano-velocity は元 velocity を計算に使わない）
     - `assignPianoVelocities(pvNotes, { dynamic, timeSignature: [4,4], seed: 1, humanize: 2 })`。ベース判定された音符だけ `role: 'bass'`、それ以外は同時発音の最高音を旋律とする推定に任せる
-    - 結果の velocity（1..127）を `(v/127) × (bass ? bassVolume : otherVolume) × masterVolume` に変換（0.01..1、小数 2 桁丸め）
+    - 結果の velocity（1..127）を `v/127` で 0..1 に変換してそのまま使う（0.01..1、小数 2 桁丸め）。音量倍率（bassVolume / otherVolume / masterVolume）は掛けない（下記の追加変更参照）
     - `assignSustainPedal(pvNotes, { tempoBpm: 60/beatSeconds, style: pedalStyle, timeSignature: [4,4] })` の CC64 events の `value > 0` 区間を OpenPiano の `pedals: [{ time, duration }]`（秒）に変換（閉じ忘れは最終音符＋リリースで閉じる）
     - `enabled: false` なら元の opNotes と `pedals: []` を返す
     - 性能: 1843 音 80ms / 4587 音 124ms / 16480 音 242ms / 4405 音 142ms（10 周連結後でも軽い）
@@ -140,9 +140,89 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
     - ブラウザ UI（新規タブ）: コンソールエラーなし。チェック ON、強弱 mf、ペダル ON、スタイル classical、状態カード「強弱 mf / サスティンペダル classical（3 区間）」を確認。テストタブは閉じた
   - ユーザー設定（現在）: `settings.json` は `{"masterVolume":0.7,"bassVolume":0.7,"otherVolume":0.7,"durationScale":0.65,"lengthThreshold":0.75,"pianoExpression":true,"pianoDynamic":"mf","sustainPedal":true,"pedalStyle":"classical"}`
   - README 更新（ピアノ表現の説明、オプション表、ファイル構成、制限）
+- **追加変更: ピアノ表現 ON のとき音量系スライダーを無効化（グレーアウト）**（最新コミットに含む）
+  - ユーザー要望「ピアノ表現を自動調整を入れたら、ベース音量とマスター音量の項目はグレーアウトにしてください」への対応
+  - UI（`public/app.js` の `applyExpressionControls`）: ピアノ表現 ON のとき `#master-volume-slider` / `#bass-volume-slider` / `#other-volume-slider` を `disabled` にし、ラベル（`closest('label')`）に `.disabled` クラスと title（理由）を付ける。CSS は `.options .vol.disabled { opacity: 0.4; cursor: not-allowed; }`
+  - 計算（`src/piano-expression.mjs` の `applyPianoExpression`）: ピアノ表現 ON のときは音量倍率を掛けず、piano-velocity の 1..127 を 0..1（`v/127`）に変換してそのまま送る。音量は「強弱」プリセットで調整する。引数から `masterVolume` / `bassVolume` / `otherVolume` を削除（gui-server の `finalize`・CLI の `finalizeNotes` からも削除）
+  - OFF にすると従来どおり `toOpenPianoNotes` の倍率込み velocity と 3 スライダーが有効
+  - グレーアウト対象は音量系 3 本（マスター・ベース・その他）のみ。音の長さ（`durationScale`）・カット対象外の長さ（`lengthThreshold`）は duration の調整で独立しているため有効のまま
+  - CLI 表示: ピアノ表現 ON の行に「※音量は強弱プリセットで決定（音量スライダーの倍率は使用しません）」を追加、OFF は「NSF の音量と上の音量倍率を使用」
+  - README 更新（ピアノ表現 ON 時の音量スライダー無効化・倍率なし）
+  - 注意: ピアノ表現 ON では音量倍率が掛からなくなったため、以前の 0.7×0.7 倍より約 2 倍大きくなる（mf の平均 68/127 ≈ 0.54、最大 0.79）。音量を下げたい場合は「強弱」を `p`〜`mp` に下げるか、ピアノ表現をオフにしてスライダーを使う
+  - 検証: DQ1 song1 15 秒で OFF = velocity 0.37/0.415/0.42（最小/平均/最大、従来の 0.7×0.7 倍）、ON = 0.26/0.537/0.79（倍率なし・mf）。ブラウザ（新規タブ）でピアノ表現 ON のとき 3 スライダーが `disabled`・ラベル `.disabled`・opacity 0.4、音の長さとしきい値は有効のまま。`/api/expression` で一時的に OFF にするとスライダーが有効（opacity 1）に戻り、ON に戻すと再びグレーアウトすることを確認（設定は ON に戻済み）。コンソールエラーなし。テストタブは閉じた
 
 ## 【未完了のタスク（次に実行するステップ）】
-- **ユーザーに GUI タブをリロードしてピアノ表現（強弱・ペダル）を確認してもらう**（GUI サーバーは再起動済み。設定 UI は UI の「ピアノ表現を自動調整」＋強弱＋ペダル＋スタイル）
+- **今回の変更: マスター音量のピアノ表現適用・ファイル一覧の検索＋ABC インデックス・読込ボタンのフォルダ選択**（最新コミットに含む）
+  1. **マスター音量だけはピアノ表現（自動強弱）にも掛かるように変更**
+     - `src/piano-expression.mjs` の `applyPianoExpression` に `masterVolume` オプション（0..1、既定 1）を追加。
+       `velocity = (assignPianoVelocities の値 / 127) × masterVolume` を 0.01..1・小数 2 桁丸めで送る。
+       `masterVolume` が指定されない場合の既定は 1（既存の呼び出し互換）。
+     - `gui-server.mjs` の `buildScore` 内 `finalize` と `nsf2openpiano.mjs` の `finalizeNotes` から `masterVolume` を渡す。
+     - `public/app.js` の `applyExpressionControls`: ピアノ表現 ON で無効化（`.disabled`・`disabled`）するのは
+       `#bass-volume-slider` と `#other-volume-slider` のみ。`#master-volume-slider` は常に有効（明示的に disabled=false・ラベル .disabled 除去）。
+       OFF では 3 本とも有効（従来どおり `toOpenPianoNotes` の倍率込み velocity）。
+     - CLI 表示: ピアノ表現 ON の行を「※強弱はピアノ表現、全体音量はマスター音量を使用（ベース／その他の倍率は使用しません）」に変更。
+     - 検証: DQ1 song1 15 秒 mf で master 1.0 = 0.26/0.537/0.79（最小/平均/最大）、
+       master 0.5 = 0.13/0.269/0.39（master 1.0×0.5 との差は丸めで最大 0.005、ペダル 19 区間は同一）、
+       master 0 = 0.01 固定。CLI `--master-volume 0.5` の `--json` でも 1843 音・velocity 0.12/0.251/0.40・pedals 269 区間。
+     - ブラウザ確認（新規タブ、テスト後閉じた）: ピアノ表現 ON で master = 有効（opacity 1）、bass/other = 無効（opacity 0.4）、コンソールエラーなし。
+     - README 更新（マスター音量は ON でも有効・自動強弱に乗算、グレーアウトはベース／その他のみ）
+  2. **ファイル一覧の文字列検索＋ABC インデックス＋クリアボタン**
+     - `public/index.html`: `#file-search`（type=search、placeholder「ファイル名で検索（例: dragon）」）、
+       `#file-search-clear`（× ボタン、`hidden` で文字があるときだけ表示）、`#file-filter-count`、`#file-index` を追加。
+     - `public/app.js`: `ui.fileSearch` を追加。`filteredFiles()` は小文字化したファイル名への部分一致（空白区切りの複数語は AND）。
+       `renderFiles({ resetScroll })` は絞り込み結果を描画し、件数（`全 N 件` / `該当 / 全 件`）、空メッセージ
+       「検索に一致する NSF ファイルがありません。」、クリアボタンの表示切替、スクロール位置の保持/リセットを行う。
+       `renderFileIndex(files)` は `#`（数字・記号）＋A〜Z の 27 ボタンを生成し、該当ファイルがない文字は `disabled`。
+       `jumpToFileLetter(letter)` は該当文字で始まる最初の `li[data-letter]` まで `#file-list` を即スクロール（一瞬 `.flash`）。
+       `#file-search` の `input`/`search` で絞り込み、`Esc` と × ボタンでクリアして検索欄へフォーカス。
+       ディレクトリ変更時（`applyDirChange`）は検索欄をクリアして全件表示。
+     - `public/style.css`: `.file-tools` / `.file-search-row` / `.file-search-clear` / `.file-filter-count` / `.file-index` / `.file-index-btn` と
+       `input[type='search']` の共通スタイル（ブラウザ標準の × は `::-webkit-search-cancel-button` で非表示）。
+       `.file-index` は gap 2px、`.file-index-btn` は 16×20px・padding 0・font-size 10px に詰め、300px 幅のファイルパネル（内側 266px）で
+       27 個が 2 段（14 + 13）に収まる（実測: 2 段・横はみ出しなし。広い画面では 1 段に並ぶ）。
+     - 検証（新規タブ→閉じる）: 初期 `全 326 件`・ファイル 326・インデックスは `#ABCDEFGHIJKLMNOPQRSTUVWXYZ`（27 個、
+       Q は該当なしで無効）。`dragon` → `11 / 326 件`・11 件すべて一致・有効インデックス `DHL`。`dragon quest` → 4 件（DQ1〜4）。
+       `zzzznotfound` → `0 / 326 件`・一覧 0・空メッセージ表示・有効インデックス 0。
+       `Esc` でクリア → `全 326 件`・326 件。M クリック → MADARA.NSF が先頭に来る位置（scrollTop 6790、オフセット 0）へ移動。
+       # クリック → 先頭（'89 Dennou…）へ移動。× ボタン: `dragon` 入力中のみ表示、クリックで値クリア・326 件・`全 326 件`・検索欄にフォーカス。コンソールエラーなし。
+     - README 更新（検索・ABC インデックス・クリアボタンの説明）
+  3. **「読込」ボタンでフォルダ選択ダイアログ（エクスプローラー風）を開く**
+     - `gui-server.mjs`: `child_process.spawn` を追加。`PICK_DIR_SCRIPT`（PowerShell の `System.Windows.Forms.FolderBrowserDialog` を
+       UTF-16LE の `-EncodedCommand` で実行、`-NoProfile -STA -OutputFormat Text`、初期位置は環境変数 `NSF2OP_PICK_INITIAL` = 現在の BASE_DIR、
+       TopMost・透明のオーナーフォーム付き、OK なら選択パスを UTF-8 で stdout へ、エラーは stderr へ出して exit 1）。
+     - `pickDirectoryOnWindows(initialDir)` が子プロセスを管理（`dirPickerChild`、shutdown 時に kill）。
+       `handlePickDir()` は多重起動を拒否、Windows 以外はエラーメッセージを返す。選択結果がディレクトリなら `BASE_DIR` を更新して
+       `{ ok: true, baseDir, files }` を返す（キャンセルは `{ ok: true, canceled: true }`）。
+     - ルーティング: `POST /api/dir/pick` を追加（`/api/dir` は従来どおりパス直接指定）。
+     - `public/app.js`: `#dir-button` のクリックを `pickDir()` に変更（`/api/dir/pick` を呼び、待機中はボタンを「選択中...」で無効化、
+       キャンセル時は何もしない、成功時は `applyDirChange(res)` で従来のディレクトリ変更と同じ反映）。
+       `dir-input` で Enter は従来どおり `changeDir()`（パス直接入力）。
+     - 検証: API スモークテストで実際に PowerShell のダイアログウィンドウ（クラス `#32770`、可視）が開くことを確認。
+       `WM_COMMAND IDOK` 送信 → `{ ok: true, baseDir: 現在のディレクトリ, files: 326 }`。`WM_CLOSE` 送信（キャンセル）→ `{ ok: true, canceled: true }`、
+       BASE_DIR は不変・サーバー生存・MCP 接続維持。子プロセス残存なし。
+       ※ UI の読込ボタンのクリック自体は実ダイアログが開くためブラウザ自動テストでは未実施（コード確認と構文チェックのみ）。
+     - README 更新（読込ボタン・`/api/dir/pick` の説明）
+- **コミット済み変更まとめ**（8aed97e 以降、最新コミット）: 音量スライダーのグレーアウト（前回）、favorites.json v2 相対パス移行（前回）、
+  上記 3 点＋クリアボタン（今回）。`settings.json` はユーザー設定のため未変更（確認時点: `masterVolume:0.8` / `bassVolume:0.7` / `otherVolume:0.7` / `durationScale:0.5` / `lengthThreshold:1` / `pianoExpression:true` / `pianoDynamic:"mf"` / `sustainPedal:true` / `pedalStyle:"dry"`。値はユーザーが GUI から随時変更する）。
+- **ユーザーに GUI タブをリロードして今回の変更（マスター音量の有効化、検索・×・ABC インデックス、読込ボタンのフォルダ選択）を確認してもらう**（GUI サーバーは再起動済み PID 24748）
+- **前回の変更: お気に入りの保存形式を v2（BASE_DIR からの相対パス）に変更**（最新コミットに含む）
+  - お気に入りは従来からサーバー側の `nfs2midi/favorites.json` で管理していたが、インデックスが絶対パス（`favorites[].path`）だったため、
+    NSF ディレクトリを移動・変更すると一致しなくなっていた
+  - v2 形式: `{ version: 2, index: "relative", favorites: [{ file, song, nsfTitle, artist, addedAt }] }`。
+    `file` は BASE_DIR からの相対パス（`/` 区切り。直下の NSF はファイル名のみ）
+  - `loadFavorites()` は v2 と v1 の両方を読み込み、v1 の絶対パスは「BASE_DIR 内なら相対パス、BASE_DIR 外ならファイル名」に移行。
+    移行時は `favorites.json.v1.bak` に旧ファイルをバックアップ（存在しない場合のみ作成）して v2 で保存し直す
+  - `favoritesForClient(files)` は現在の BASE_DIR のファイルと相対パスで照合し、クライアント向けには従来どおり絶対パスの `path` と `name`・`available` を付けて返す（クライアント側は変更なし）
+  - `handleFavorite` は `toRelativeFile(abs)` を保存。重複判定も `file + song`。`toRelativeFile` / `toAbsoluteFile` を追加
+  - `.gitignore` に `nfs2midi/favorites.json.*.bak` を追加
+  - 移行検証: 移行前 135 件（すべて `nsffile_sample` 内の絶対パス、72 種類）→ 移行後 135 件（version 2・index relative・すべて `file` はファイル名・`path` キーなし）、
+    全エントリの file/song/nsfTitle/artist/addedAt が一致（mismatches 0）、バックアップ `favorites.json.v1.bak` は移行前と同一内容（135 件・version 1）。
+    `/api/state` の favorites は 135 件すべて available、クライアント向け `path` は絶対パスで存在
+  - 追加→解除テスト: 未登録曲を追加 → 136 件、追加エントリは相対パス（絶対パスなし）で保存、解除 → 135 件に戻り内容が完全一致
+  - ブラウザ確認: お気に入りタブで 74 グループ・137 チップ・unavailable 0（ユーザーが移行後に 2 件追加）、最初のグループ「Dragon Quest」クリックで「すべての曲」に切り替わり 48 曲表示、コンソールエラーなし（テストタブは閉じた）
+  - 現在 `favorites.json` は 137 件（version 2）。バックアップは移行時点の 135 件のまま
+- **ユーザーに GUI タブをリロードしてピアノ表現（強弱・ペダル）と、ON 時の音量スライダーのグレーアウトを確認してもらう**（GUI サーバーは再起動済み。設定 UI は UI の「ピアノ表現を自動調整」＋強弱＋ペダル＋スタイル。ピアノ表現 ON では音量 3 スライダーが無効になり倍率も掛からない）
 - ピアノ表現の既知の制限: 拍子は 4/4 固定、テンポは推定値で一定とみなす、`dynamic` は曲全体で 1 つ（`sections` 未使用）、ペダルは `pedals` の区間として扱いハーフペダルの深さは区別されない。適用時は NSF の音量エンベロープ由来の velocity は使わない（OFF で従来どおり）
 - お気に入り曲チップのクリック再生は既存の `playFavorite` をそのまま使用（ブラウザ確認では再生クリックは実施せず、DOM と遷移のみ確認）
 - **ユーザーに今回の 3 点（マスター音量・ループ検出の改善・10 周連結ループ）を確認してもらう**（GUI タブをリロード。マスター音量スライダー、DQ3 song13・DQ4 song13・悪魔城伝説 JP などのループ検出、ループ曲のつなぎ目）
@@ -162,10 +242,10 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
 - サンプル NSF ディレクトリは `nfs2midi/nsffile_sample/`（326 ファイル）
 - **起動中のプロセス**:
   - OpenPiano dev サーバー: http://127.0.0.1:5173/（PID 36336、vite）
-  - GUI サーバー: http://127.0.0.1:5180/（PID 30444、`node gui-server.mjs`、stdout/stderr は `%TEMP%\gui-server.out.log` / `.err.log`）
-  - GUI サーバーが起動した OpenPiano MCP サーバー（stdio 子プロセス、PID 48324、WS ブリッジ 4177）
+  - GUI サーバー: http://127.0.0.1:5180/（PID 24748、`node gui-server.mjs`、stdout/stderr は `%TEMP%\gui-server.out.log` / `.err.log`）
+  - GUI サーバーが起動した OpenPiano MCP サーバー（stdio 子プロセス、PID 41692、WS ブリッジ 4177）
   - ブラウザに GUI タブと OpenPiano タブが開いている（MCP 再起動後は GUI タブのリロードが必要な場合がある）
-- **ユーザー設定**: `settings.json` は現在 `{"masterVolume":0.7,"bassVolume":0.7,"otherVolume":0.7,"durationScale":0.65,"lengthThreshold":0.75,"pianoExpression":true,"pianoDynamic":"mf","sustainPedal":true,"pedalStyle":"classical"}`（ユーザーが GUI で変更した値。触らないこと）
+- **ユーザー設定**: `settings.json` は現在 `{"masterVolume":1,"bassVolume":0.7,"otherVolume":0.7,"durationScale":0.5,"lengthThreshold":1,"pianoExpression":true,"pianoDynamic":"mp","sustainPedal":true,"pedalStyle":"dry"}`（ユーザーが GUI で変更した値。触らないこと）
 - ループ検出・連結の実装メモ:
   - `detectLoopFromNotes(notes, playHz, maxFrame, options)`: 既定 `checkSeconds=30`、`minMatchRate=0.98`、`minTailGroups=16`、`minPeriodSeconds=1`、`minPeriodEvents=4`
   - 検証区間の末尾は `min(最後の音符のフレーム, maxFrame)` を基準にする（プローブ末尾の無音を無視。曲がプローブ長より前に終わる場合も、鳴っている末尾 30 秒を使う）
@@ -197,6 +277,6 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
   - GET `/api/nsf?path=...` → NSF ヘッダ情報（path は baseDir 内のみ）
   - POST `/api/play` `{ path, song, loop, seconds }`
   - POST `/api/control` `{ action: pause|play|restart|stop|seek, seconds? }`
-  - POST `/api/dir` `{ dir }`、`POST /api/favorites` `{ path, song, favorite }`、`POST /api/reapply`
+  - POST `/api/dir` `{ dir }`（パス直接指定）、`POST /api/dir/pick`（フォルダ選択ダイアログ。応答 `{ ok, baseDir, files }` または `{ ok: true, canceled: true }`）、`POST /api/favorites` `{ path, song, favorite }`、`POST /api/reapply`
 - 参考資材: `nfs2midi/tool_sample/nsfplay`（NSFPlay C++ ソース。APU エミュレーションの挙動確認用）、`nfs2midi/tool_sample/n2m`（nsf2midi.exe Ver0.14 と readme。ノートオン検出は「周波数変化検出」「レベル変化時検出（相対閾値付き）」、ピッチベンド、ベロシティ制御という方針）、`tool_sample/piano-velocity`。ツール自体は実行しておらず、readme とソースの方式を参考にした
 - 注意: PowerShell で日本語出力がパイプ・Get-Content 経由だと文字化けするが、アプリ動作には無関係（UTF-8 出力）。`Invoke-RestMethod /api/state` は favorites が多く出力が巨大になるので必要な項目だけ表示すること

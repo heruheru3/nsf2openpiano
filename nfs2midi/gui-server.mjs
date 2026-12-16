@@ -6,7 +6,8 @@
 //   - ループ再生時は常駐ウォッチャーが control_playback(seek) でループさせる
 //   - MCP クライアント（stdio 子プロセス）は起動時に接続し、サーバー終了まで維持する
 import { createServer } from 'node:http'
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { copyFileSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { parseNsf } from '@xromdev/nsf'
 import { parseCliArgs, ROOT_DIR } from './src/lib/args.mjs'
@@ -339,54 +340,125 @@ function readNsfInfo(filePath) {
 }
 
 // ---------------------------------------------------------------------------
-// お気に入り（favorites.json に永続化）
+// お気に入り（サーバー側の favorites.json に永続化。v2 は BASE_DIR からの相対パスで管理）
+//
+//   v2: { version: 2, index: "relative", favorites: [{ file, song, nsfTitle, artist, addedAt }] }
+//       file は BASE_DIR からの相対パス（/ 区切り。直下の NSF ならファイル名のみ）。
+//       ディレクトリごと移動しても、同じ相対パスに NSF があればお気に入りが有効になる。
+//   v1（旧形式）: favorites[].path に絶対パスを保存していた。起動時に v2 へ自動移行し、
+//       元ファイルを favorites.json.v1.bak にバックアップする（お気に入りは消さない）。
 // ---------------------------------------------------------------------------
 const FAVORITES_FILE = join(ROOT_DIR, 'favorites.json')
-let favorites = loadFavorites()
+const FAVORITES_VERSION = 2
+
+/** BASE_DIR からの相対パス（/ 区切り）に変換する（保存用インデックス） */
+function toRelativeFile(absPath) {
+  return relative(BASE_DIR, absPath).split(/[\\/]+/).join('/')
+}
+
+/** 保存用の相対パスを現在の BASE_DIR 内の絶対パスに解決する */
+function toAbsoluteFile(file) {
+  return resolve(BASE_DIR, ...String(file).split('/'))
+}
+
+/**
+ * favorites.json を読み込む。
+ * v2 の file（相対パス）と、v1 の path（絶対パス）の両方を受け付ける。
+ * v1 の path は現在の BASE_DIR 内なら相対パスへ、BASE_DIR 外ならファイル名へ移行する。
+ * @returns {{ favorites: Array<{ file: string, song: number, nsfTitle: string, artist: string, addedAt: string|null }>, migrated: boolean }}
+ */
+function loadFavorites() {
+  try {
+    if (!existsSync(FAVORITES_FILE)) return { favorites: [], migrated: false }
+    const raw = JSON.parse(readFileSync(FAVORITES_FILE, 'utf8'))
+    const list = Array.isArray(raw) ? raw : Array.isArray(raw?.favorites) ? raw.favorites : []
+    let migrated = !(raw && raw.version === FAVORITES_VERSION && raw.index === 'relative')
+    const seen = new Set()
+    const out = []
+    for (const f of list) {
+      if (!f || !Number.isInteger(f.song) || f.song < 1) continue
+      let file = null
+      if (typeof f.file === 'string' && f.file.trim()) {
+        // v2 の相対パス（\ 区切りで書かれていても受け付ける）
+        file = f.file.trim().replace(/\\/g, '/')
+      } else if (typeof f.path === 'string' && f.path.trim()) {
+        // v1 の絶対パス → BASE_DIR からの相対パスへ移行（BASE_DIR 外ならファイル名のみ）
+        const abs = resolve(f.path)
+        file = isInside(BASE_DIR, abs) ? toRelativeFile(abs) : f.path.split(/[\\/]/).pop()
+        migrated = true
+      }
+      if (!file) continue
+      const key = pathKey(file) + '#' + Number(f.song)
+      if (seen.has(key)) continue // 移行で同じ曲が重複した場合は最初の 1 件を残す
+      seen.add(key)
+      out.push({
+        file,
+        song: f.song,
+        nsfTitle: typeof f.nsfTitle === 'string' ? f.nsfTitle : '',
+        artist: typeof f.artist === 'string' ? f.artist : '',
+        addedAt: typeof f.addedAt === 'string' ? f.addedAt : null,
+      })
+    }
+    return { favorites: out, migrated }
+  } catch {
+    return { favorites: [], migrated: false }
+  }
+}
+
+const loadedFavorites = loadFavorites()
+const favorites = loadedFavorites.favorites
+if (loadedFavorites.migrated) {
+  // 旧形式からの移行時は、元のファイルをバックアップしてから v2 形式で保存し直す
+  try {
+    const backup = `${FAVORITES_FILE}.v1.bak`
+    if (existsSync(FAVORITES_FILE) && !existsSync(backup)) {
+      copyFileSync(FAVORITES_FILE, backup)
+    }
+  } catch (err) {
+    console.error('お気に入りのバックアップに失敗しました:', err instanceof Error ? err.message : err)
+  }
+  try {
+    writeFileSync(
+      FAVORITES_FILE,
+      JSON.stringify({ version: FAVORITES_VERSION, index: 'relative', favorites }, null, 2),
+    )
+  } catch (err) {
+    console.error('お気に入りの移行保存に失敗しました:', err instanceof Error ? err.message : err)
+  }
+}
 
 function pathKey(p) {
   return String(p).toLowerCase()
 }
 
-function favoriteKey(path, song) {
-  return pathKey(path) + '#' + Number(song)
-}
-
-function loadFavorites() {
-  try {
-    if (!existsSync(FAVORITES_FILE)) return []
-    const raw = JSON.parse(readFileSync(FAVORITES_FILE, 'utf8'))
-    const list = Array.isArray(raw) ? raw : Array.isArray(raw?.favorites) ? raw.favorites : []
-    return list
-      .filter((f) => f && typeof f.path === 'string' && Number.isInteger(f.song) && f.song >= 1)
-      .map((f) => ({
-        path: f.path,
-        song: f.song,
-        nsfTitle: typeof f.nsfTitle === 'string' ? f.nsfTitle : '',
-        artist: typeof f.artist === 'string' ? f.artist : '',
-        addedAt: typeof f.addedAt === 'string' ? f.addedAt : null,
-      }))
-  } catch {
-    return []
-  }
+function favoriteKey(file, song) {
+  return pathKey(file) + '#' + Number(song)
 }
 
 function saveFavorites() {
   try {
-    writeFileSync(FAVORITES_FILE, JSON.stringify({ version: 1, favorites }, null, 2))
+    writeFileSync(
+      FAVORITES_FILE,
+      JSON.stringify({ version: FAVORITES_VERSION, index: 'relative', favorites }, null, 2),
+    )
   } catch (err) {
     console.error('お気に入りの保存に失敗しました:', err instanceof Error ? err.message : err)
   }
 }
 
-/** クライアント向けに、ファイル名と「現在のディレクトリに存在するか」を付けて返す */
+/** クライアント向けに、現在の BASE_DIR での絶対パス・ファイル名・有無を付けて返す */
 function favoritesForClient(files) {
-  const available = new Set(files.map((f) => pathKey(f.path)))
-  return favorites.map((f) => ({
-    ...f,
-    name: f.path.split(/[\\/]/).pop(),
-    available: available.has(pathKey(f.path)),
-  }))
+  const byFile = new Map()
+  for (const f of files) byFile.set(pathKey(toRelativeFile(f.path)), f)
+  return favorites.map((f) => {
+    const found = byFile.get(pathKey(f.file))
+    return {
+      ...f,
+      path: found ? found.path : toAbsoluteFile(f.file),
+      name: f.file.split('/').pop(),
+      available: !!found,
+    }
+  })
 }
 
 function handleFavorite(body) {
@@ -400,8 +472,10 @@ function handleFavorite(body) {
   if (!Number.isInteger(songNo) || songNo < 1 || songNo > 255) {
     return { ok: false, error: '曲番号が不正です。' }
   }
-  const key = favoriteKey(abs, songNo)
-  const index = favorites.findIndex((f) => favoriteKey(f.path, f.song) === key)
+  // 保存するインデックスは BASE_DIR からの相対パス（v2）
+  const file = toRelativeFile(abs)
+  const key = favoriteKey(file, songNo)
+  const index = favorites.findIndex((f) => favoriteKey(f.file, f.song) === key)
   const want = typeof body.favorite === 'boolean' ? body.favorite : index < 0
 
   let changed = false
@@ -415,7 +489,7 @@ function handleFavorite(body) {
     } catch {
       // タイトルが取れなくても登録はできる
     }
-    favorites.push({ path: abs, song: songNo, nsfTitle, artist, addedAt: new Date().toISOString() })
+    favorites.push({ file, song: songNo, nsfTitle, artist, addedAt: new Date().toISOString() })
     changed = true
   } else if (!want && index >= 0) {
     favorites.splice(index, 1)
@@ -636,6 +710,126 @@ function handleDir(body) {
   return { ok: true, baseDir: BASE_DIR, files: scanDir(BASE_DIR) }
 }
 
+// ---------------------------------------------------------------------------
+// フォルダ選択ダイアログ（Windows のエクスプローラー風ダイアログを PowerShell で開く）
+// ---------------------------------------------------------------------------
+const PICK_DIR_SCRIPT = `
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+try {
+  Add-Type -AssemblyName System.Windows.Forms
+  Add-Type -AssemblyName System.Drawing
+  $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+  $dialog.Description = 'NSF ファイルがあるディレクトリを選択してください'
+  $dialog.ShowNewFolderButton = $true
+  $initial = $env:NSF2OP_PICK_INITIAL
+  if ($initial -and (Test-Path -LiteralPath $initial)) { $dialog.SelectedPath = $initial }
+  $owner = New-Object System.Windows.Forms.Form
+  $owner.Text = 'NSF ディレクトリを選択'
+  $owner.TopMost = $true
+  $owner.ShowInTaskbar = $false
+  $owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+  $owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+  $owner.Size = [System.Drawing.Size]::new(1, 1)
+  $owner.Opacity = 0
+  $owner.Show()
+  [System.Windows.Forms.Application]::DoEvents()
+  try {
+    $result = $dialog.ShowDialog($owner)
+    if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
+      [Console]::Out.WriteLine($dialog.SelectedPath)
+    }
+  } finally {
+    $owner.Close()
+    $owner.Dispose()
+    $dialog.Dispose()
+  }
+} catch {
+  [Console]::Error.WriteLine($_.Exception.Message)
+  exit 1
+}
+`
+
+let dirPickerChild = null
+let dirPickPromise = null
+
+/** PowerShell でフォルダ選択ダイアログを開き、選ばれたパス（キャンセル時は null）を返す */
+function pickDirectoryOnWindows(initialDir) {
+  return new Promise((resolvePick, rejectPick) => {
+    const encoded = Buffer.from(PICK_DIR_SCRIPT, 'utf16le').toString('base64')
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-STA', '-OutputFormat', 'Text', '-EncodedCommand', encoded],
+      {
+        env: { ...process.env, NSF2OP_PICK_INITIAL: initialDir },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      },
+    )
+    dirPickerChild = child
+    let out = ''
+    let err = ''
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', (chunk) => {
+      out += chunk
+    })
+    child.stderr.on('data', (chunk) => {
+      err += chunk
+    })
+    child.on('error', (e) => {
+      if (dirPickerChild === child) dirPickerChild = null
+      rejectPick(new Error(`フォルダ選択ダイアログを開けません: ${e.message}`))
+    })
+    child.on('close', (code) => {
+      if (dirPickerChild === child) dirPickerChild = null
+      const picked =
+        out
+          .trim()
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .pop() || ''
+      if (code === 0) {
+        resolvePick(picked || null)
+        return
+      }
+      const detail = err.trim().split(/\r?\n/).filter(Boolean)[0]
+      rejectPick(
+        new Error(
+          `フォルダ選択ダイアログが失敗しました${detail ? `: ${detail}` : `（終了コード ${code}）`}`,
+        ),
+      )
+    })
+  })
+}
+
+/** POST /api/dir/pick: フォルダ選択ダイアログを開き、選ばれたディレクトリへ BASE_DIR を変更する */
+async function handlePickDir() {
+  if (dirPickPromise) return { ok: false, error: 'フォルダ選択ダイアログを開いています。' }
+  if (process.platform !== 'win32') {
+    return {
+      ok: false,
+      error:
+        'フォルダ選択ダイアログは Windows でのみ利用できます。ディレクトリ欄にパスを直接入力してください。',
+    }
+  }
+  dirPickPromise = pickDirectoryOnWindows(BASE_DIR)
+  try {
+    const picked = await dirPickPromise
+    if (!picked) return { ok: true, canceled: true }
+    const dir = resolve(picked)
+    if (!existsSync(dir) || !statSync(dir).isDirectory()) {
+      return { ok: false, error: `ディレクトリが見つかりません: ${dir}` }
+    }
+    BASE_DIR = dir
+    return { ok: true, baseDir: BASE_DIR, files: scanDir(BASE_DIR) }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  } finally {
+    dirPickPromise = null
+  }
+}
+
 /** ループ検出＋抽出を行い、OpenPiano に送る譜面を作る */
 function buildScore(
   file,
@@ -659,6 +853,8 @@ function buildScore(
 
   // OpenPiano 形式へ変換した音符に、ピアノ表現（自動強弱・サスティンペダル）を付ける
   const finalize = (opNotes, sourceNotes, tempo) => {
+    // ピアノ表現がオンのときは piano-velocity の強弱（1..127→0..1）にマスター音量を掛ける。
+    // ベース／その他の音量（bassVolume / otherVolume）はオフのときだけ有効
     const expr = applyPianoExpression(opNotes, sourceNotes, {
       enabled: pianoExpression,
       dynamic: pianoDynamic,
@@ -666,8 +862,6 @@ function buildScore(
       pedalStyle,
       beatSeconds: tempo?.beatSeconds ?? 0.5,
       masterVolume,
-      bassVolume,
-      otherVolume,
     })
     result.opNotes = expr.notes
     result.pedals = expr.pedals
@@ -1096,6 +1290,10 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/control') {
       return sendJson(res, await handleControl(await readBody(req)))
     }
+    if (req.method === 'POST' && pathname === '/api/dir/pick') {
+      await readBody(req)
+      return sendJson(res, await handlePickDir())
+    }
     if (req.method === 'POST' && pathname === '/api/dir') {
       return sendJson(res, handleDir(await readBody(req)))
     }
@@ -1156,6 +1354,7 @@ async function shutdown() {
   if (shuttingDown) return
   shuttingDown = true
   stopWatcher()
+  if (dirPickerChild && !dirPickerChild.killed) dirPickerChild.kill()
   server.close()
   if (mcp) await mcp.close().catch(() => {})
   process.exit(0)

@@ -109,6 +109,8 @@ let pedals = []
 
 /** OpenPiano 形式の音符にピアノ表現（自動強弱・サスティンペダル）を付ける */
 function finalizeNotes(notesForOpenPiano, sourceNotes, tempo) {
+  // ピアノ表現がオンのときは piano-velocity の強弱（1..127→0..1）にマスター音量を掛ける。
+  // ベース／その他の音量（bassVolume / otherVolume）はオフのときだけ有効
   const expr = applyPianoExpression(notesForOpenPiano, sourceNotes, {
     enabled: pianoExpression,
     dynamic: pianoDynamic,
@@ -116,8 +118,6 @@ function finalizeNotes(notesForOpenPiano, sourceNotes, tempo) {
     pedalStyle,
     beatSeconds: tempo?.beatSeconds ?? 0.5,
     masterVolume,
-    bassVolume,
-    otherVolume,
   })
   pedals = expr.pedals
   return expr.notes
@@ -226,10 +226,10 @@ console.log(
 )
 if (pianoExpression) {
   console.log(
-    `ピアノ表現: 有効（強弱 ${pianoDynamic} / サスティンペダル ${sustainPedal ? `${pedalStyle}（${pedals.length} 区間）` : 'なし'}）`,
+    `ピアノ表現: 有効（強弱 ${pianoDynamic} / サスティンペダル ${sustainPedal ? `${pedalStyle}（${pedals.length} 区間）` : 'なし'}）  ※強弱はピアノ表現、全体音量はマスター音量を使用（ベース／その他の倍率は使用しません）`,
   )
 } else {
-  console.log('ピアノ表現: 無効（NSF の音量をそのまま使用）')
+  console.log('ピアノ表現: 無効（NSF の音量と上の音量倍率を使用）')
 }
 if (loop) {
   console.log(

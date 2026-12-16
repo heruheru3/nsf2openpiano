@@ -3,7 +3,9 @@
 //
 //   - ベロシティ: assignPianoVelocities() がフレーズの山・拍・音高・音価・跳躍・反復などから
 //     1..127 のベロシティを決める（元の velocity は計算に使わない）。
-//     ユーザーの音量設定（ベース／その他の倍率・マスター音量）は、その結果に掛ける。
+//     結果（1..127）を 0..1 に変換し、マスター音量（0..1）を掛けて送る。ピアノ表現がオンの間は、
+//     ベース／その他の倍率は掛けない（GUI ではベース音量・その他の音量スライダーを無効化する）。
+//     オフのときは toOpenPianoNotes が付けた従来の velocity（音量倍率・マスター音量込み）をそのまま使う。
 //   - サスティンペダル: assignSustainPedal() が全声部の音符から和声を推定し、CC64 イベント列を返す。
 //     OpenPiano の play_music が受け取る pedals: [{ time, duration }]（秒）の区間へ変換する。
 //   - 拍への変換にはテンポ推定の beatSeconds（4分音符の秒数）を使う。拍子は 4/4 固定。
@@ -32,9 +34,7 @@ const round = (value, digits) => {
  *   pedal?: boolean,         // サスティンペダルを付けるか（既定 true）
  *   pedalStyle?: string,     // dry | classical | romantic | wet（既定 classical）
  *   beatSeconds?: number,    // 4分音符の秒数（テンポ推定の値。既定 0.5 = 120 BPM）
- *   masterVolume?: number,   // マスター音量（0..1）
- *   bassVolume?: number,     // ベースの倍率（0..1）
- *   otherVolume?: number,    // ベース以外の倍率（0..1）
+ *   masterVolume?: number,   // マスター音量（0..1、既定 1）。ピアノ表現の velocity にも掛ける
  * }} [options]
  * @returns {{ notes: Array, pedals: Array<{ time: number, duration: number }> }}
  */
@@ -44,19 +44,14 @@ export function applyPianoExpression(opNotes, sourceNotes, options = {}) {
 
   const beatSeconds =
     Number.isFinite(options.beatSeconds) && options.beatSeconds > 0 ? options.beatSeconds : 0.5
-  const clamp01 = (v) => Math.min(1, Math.max(0, v))
-  const fallbackVolume = Number.isFinite(options.volume) ? clamp01(options.volume) : 1
-  const bassVolume = Number.isFinite(options.bassVolume)
-    ? clamp01(options.bassVolume)
-    : fallbackVolume
-  const otherVolume = Number.isFinite(options.otherVolume)
-    ? clamp01(options.otherVolume)
-    : fallbackVolume
-  const masterVolume = Number.isFinite(options.masterVolume) ? clamp01(options.masterVolume) : 1
   const dynamic = PIANO_DYNAMICS.includes(options.dynamic) ? options.dynamic : DEFAULT_PIANO_DYNAMIC
   const pedalStyle = PEDAL_STYLES.includes(options.pedalStyle)
     ? options.pedalStyle
     : DEFAULT_PEDAL_STYLE
+  // マスター音量はピアノ表現がオンの間も（自動強弱の結果に）掛ける
+  const masterVolume = Number.isFinite(options.masterVolume)
+    ? Math.min(1, Math.max(0, options.masterVolume))
+    : 1
 
   // piano-velocity の入力（拍単位）。ベース声部だけ role: 'bass' を明示し、
   // それ以外は同時発音の最高音を旋律とする推定に任せる。
@@ -71,7 +66,8 @@ export function applyPianoExpression(opNotes, sourceNotes, options = {}) {
     return note
   })
 
-  // ベロシティ（1..127）→ 0..1 に戻し、ユーザーの音量設定（ベース／その他・マスター）を掛ける
+  // ベロシティ（1..127）→ 0..1 に変換し、マスター音量を掛ける
+  // （ピアノ表現がオンの間は、ベース／その他の倍率は掛けない）
   const withVelocity = assignPianoVelocities(pvNotes, {
     dynamic,
     timeSignature: [4, 4],
@@ -79,9 +75,7 @@ export function applyPianoExpression(opNotes, sourceNotes, options = {}) {
     humanize: 2,
   })
   const notes = opNotes.map((n, i) => {
-    const bass = !!sourceNotes?.[i]?.bass
-    const volume = bass ? bassVolume : otherVolume
-    const velocity = (withVelocity[i].velocity / 127) * volume * masterVolume
+    const velocity = (withVelocity[i].velocity / 127) * masterVolume
     return {
       ...n,
       velocity: Math.round(Math.min(1, Math.max(0.01, velocity)) * 100) / 100,

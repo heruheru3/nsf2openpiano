@@ -33,8 +33,38 @@
           <label for="dir-input">ディレクトリ</label>
           <div class="dir-row">
             <input id="dir-input" type="text" spellcheck="false" autocomplete="off" />
-            <button id="dir-button" class="btn small" type="button">読込</button>
+            <button
+              id="dir-button"
+              class="btn small"
+              type="button"
+              title="フォルダ選択ダイアログを開いてディレクトリを選ぶ（パスを直接入力して Enter でも変更できます）"
+            >
+              読込
+            </button>
           </div>
+        </div>
+        <div class="file-tools">
+          <div class="file-search-row">
+            <input
+              id="file-search"
+              type="search"
+              placeholder="ファイル名で検索（例: dragon）"
+              spellcheck="false"
+              autocomplete="off"
+              aria-label="NSF ファイル名を検索"
+            />
+            <button
+              id="file-search-clear"
+              class="file-search-clear hidden"
+              type="button"
+              title="検索ワードをクリア"
+              aria-label="検索ワードをクリア"
+            >
+              ×
+            </button>
+            <span id="file-filter-count" class="file-filter-count"></span>
+          </div>
+          <div id="file-index" class="file-index" role="group" aria-label="ファイル名の ABC インデックス"></div>
         </div>
         <ul id="file-list" class="list"></ul>
         <p id="file-empty" class="empty hidden">NSF ファイルが見つかりません。</p>

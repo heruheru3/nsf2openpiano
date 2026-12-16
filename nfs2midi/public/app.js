@@ -16,6 +16,7 @@ const ui = {
   baseDir: '',
   files: [],
   fileSig: '',
+  fileSearch: '',
   selectedPath: null,
   nsf: null,
   selectedSong: null,
@@ -112,14 +113,88 @@ function showMessage(text, isError = false) {
 }
 
 // ---------------------------------------------------------------------------
-// NSF 一覧
+// NSF 一覧（検索・ABC インデックス）
 // ---------------------------------------------------------------------------
-function renderFiles() {
+const FILE_INDEX_LETTERS = ['#', ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ']
+
+/** ファイル名の先頭文字から ABC インデックスのキー（A-Z または #）を返す */
+function fileIndexKey(name) {
+  const ch = String(name || '').trim().charAt(0).toUpperCase()
+  return /^[A-Z]$/.test(ch) ? ch : '#'
+}
+
+/** 検索文字列で NSF ファイルを絞り込む（空白区切りの複数語はすべてを含むもの＝AND） */
+function filteredFiles() {
+  const terms = String(ui.fileSearch || '').trim().toLowerCase().split(/\s+/).filter(Boolean)
+  if (!terms.length) return ui.files
+  return ui.files.filter((f) => {
+    const hay = f.name.toLowerCase()
+    return terms.every((t) => hay.includes(t))
+  })
+}
+
+/** ABC インデックスのボタンを、現在の絞り込み結果に合わせて作り直す */
+function renderFileIndex(files) {
+  const bar = $('file-index')
+  if (!bar) return
+  const present = new Set(files.map((f) => fileIndexKey(f.name)))
+  bar.innerHTML = ''
+  for (const letter of FILE_INDEX_LETTERS) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'file-index-btn'
+    btn.textContent = letter
+    btn.dataset.letter = letter
+    const label = letter === '#' ? '数字・記号' : letter
+    const has = present.has(letter)
+    btn.disabled = !has
+    btn.title = has ? `「${label}」で始まるファイルへ移動` : `「${label}」で始まるファイルはありません`
+    btn.addEventListener('click', () => jumpToFileLetter(letter))
+    bar.append(btn)
+  }
+}
+
+/** ABC インデックス: 指定の文字で始まる最初のファイルまで一覧をスクロールする */
+function jumpToFileLetter(letter) {
   const list = $('file-list')
+  const item = [...list.children].find((li) => li.dataset.letter === letter)
+  if (!item) return
+  const listRect = list.getBoundingClientRect()
+  const itemRect = item.getBoundingClientRect()
+  list.scrollTop += itemRect.top - listRect.top
+  const btn = $('file-index').querySelector(`.file-index-btn[data-letter="${letter}"]`)
+  if (btn) {
+    btn.classList.add('flash')
+    setTimeout(() => btn.classList.remove('flash'), 350)
+  }
+}
+
+function renderFiles({ resetScroll = false } = {}) {
+  const list = $('file-list')
+  const prevScroll = list.scrollTop
   list.innerHTML = ''
-  $('file-empty').classList.toggle('hidden', ui.files.length > 0)
-  for (const f of ui.files) {
+  const filtered = filteredFiles()
+  const emptyEl = $('file-empty')
+  if (!ui.files.length) {
+    emptyEl.textContent = 'NSF ファイルが見つかりません。'
+    emptyEl.classList.remove('hidden')
+  } else if (!filtered.length) {
+    emptyEl.textContent = '検索に一致する NSF ファイルがありません。'
+    emptyEl.classList.remove('hidden')
+  } else {
+    emptyEl.classList.add('hidden')
+  }
+  const rawSearch = String(ui.fileSearch || '')
+  const searching = rawSearch.trim().length > 0
+  $('file-filter-count').textContent = searching
+    ? `${filtered.length} / ${ui.files.length} 件`
+    : `全 ${ui.files.length} 件`
+  const clearBtn = $('file-search-clear')
+  if (clearBtn) clearBtn.classList.toggle('hidden', rawSearch.length === 0)
+  renderFileIndex(filtered)
+  for (const f of filtered) {
     const li = document.createElement('li')
+    li.dataset.letter = fileIndexKey(f.name)
     const btn = document.createElement('button')
     btn.type = 'button'
     btn.className = 'list-item' + (f.path === ui.selectedPath ? ' active' : '')
@@ -144,6 +219,7 @@ function renderFiles() {
     li.append(btn)
     list.append(li)
   }
+  list.scrollTop = resetScroll ? 0 : prevScroll
 }
 
 function renderNsfInfoEmpty() {
@@ -504,6 +580,31 @@ async function selectNsf(path) {
   return true
 }
 
+/** ディレクトリ変更の結果を UI に反映する（パス入力・ダイアログ選択の共通処理） */
+async function applyDirChange(res) {
+  ui.baseDir = res.baseDir
+  ui.files = res.files || []
+  ui.fileSig = ui.files.map((f) => f.path + ':' + f.bytes).join('|')
+  ui.fileSearch = ''
+  $('file-search').value = ''
+  ui.selectedPath = null
+  ui.nsf = null
+  ui.selectedSong = null
+  $('dir-input').value = ui.baseDir
+  renderFiles({ resetScroll: true })
+  renderNsfInfoEmpty()
+  updatePlayButton()
+  showMessage(
+    ui.files.length
+      ? `ディレクトリを変更しました: ${ui.baseDir}（NSF ${ui.files.length} 件）`
+      : `ディレクトリを変更しましたが、NSF ファイルが見つかりません: ${ui.baseDir}`,
+    ui.files.length === 0,
+  )
+  const first = ui.files[0]
+  if (first) await selectNsf(first.path)
+}
+
+/** ディレクトリ欄のパスを直接入力して変更する（Enter キー） */
 async function changeDir() {
   const dir = $('dir-input').value.trim()
   if (!dir) return
@@ -516,24 +617,32 @@ async function changeDir() {
     showMessage(res.error || 'ディレクトリを変更できませんでした。', true)
     return
   }
-  ui.baseDir = res.baseDir
-  ui.files = res.files || []
-  ui.fileSig = ui.files.map((f) => f.path + ':' + f.bytes).join('|')
-  ui.selectedPath = null
-  ui.nsf = null
-  ui.selectedSong = null
-  $('dir-input').value = ui.baseDir
-  renderFiles()
-  renderNsfInfoEmpty()
-  updatePlayButton()
-  showMessage(
-    ui.files.length
-      ? `ディレクトリを変更しました: ${ui.baseDir}（NSF ${ui.files.length} 件）`
-      : `ディレクトリを変更しましたが、NSF ファイルが見つかりません: ${ui.baseDir}`,
-    ui.files.length === 0,
-  )
-  const first = ui.files[0]
-  if (first) await selectNsf(first.path)
+  await applyDirChange(res)
+}
+
+/** 「読込」ボタン: サーバー側でフォルダ選択ダイアログを開き、選んだディレクトリを読み込む */
+async function pickDir() {
+  const btn = $('dir-button')
+  if (btn.disabled) return
+  btn.disabled = true
+  btn.textContent = '選択中...'
+  let res
+  try {
+    res = await api('/api/dir/pick', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    })
+  } finally {
+    btn.disabled = false
+    btn.textContent = '読込'
+  }
+  if (!res || res.canceled) return
+  if (!res.ok) {
+    showMessage(res.error || 'ディレクトリを選択できませんでした。', true)
+    return
+  }
+  await applyDirChange(res)
 }
 
 // ---------------------------------------------------------------------------
@@ -674,6 +783,31 @@ function applyExpressionControls() {
   $('sustain-pedal-check').disabled = !exprOn
   $('pedal-style-select').value = ui.pedalStyle
   $('pedal-style-select').disabled = !exprOn || !ui.sustainPedal
+
+  // ピアノ表現がオンの間は、ベース／その他の音量は「強弱」プリセットが決めるため無効にしてグレーアウトする。
+  // マスター音量は全体音量として自動強弱にも掛かるため、オンの間も有効のままにする
+  for (const id of ['bass-volume-slider', 'other-volume-slider']) {
+    const slider = $(id)
+    if (!slider) continue
+    slider.disabled = exprOn
+    const label = slider.closest('label')
+    if (label) {
+      label.classList.toggle('disabled', exprOn)
+      label.title = exprOn
+        ? 'ピアノ表現がオンのため、ベース／その他の音量は「強弱」プリセットで決まります（マスター音量は有効です。ピアノ表現をオフにすると使えます）'
+        : ''
+    }
+  }
+  // マスター音量は常に有効（前の状態で無効になっていても戻す）
+  const masterSlider = $('master-volume-slider')
+  if (masterSlider) {
+    masterSlider.disabled = false
+    const masterLabel = masterSlider.closest('label')
+    if (masterLabel) {
+      masterLabel.classList.remove('disabled')
+      masterLabel.title = ''
+    }
+  }
 }
 
 /** ピアノ表現（piano-velocity による自動強弱・サスティンペダル）の設定を変更して保存する */
@@ -974,10 +1108,32 @@ async function applyState(data) {
 // 初期化
 // ---------------------------------------------------------------------------
 function bindEvents() {
-  $('dir-button').addEventListener('click', changeDir)
+  // 「読込」ボタンはフォルダ選択ダイアログを開く（パスを直接入力して Enter でも変更できる）
+  $('dir-button').addEventListener('click', pickDir)
   $('dir-input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') changeDir()
   })
+
+  // ファイル一覧の文字列検索（リアルタイム絞り込み・× ボタンや Esc でクリア）
+  const onFileSearch = (e) => {
+    ui.fileSearch = e.target.value
+    renderFiles({ resetScroll: true })
+  }
+  const clearFileSearch = () => {
+    ui.fileSearch = ''
+    $('file-search').value = ''
+    renderFiles({ resetScroll: true })
+    $('file-search').focus()
+  }
+  $('file-search').addEventListener('input', onFileSearch)
+  $('file-search').addEventListener('search', onFileSearch)
+  $('file-search').addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      clearFileSearch()
+    }
+  })
+  $('file-search-clear').addEventListener('click', clearFileSearch)
   $('play-button').addEventListener('click', togglePlayback)
   $('stop-button').addEventListener('click', () => control('stop'))
 

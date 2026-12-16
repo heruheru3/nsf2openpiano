@@ -172,6 +172,7 @@ body {
 
 /* ---------- 入力・ボタン ---------- */
 input[type='text'],
+input[type='search'],
 input[type='number'],
 select {
   width: 100%;
@@ -199,6 +200,7 @@ select:disabled {
 }
 
 input[type='text']:focus,
+input[type='search']:focus,
 input[type='number']:focus,
 select:focus {
   border-color: var(--gold);
@@ -309,6 +311,113 @@ input[type='checkbox'] {
 .dir-row input {
   min-width: 0;
   flex: 1;
+}
+
+/* ファイル一覧の検索欄・ABC インデックス */
+.file-tools {
+  margin-bottom: 8px;
+}
+
+.file-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.file-search-row input[type='search'] {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 9px;
+  font-family: var(--sans);
+  font-size: 12px;
+}
+
+/* ブラウザ標準のクリア × は使わず、専用のクリアボタンを表示する */
+.file-search-row input[type='search']::-webkit-search-cancel-button,
+.file-search-row input[type='search']::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.file-search-clear {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background 0.1s ease,
+    border-color 0.1s ease,
+    color 0.1s ease;
+}
+
+.file-search-clear:hover {
+  background: var(--gold-bg);
+  border-color: rgba(230, 192, 122, 0.5);
+  color: var(--gold-strong);
+}
+
+.file-filter-count {
+  flex: none;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.file-index {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+/* 300px 幅のファイルパネル（内側 268px）で 27 個が 2 段（14 + 13）に収まる幅 */
+.file-index-btn {
+  flex: none;
+  width: 16px;
+  min-width: 16px;
+  height: 20px;
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background 0.1s ease,
+    border-color 0.1s ease,
+    color 0.1s ease;
+}
+
+.file-index-btn:hover:not(:disabled) {
+  background: var(--gold-bg);
+  border-color: rgba(230, 192, 122, 0.5);
+  color: var(--gold-strong);
+}
+
+.file-index-btn:active:not(:disabled),
+.file-index-btn.flash {
+  background: var(--gold-bg);
+  border-color: var(--gold);
+  color: var(--gold-strong);
+}
+
+.file-index-btn:disabled {
+  opacity: 0.28;
+  cursor: default;
 }
 
 .list {
@@ -715,6 +824,16 @@ input[type='checkbox'] {
 
 .options .vol span {
   flex: none;
+}
+
+/* ピアノ表現がオンのときはベース／その他の音量スライダーを無効（グレーアウト）する */
+.options .vol.disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.options .vol.disabled input[type='range'] {
+  cursor: not-allowed;
 }
 
 .options .vol input[type='range'] {
