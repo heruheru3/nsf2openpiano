@@ -248,7 +248,8 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
     - テスト後、ユーザーは「Commando - Song 3」を再生したまま（OpenPiano タブは WS ブリッジ 4177 に自動再接続）
 
 ## 【未完了のタスク（次に実行するステップ）】
-- **ユーザーに GUI タブをリロードして確認してもらう**（GUI サーバー再起動済み PID 64852、`--dir Z:\Music\nsf_all` で起動。サイコロボタン（Z の隣）と、GUI サーバーの応答不能対策を確認。ユーザーは「Commando - Song 3」を再生中。Ys II 曲1 の音名補正はユーザー確認済み「完璧に直ってる」）
+- **ユーザーに GUI タブをリロードして確認してもらう**（GUI サーバー再起動済み PID 42776、`--dir Z:\Music\nsf_all` で起動。サイコロボタン（Z の隣）と、GUI サーバーの応答不能対策を確認。Ys II 曲1 の音名補正はユーザー確認済み「完璧に直ってる」）
+- GUI サーバーの応答不能は MCP 接続タイムアウト追加後も再発した（PID 64852 で数分後にメインスレッドが CPU 100% で回り続け、静的ファイルも返らない）。原因は未特定。症状が出たら `taskkill /PID <5180 の PID> /T /F` して `node gui-server.mjs --dir Z:\Music\nsf_all` で再起動する。調査用に `%TEMP%\gui_watchdog.mjs`（`--inspect` 起動＋固まったらスタック保存・自動再起動）を用意したが未実行
 - マスターピッチ補正の既知の制限: 補正（音符内の最頻値による音名確定）は |offset| >= 25 セントかつ集中度 0.5 以上の曲に限定。25 セント未満の曲はノートオン時の 1 点のままなので、同様のアタック上ずりがあっても補正されない（326 ファイルでは Ys II 14 音と Obocchama-kun 1 音だけが変化）。チューニング推定は曲の開始 15〜240 秒の音程分布から行う。Ys II 曲1 の OpenPiano 送信時は 1 フレームの低音・高速アルペジオにより warnings 60 件（音は鳴る）
 - 同音再アタック分割の既知の制限: 条件は「再トリガー書き込み + 音量上昇（+1 でも）」「同じ period + 周波数下位レジスタ書き込み + 音量 +4 以上（ノートオン直後 4 フレーム以内は除外）」「同じ period + 音量 +6 以上」。音量エンベロープだけで +1〜+3 の上げ幅かつ書き込みなしの再アタックは 1 音のまま残る。326 ファイルでは 60 ファイル +519 音（減少 0）の変化。全曲での見た目の確認は未実施
 - ディレイ除去の既知の制限: 同音程・同程度の長さ・1 フレーム以上の重なり・4 音以上連続・2 音程以上という条件の自動判定。オクターブ違いのディレイ、遅延 30 フレーム（0.5 秒）超、3 音以下のディレイは対象外。意図的な 2ch ユニゾンや同じ伴奏パターンを 2ch でずらす曲は誤って除去される可能性があるため、その場合は GUI のチェックを OFF か `--no-remove-delay` にする。d=1〜3 フレーム（17〜50ms）の短い重複（Wai Wai World, Zunou Senkan Galg, Gemfire 等）も除去対象になる
@@ -343,10 +344,10 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
 - サンプル NSF ディレクトリは `nfs2midi/nsffile_sample/`（326 ファイル）
 - **起動中のプロセス**:
   - OpenPiano dev サーバー: http://127.0.0.1:5173/（PID 36336、vite）
-  - GUI サーバー: http://127.0.0.1:5180/（PID 64852、`node gui-server.mjs --dir Z:\Music\nsf_all`、stdout/stderr は `%TEMP%\gui-server.out.log` / `.err.log`）
-  - GUI サーバーが起動した OpenPiano MCP サーバー（stdio 子プロセス、PID 67000、WS ブリッジ 4177）
+  - GUI サーバー: http://127.0.0.1:5180/（PID 42776、`node gui-server.mjs --dir Z:\Music\nsf_all`、stdout/stderr は `%TEMP%\gui-server.out.log` / `.err.log`）
+  - GUI サーバーが起動した OpenPiano MCP サーバー（stdio 子プロセス、PID 76000、WS ブリッジ 4177）
   - ブラウザに GUI タブと OpenPiano タブが開いている（MCP 再起動後は GUI タブのリロードが必要な場合がある）
-  - GUI サーバーが `/api/state` に応答しなくなることがあった（MCP 接続のハングが原因と推定。`src/openpiano-mcp.mjs` の `client.connect` に 10 秒のタイムアウトを追加済み）。それでも応答しない場合は GUI サーバーと MCP 子プロセスを止めて `node gui-server.mjs --dir Z:\Music\nsf_all` で再起動する（引数なしだと既定の `nsffile_sample` に戻るので注意）
+  - GUI サーバーが `/api/state` に応答しなくなることがある（`src/openpiano-mcp.mjs` の `client.connect` に 10 秒のタイムアウトを追加したが、追加後もメインスレッドが CPU 100% で回り続ける同様の停止が再発。原因は未特定）。応答しない場合は `taskkill /PID <PID> /T /F` で止めて `node gui-server.mjs --dir Z:\Music\nsf_all` で再起動する（引数なしだと既定の `nsffile_sample` に戻るので注意）
 - **ユーザー設定**: `settings.json` は現在 `{"masterVolume":0.8,"bassVolume":0.7,"otherVolume":0.7,"durationScale":0.5,"lengthThreshold":1,"pianoExpression":true,"pianoDynamic":"mf","sustainPedal":true,"pedalStyle":"dry","removeDelay":true}`（removeDelay は今回追加。ユーザーが GUI で変更した他の値は触らないこと）
 - ループ検出・連結の実装メモ:
   - `detectLoopFromNotes(notes, playHz, maxFrame, options)`: 既定 `checkSeconds=30`、`minMatchRate=0.98`、`minTailGroups=16`、`minPeriodSeconds=1`、`minPeriodEvents=4`
