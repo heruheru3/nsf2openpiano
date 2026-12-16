@@ -41,6 +41,7 @@ const ui = {
   pianoDynamic: 'mf',
   sustainPedal: true,
   pedalStyle: 'classical',
+  removeDelay: true,
   lastPlayKey: null,
   lastPlayAt: 0,
   defaults: { seconds: 30, probeSeconds: 120 },
@@ -84,6 +85,43 @@ function fmtTime(sec) {
   if (!Number.isFinite(sec) || sec < 0) return '—'
   const s = Math.floor(sec)
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+}
+
+const CHANNEL_LABELS = {
+  pulse1: '矩形波1',
+  pulse2: '矩形波2',
+  triangle: '三角波',
+  vrc6_pulse1: 'VRC6 矩形波1',
+  vrc6_pulse2: 'VRC6 矩形波2',
+  vrc6_saw: 'VRC6 ノコギリ波',
+  mmc5_pulse1: 'MMC5 矩形波1',
+  mmc5_pulse2: 'MMC5 矩形波2',
+  fds: 'FDS',
+}
+
+/** ディレイ除去の結果を表示用の短い文字列にする */
+function delaySummary(dl) {
+  if (!dl) return '—'
+  if (!dl.enabled) return 'オフ'
+  if (!dl.removedNotes) return 'ディレイ音符なし'
+  const groups = new Map()
+  for (const s of dl.segments || []) {
+    const key = `${s.source}->${s.target}:${s.delayFrames}`
+    const g = groups.get(key)
+    if (g) {
+      g.notes += s.notes
+      g.segments++
+    } else {
+      groups.set(key, { ...s, segments: 1 })
+    }
+  }
+  const parts = [...groups.values()].map((g) => {
+    const src = g.sourceLabel || CHANNEL_LABELS[g.source] || g.source
+    const dst = g.targetLabel || CHANNEL_LABELS[g.target] || g.target
+    const sec = Number.isFinite(g.delaySeconds) ? ` = ${g.delaySeconds.toFixed(3)}s` : ''
+    return `${src} → ${dst}（遅延 ${g.delayFrames}f${sec}、${g.notes} 音・${g.segments} 区間）`
+  })
+  return `${dl.removedNotes} 音を除去 — ${parts.join(' / ')}`
 }
 
 async function api(url, options) {
@@ -735,6 +773,9 @@ async function playSelected() {
         }`
       : '\nピアノ表現: オフ'
   }
+  if (res.delay) {
+    msg += `\nディレイ除去: ${delaySummary(res.delay)}`
+  }
   if (res.sound) {
     msg += '\nOpenPiano 画面の再生ボタン（▶）を押すと音が出ます。'
   }
@@ -808,6 +849,28 @@ function applyExpressionControls() {
       masterLabel.title = ''
     }
   }
+}
+
+/** ディレイ（遅延重複）除去チェックの表示を ui の状態に合わせる */
+function applyDelayControls() {
+  $('remove-delay-check').checked = !!ui.removeDelay
+}
+
+/** ディレイ（遅延重複）除去の設定を変更して保存する */
+async function setRemoveDelay(removeDelay) {
+  const res = await api('/api/delay', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ removeDelay }),
+  })
+  if (!res.ok) {
+    showMessage(res.error || 'ディレイ除去の設定を保存できませんでした。', true)
+    applyDelayControls()
+    return
+  }
+  ui.removeDelay = res.settings.removeDelay
+  applyDelayControls()
+  await reapplySettings(`ディレイ除去を${ui.removeDelay ? '有効' : '無効'}に設定しました。`)
 }
 
 /** ピアノ表現（piano-velocity による自動強弱・サスティンペダル）の設定を変更して保存する */
@@ -973,6 +1036,11 @@ function renderStatus(data) {
   $('st-bass').textContent = bassText
   $('st-bass').title = bassText
 
+  // ディレイ除去（矩形波2chの遅延重複）
+  const delayText = pb.title ? delaySummary(pb.delay) : '—'
+  $('st-delay').textContent = delayText
+  $('st-delay').title = delayText
+
   // ピアノ表現（自動強弱・サスティンペダル）
   let exprText = '—'
   if (pb.expression) {
@@ -1101,6 +1169,10 @@ async function applyState(data) {
   if (typeof settings.pedalStyle === 'string') ui.pedalStyle = settings.pedalStyle
   applyExpressionControls()
 
+  // ディレイ除去の同期
+  if (typeof settings.removeDelay === 'boolean') ui.removeDelay = settings.removeDelay
+  applyDelayControls()
+
   renderStatus(data)
 }
 
@@ -1157,6 +1229,11 @@ function bindEvents() {
   })
   $('pedal-style-select').addEventListener('change', (e) => {
     setExpression({ pedalStyle: e.target.value })
+  })
+
+  // ディレイ（遅延重複）除去
+  $('remove-delay-check').addEventListener('change', (e) => {
+    setRemoveDelay(e.target.checked)
   })
 
   // 曲リスト: シングルクリックで選択＋再生（イベント委譲）。星ボタンはお気に入りのトグル

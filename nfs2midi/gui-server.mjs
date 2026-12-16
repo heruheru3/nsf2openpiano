@@ -23,7 +23,7 @@ import { detectNsfLoop, buildLoopedNotes, LOOP_REPEATS } from './src/loop-detect
 import { connectOpenPiano, DEFAULT_OPENPIANO_DIR } from './src/openpiano-mcp.mjs'
 
 const PUBLIC_DIR = join(ROOT_DIR, 'public')
-const opts = parseCliArgs(process.argv.slice(2), ['help'])
+const opts = parseCliArgs(process.argv.slice(2), ['help', 'no-remove-delay'])
 
 if (opts.help) {
   printHelp()
@@ -62,6 +62,8 @@ const DEFAULT_LENGTH_THRESHOLD = 0.75
 /** ピアノ表現（piano-velocity による自動強弱・サスティンペダル）の既定値 */
 const DEFAULT_PIANO_EXPRESSION = true
 const DEFAULT_SUSTAIN_PEDAL = true
+/** 矩形波 2ch のディレイ（エコー）音符を自動除去するかどうかの既定値 */
+const DEFAULT_REMOVE_DELAY = true
 
 function clampVolume(v, fallback = DEFAULT_VOLUME) {
   const n = Number(v)
@@ -101,6 +103,7 @@ function loadSettings() {
     if (raw && PIANO_DYNAMICS.includes(raw.pianoDynamic)) out.pianoDynamic = raw.pianoDynamic
     if (raw && typeof raw.sustainPedal === 'boolean') out.sustainPedal = raw.sustainPedal
     if (raw && PEDAL_STYLES.includes(raw.pedalStyle)) out.pedalStyle = raw.pedalStyle
+    if (raw && typeof raw.removeDelay === 'boolean') out.removeDelay = raw.removeDelay
     return out
   } catch {
     return {}
@@ -146,6 +149,9 @@ let exportPianoExpression = savedSettings.pianoExpression ?? DEFAULT_PIANO_EXPRE
 let exportPianoDynamic = savedSettings.pianoDynamic ?? DEFAULT_PIANO_DYNAMIC
 let exportSustainPedal = savedSettings.sustainPedal ?? DEFAULT_SUSTAIN_PEDAL
 let exportPedalStyle = savedSettings.pedalStyle ?? DEFAULT_PEDAL_STYLE
+/** ディレイ（エコー）音符の自動除去。`--no-remove-delay` → settings.json → 既定 有効 */
+let exportRemoveDelay =
+  opts['no-remove-delay'] === true ? false : (savedSettings.removeDelay ?? DEFAULT_REMOVE_DELAY)
 
 function settingsPayload() {
   return {
@@ -158,6 +164,7 @@ function settingsPayload() {
     pianoDynamic: exportPianoDynamic,
     sustainPedal: exportSustainPedal,
     pedalStyle: exportPedalStyle,
+    removeDelay: exportRemoveDelay,
   }
 }
 
@@ -229,6 +236,7 @@ const playback = {
   loopFallback: false,
   tempo: null,
   bass: null,
+  delay: null,
   expression: null,
   seconds: null,
   sending: false,
@@ -558,6 +566,7 @@ async function collectState() {
       loopFallback: playback.loopFallback,
       tempo: playback.tempo,
       bass: playback.bass,
+      delay: playback.delay,
       expression: playback.expression,
       sending: playback.sending,
       error: playback.error,
@@ -632,6 +641,20 @@ function handleThreshold(body) {
     return { ok: false, error: 'しきい値は 0.5〜4 の数値で指定してください（4分音符 = 1）。' }
   }
   exportLengthThreshold = clampLengthThreshold(v)
+  saveSettings()
+  return { ok: true, settings: settingsPayload() }
+}
+
+/** ディレイ（エコー）音符の自動除去を変更して保存する */
+function handleDelay(body) {
+  if (body.removeDelay != null) {
+    if (typeof body.removeDelay !== 'boolean') {
+      return { ok: false, error: 'removeDelay は true または false で指定してください。' }
+    }
+    exportRemoveDelay = body.removeDelay
+  } else {
+    return { ok: false, error: 'removeDelay を指定してください。' }
+  }
   saveSettings()
   return { ok: true, settings: settingsPayload() }
 }
@@ -847,9 +870,10 @@ function buildScore(
     pianoDynamic,
     sustainPedal,
     pedalStyle,
+    removeDelay,
   },
 ) {
-  const result = { extracted: null, opNotes: null, pedals: [], loop: null, tempo: null, bass: null }
+  const result = { extracted: null, opNotes: null, pedals: [], loop: null, tempo: null, bass: null, delay: null }
 
   // OpenPiano 形式へ変換した音符に、ピアノ表現（自動強弱・サスティンペダル）を付ける
   const finalize = (opNotes, sourceNotes, tempo) => {
@@ -868,12 +892,13 @@ function buildScore(
   }
 
   if (loopMode) {
-    const probe = detectNsfLoop(file, { song: songNo, probeLengths: PROBE_LENGTHS })
+    const probe = detectNsfLoop(file, { song: songNo, probeLengths: PROBE_LENGTHS, removeDelay })
     if (probe.found) {
       const loopStartFrame = probe.loopStartFrame
       const loopEndFrame = loopStartFrame + probe.periodFrames
       const endSeconds = Math.min(probe.seconds, (loopEndFrame + 1) / probe.playHz)
-      const raw = extractNsfNotes(file, { song: probe.song, seconds: endSeconds })
+      const raw = extractNsfNotes(file, { song: probe.song, seconds: endSeconds, removeDelay })
+      result.delay = raw.delay
       // 送信前に「イントロ + ループ本体 × LOOP_REPEATS 周」を連結しておく
       // （OpenPiano 側ではシークなしで、つなぎ目もそのまま弾ける）
       const looped = buildLoopedNotes(
@@ -914,10 +939,11 @@ function buildScore(
     }
   }
   // ループなし、または検出できなかった場合: 指定秒数をそのまま抽出
-  const extracted = extractNsfNotes(file, { song: songNo, seconds })
+  const extracted = extractNsfNotes(file, { song: songNo, seconds, removeDelay })
   result.extracted = extracted
   result.tempo = extracted.tempo
   result.bass = extracted.bass
+  result.delay = extracted.delay
   finalize(
     toOpenPianoNotes(extracted.notes, extracted.playHz, {
       masterVolume,
@@ -1043,6 +1069,7 @@ async function handlePlay(body) {
       pianoDynamic: exportPianoDynamic,
       sustainPedal: exportSustainPedal,
       pedalStyle: exportPedalStyle,
+      removeDelay: exportRemoveDelay,
     })
     const opNotes = built.opNotes
     if (!opNotes || !opNotes.length) {
@@ -1103,6 +1130,28 @@ async function handlePlay(body) {
           totalNotes: built.extracted?.notes?.length ?? null,
         }
       : null
+    // ディレイ除去の結果（除去した側のチャンネル・遅延・区間）
+    const delayLabels = Object.fromEntries(
+      Object.entries(built.extracted?.stats?.perChannel ?? {}).map(([id, s]) => [id, s.label]),
+    )
+    playback.delay = built.delay
+      ? {
+          enabled: built.delay.enabled,
+          removedNotes: built.delay.removedNotes ?? 0,
+          detectedNotes: built.delay.detectedNotes ?? null,
+          segments: (built.delay.segments ?? []).map((s) => ({
+            source: s.source,
+            target: s.target,
+            sourceLabel: delayLabels[s.source] ?? s.source,
+            targetLabel: delayLabels[s.target] ?? s.target,
+            delayFrames: s.delayFrames,
+            delaySeconds: s.delaySeconds,
+            notes: s.notes,
+            fromSeconds: s.fromSeconds,
+            toSeconds: s.toSeconds,
+          })),
+        }
+      : null
     playback.expression = exportPianoExpression
       ? {
           enabled: true,
@@ -1129,6 +1178,7 @@ async function handlePlay(body) {
       loopFallback: loopMode && !built.loop,
       tempo: built.tempo,
       bass: playback.bass,
+      delay: playback.delay,
       expression: playback.expression,
       warnings: Array.isArray(res.warnings) ? res.warnings : [],
       sound: reapply ? null : (res.sound ?? null),
@@ -1316,6 +1366,9 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/expression') {
       return sendJson(res, handleExpression(await readBody(req)))
     }
+    if (req.method === 'POST' && pathname === '/api/delay') {
+      return sendJson(res, handleDelay(await readBody(req)))
+    }
     if (req.method === 'GET') {
       return serveStatic(res, pathname)
     }
@@ -1343,6 +1396,7 @@ server.listen(GUI_PORT, GUI_HOST, () => {
   console.log(
     `ピアノ表現           :  ${exportPianoExpression ? `有効（強弱 ${exportPianoDynamic} / ペダル ${exportSustainPedal ? exportPedalStyle : 'なし'}）` : '無効'}`,
   )
+  console.log(`ディレイ除去         :  ${exportRemoveDelay ? '有効（矩形波2chの遅延重複を除去）' : '無効'}`)
   // 起動時に MCP サーバー（と WS ブリッジ 4177）を立ち上げておく
   ensureMcp()
     .then(() => console.log(`MCP サーバー起動済み（モード: ${mcp?.mode}）`))
@@ -1380,6 +1434,7 @@ function printHelp() {
   --length-threshold V  レガートカット対象外のしきい値 0.5〜4 拍（4分音符 = 1。既定: 0.75 = 付点八分音符相当）
   --seconds S         ループ OFF 時に抽出する長さ（秒。既定: 30）
   --probe S           ループ検出に使うエミュレーション長（秒。既定: 120）
+  --no-remove-delay   矩形波2chのディレイ（同じ旋律を遅らせて重ねるエコー）音符を除去しない（既定: 除去する）
   -h, --help          このヘルプを表示
 `)
 }

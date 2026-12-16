@@ -381,14 +381,166 @@ function detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels)
   return notes
 }
 
+// ---------------------------------------------------------------------------
+// ディレイ（エコー）音符の除去
+// ---------------------------------------------------------------------------
+// 矩形波 2ch のうち片方が、もう片方と同じ旋律を数フレーム遅らせて重ねて鳴らす
+// 「ディレイ（エコー）」の曲がある（例: ゼルダの伝説 曲1、SDガンダム外伝 など）。
+// 遅れて鳴っている側の音符は元の旋律と重複するため、OpenPiano では弾きにくく濁る。
+// 同じ音程・同じ長さ・一定の遅延フレームで重なって鳴っている連続フレーズを
+// ディレイとみなし、遅れて鳴っている側（ディレイ側）の音符を除去する。
+/** ディレイ判定の既定値 */
+export const DELAY_DEFAULTS = {
+  /** 遅延の上限（フレーム。60Hz で 0.5 秒） */
+  maxDelayFrames: 30,
+  /** ディレイとみなす連続一致音符数の下限 */
+  minRun: 4,
+  /** 対応する音符の長さの許容差（フレーム） */
+  durationTolerance: 2,
+  /** 元の音符と遅れた音符が重なって鳴っている最小フレーム数（交互奏法を除外する） */
+  minOverlapFrames: 1,
+  /** ラン内に必要な音程の種類（同音連打だけの偶然の一致を除外する） */
+  minDistinctPitches: 2,
+}
+
+/** ディレイの対象にする矩形波チャンネルのペア（[元, ディレイ側の候補]） */
+export const DELAY_PAIRS = [
+  ['pulse1', 'pulse2'],
+  ['vrc6_pulse1', 'vrc6_pulse2'],
+  ['mmc5_pulse1', 'mmc5_pulse2'],
+]
+
+/**
+ * 音符列からディレイ音符を検出する（音符は変更しない）。
+ * 各ペアについて両方向（A→B、B→A）を調べ、遅れて鳴っている側の音符を返す。
+ *
+ * @param {Array} notes 抽出済みの音符
+ * @param {{ playHz?: number, maxDelayFrames?: number, minRun?: number, durationTolerance?: number,
+ *           minOverlapFrames?: number, minDistinctPitches?: number, pairs?: string[][] }} [options]
+ * @returns {{ removed: Set<object>, segments: Array<object> }}
+ */
+export function detectDelayNotes(notes, options = {}) {
+  const playHz = options.playHz
+  const maxDelayFrames = options.maxDelayFrames ?? DELAY_DEFAULTS.maxDelayFrames
+  const minRun = options.minRun ?? DELAY_DEFAULTS.minRun
+  const durationTolerance = options.durationTolerance ?? DELAY_DEFAULTS.durationTolerance
+  const minOverlapFrames = options.minOverlapFrames ?? DELAY_DEFAULTS.minOverlapFrames
+  const minDistinctPitches = options.minDistinctPitches ?? DELAY_DEFAULTS.minDistinctPitches
+
+  const removed = new Set()
+  const segments = []
+  // 同じ矩形波ファミリーの中でのみ、両方向（pulse1→pulse2 と pulse2→pulse1）を調べる
+  const pairList = []
+  for (const [a, b] of options.pairs ?? DELAY_PAIRS) {
+    pairList.push([a, b], [b, a])
+  }
+
+  for (const [srcId, dstId] of pairList) {
+    const src = notes.filter((n) => n.ch === srcId)
+    const dst = notes.filter((n) => n.ch === dstId)
+    if (src.length < minRun || dst.length < minRun) continue
+
+    let best = null
+    for (let d = 1; d <= maxDelayFrames; d++) {
+      // src を (開始フレーム + d, 音程) で引ける索引にする
+      const index = new Map()
+      for (const a of src) {
+        const key = `${a.startFrame + d}:${a.midi}`
+        let arr = index.get(key)
+        if (!arr) index.set(key, (arr = []))
+        arr.push(a)
+      }
+      // dst の各音符が、src の対応する音符と同音程・同程度の長さで重なっているか
+      const hit = new Array(dst.length).fill(false)
+      for (let i = 0; i < dst.length; i++) {
+        const b = dst[i]
+        const arr = index.get(`${b.startFrame}:${b.midi}`)
+        if (!arr) continue
+        const matched = arr.some(
+          (a) =>
+            Math.abs(a.endFrame - a.startFrame - (b.endFrame - b.startFrame)) <= durationTolerance &&
+            Math.min(a.endFrame, b.endFrame) - b.startFrame >= minOverlapFrames,
+        )
+        if (matched) hit[i] = true
+      }
+      // 一致が連続するランを求め、条件を満たすランだけで評価する
+      const runs = []
+      let validCount = 0
+      let i = 0
+      while (i < dst.length) {
+        if (!hit[i]) {
+          i++
+          continue
+        }
+        let j = i
+        while (j < dst.length && hit[j]) j++
+        if (j - i >= minRun) {
+          const run = dst.slice(i, j)
+          const distinct = new Set(run.map((n) => n.midi)).size
+          if (distinct >= minDistinctPitches) {
+            runs.push(run)
+            validCount += run.length
+          }
+        }
+        i = j
+      }
+      // 有効なランの音符数が最大の遅延を採用（同数なら小さい遅延を優先）
+      if (validCount > 0 && (!best || validCount > best.validCount)) {
+        best = { d, runs, validCount }
+      }
+    }
+    if (!best) continue
+
+    for (const run of best.runs) {
+      const fromFrame = run[0].startFrame
+      const toFrame = run[run.length - 1].endFrame
+      segments.push({
+        source: srcId,
+        target: dstId,
+        delayFrames: best.d,
+        delaySeconds: playHz ? Math.round((best.d / playHz) * 10000) / 10000 : null,
+        fromFrame,
+        toFrame,
+        fromSeconds: playHz ? Math.round((fromFrame / playHz) * 1000) / 1000 : null,
+        toSeconds: playHz ? Math.round((toFrame / playHz) * 1000) / 1000 : null,
+        notes: run.length,
+        distinctPitches: new Set(run.map((n) => n.midi)).size,
+      })
+      for (const n of run) removed.add(n)
+    }
+  }
+  segments.sort((a, b) => a.fromFrame - b.fromFrame)
+  return { removed, segments }
+}
+
+/**
+ * ディレイ音符を除去した新しい音符列を返す（入力の notes は変更しない）。
+ * @param {Array} notes
+ * @param {Parameters<typeof detectDelayNotes>[1]} [options]
+ */
+export function removeDelayNotes(notes, options = {}) {
+  const { removed, segments } = detectDelayNotes(notes, options)
+  if (!removed.size) {
+    return { notes: notes.slice(), removedNotes: 0, detectedNotes: notes.length, segments: [] }
+  }
+  return {
+    notes: notes.filter((n) => !removed.has(n)),
+    removedNotes: removed.size,
+    detectedNotes: notes.length,
+    segments,
+  }
+}
+
 /**
  * NSF ファイルから指定曲の音符を抽出する。
  * 対象は矩形波1・2・三角波に加え、NSF ヘッダの expansion に応じて
  * VRC6 / FDS / N163 / MMC5 のチャンネル（channelsFor を参照）。
  * 音符はチップの実際の状態（NsfPlayer で 1 フレームずつ進めたフレーム末の状態）から検出する。
+ * 矩形波 2ch で同じ旋律を遅らせて重ねるディレイ（エコー）は、遅れて鳴っている側の音符を
+ * 自動で除去する（options.removeDelay: false で無効）。
  *
  * @param {Uint8Array} file NSF ファイルのバイト列
- * @param {{ song?: number, seconds?: number }} [options] song は 1 始まり
+ * @param {{ song?: number, seconds?: number, removeDelay?: boolean, delayOptions?: object }} [options] song は 1 始まり
  *   （旧 options.writes は後方互換のため受け付けるが、チップ状態が必要なため使わない）
  * @returns {{
  *   info: import('@xromdev/nsf').NsfInfo,
@@ -399,6 +551,7 @@ function detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels)
  *   stats: Record<string, unknown>,
  *   bass: Record<string, unknown>,
  *   tempo: Record<string, unknown>,
+ *   delay: { enabled: boolean, detectedNotes: number, removedNotes: number, segments: Array<object> },
  * }}
  */
 export function extractNsfNotes(file, options = {}) {
@@ -414,7 +567,28 @@ export function extractNsfNotes(file, options = {}) {
 
   const { states, writes } = traceApuFrames(file, song, maxFrame, channels)
   const dropped = { pitchOutOfRange: 0, tooShort: 0 }
-  const notes = detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels)
+  const detectedNotes = detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels)
+
+  // 矩形波 2ch のディレイ（エコー）音符を除去する
+  const delayEnabled = options.removeDelay !== false
+  const delay = {
+    enabled: delayEnabled,
+    detectedNotes: detectedNotes.length,
+    removedNotes: 0,
+    segments: [],
+  }
+  let notes = detectedNotes
+  if (delayEnabled) {
+    const delayResult = removeDelayNotes(detectedNotes, {
+      playHz,
+      ...(options.delayOptions ?? {}),
+    })
+    if (delayResult.removedNotes > 0) {
+      notes = delayResult.notes
+      delay.removedNotes = delayResult.removedNotes
+      delay.segments = delayResult.segments
+    }
+  }
 
   // ベースパート（低音域担当チャンネル）を判定し、各音符に bass フラグを付ける
   const bass = detectBassPart(notes, channels)
@@ -431,11 +605,11 @@ export function extractNsfNotes(file, options = {}) {
     notes,
     playHz,
     dropped,
-    { totalWrites: writes.length, frames: maxFrame },
+    { totalWrites: writes.length, frames: maxFrame, delay },
     channels,
   )
 
-  return { info, song, seconds, playHz, notes, stats, bass, tempo }
+  return { info, song, seconds, playHz, notes, stats, bass, tempo, delay }
 }
 
 // ---------------------------------------------------------------------------

@@ -28,6 +28,7 @@ const BOOLEAN_KEYS = [
   'loop',
   'no-piano-expression',
   'no-pedal',
+  'no-remove-delay',
 ]
 const opts = parseCliArgs(process.argv.slice(2), BOOLEAN_KEYS)
 
@@ -91,6 +92,8 @@ const pedalStyle =
   typeof opts['pedal-style'] === 'string' && PEDAL_STYLES.includes(opts['pedal-style'])
     ? opts['pedal-style']
     : DEFAULT_PEDAL_STYLE
+// 矩形波2chのディレイ（同じ旋律を遅らせて重ねるエコー）音符を除去するか。既定は除去する
+const removeDelay = !opts['no-remove-delay']
 
 if (opts.list) {
   const { parseNsf } = await import('@xromdev/nsf')
@@ -129,7 +132,7 @@ if (loopMode) {
   )
   let probe
   try {
-    probe = detectNsfLoop(file, { song, probeLengths })
+    probe = detectNsfLoop(file, { song, probeLengths, removeDelay })
   } catch (err) {
     console.error('NSF の解析に失敗しました:', err instanceof Error ? err.message : err)
     process.exit(1)
@@ -139,7 +142,7 @@ if (loopMode) {
     const loopEndFrame = probe.loopStartFrame + probe.periodFrames
     const endSeconds = Math.min(probe.seconds, (loopEndFrame + 1) / probe.playHz)
     // 検出したループに合わせて、イントロ + ループ 1 周分の音符を取り出す
-    const raw = extractNsfNotes(file, { song: probe.song, seconds: endSeconds })
+    const raw = extractNsfNotes(file, { song: probe.song, seconds: endSeconds, removeDelay })
     // 送信前に「イントロ + ループ本体 × LOOP_REPEATS 周」を連結しておく
     // （OpenPiano 側ではシークなしで、つなぎ目もそのまま弾ける）
     const looped = buildLoopedNotes(
@@ -178,7 +181,7 @@ if (loopMode) {
     )
   } else {
     console.log('ループを検出できませんでした。先頭から曲末まで再生し、終わったら最初から繰り返します。')
-    extracted = extractNsfNotes(file, { song, seconds })
+    extracted = extractNsfNotes(file, { song, seconds, removeDelay })
     opNotes = finalizeNotes(
       toOpenPianoNotes(extracted.notes, extracted.playHz, {
         masterVolume,
@@ -194,7 +197,7 @@ if (loopMode) {
   }
 } else {
   try {
-    extracted = extractNsfNotes(file, { song, seconds })
+    extracted = extractNsfNotes(file, { song, seconds, removeDelay })
   } catch (err) {
     console.error('NSF の抽出に失敗しました:', err instanceof Error ? err.message : err)
     process.exit(1)
@@ -255,6 +258,34 @@ for (const [id, s] of Object.entries(stats.perChannel)) {
   if (!s.notes) continue
   console.log(`  ${s.label}: ${s.notes} 音（${s.minMidiName}〜${s.maxMidiName}）`)
 }
+if (extracted.delay) {
+  const dl = extracted.delay
+  if (!dl.enabled) {
+    console.log('ディレイ除去: 無効（矩形波2chの遅延重複もそのまま演奏）')
+  } else if (!dl.removedNotes) {
+    console.log('ディレイ除去: 有効（ディレイ音符なし）')
+  } else {
+    const labelOf = (id) => stats.perChannel[id]?.label ?? id
+    const groups = new Map()
+    for (const s of dl.segments) {
+      const key = `${s.source}->${s.target}:${s.delayFrames}`
+      const g = groups.get(key)
+      if (g) {
+        g.notes += s.notes
+        g.segments++
+      } else {
+        groups.set(key, { ...s, segments: 1 })
+      }
+    }
+    const parts = [...groups.values()].map(
+      (g) =>
+        `${labelOf(g.source)} → ${labelOf(g.target)}（遅延 ${g.delayFrames}f = ${g.delaySeconds != null ? `${g.delaySeconds.toFixed(3)}s` : '?'}、${g.notes} 音・${g.segments} 区間）`,
+    )
+    console.log(
+      `ディレイ除去: 有効 — ${parts.join(' / ')} の遅延音符を除去（検出 ${dl.detectedNotes} 音 → ${dl.detectedNotes - dl.removedNotes} 音）`,
+    )
+  }
+}
 
 if (!opNotes.length) {
   console.error(
@@ -283,6 +314,7 @@ if (opts.json) {
         seconds: extracted.seconds,
         playHz,
         loop,
+        delay: extracted.delay,
         stats,
         notes: extracted.notes,
         openpianoNotes: opNotes,
@@ -463,6 +495,7 @@ function printHelp() {
   --piano-dynamic D  ピアノ表現の強弱 ppp/pp/p/mp/mf/f/ff/fff（既定: mf）
   --no-pedal       サスティンペダルを付けない
   --pedal-style S  サスティンペダルのスタイル dry/classical/romantic/wet（既定: classical）
+  --no-remove-delay  矩形波2chのディレイ（同じ旋律を遅らせて重ねるエコー）音符を除去しない（既定: 除去する）
   --loop           NSF のループを自動検出し、イントロ + ループ 10 周を連結して流しっぱなし再生（MCP 接続を維持）
   --probe S        --loop のループ検出に使うエミュレーション長（秒）。未指定時は 120 秒 → 見つからなければ 240 秒
   --title T        OpenPiano に表示するタイトル（既定: "<NSFタイトル> - Song N"）

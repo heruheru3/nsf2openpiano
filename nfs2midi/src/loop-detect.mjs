@@ -143,7 +143,12 @@ export function detectNsfLoop(file, options = {}) {
   let result = null
   for (const seconds of lengths) {
     const maxFrame = Math.ceil(seconds * playHz)
-    const extracted = extractNsfNotes(file, { song, seconds })
+    const extracted = extractNsfNotes(file, {
+      song,
+      seconds,
+      removeDelay: options.removeDelay,
+      delayOptions: options.delayOptions,
+    })
     const loop = detectLoopFromNotes(extracted.notes, playHz, maxFrame, options)
     result = { info, song, seconds, playHz, maxFrame, ...loop }
     if (loop.found) return result
