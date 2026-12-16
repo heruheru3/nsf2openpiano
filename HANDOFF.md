@@ -183,12 +183,33 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
     - ブラウザ（新規タブ→テスト後閉じる）: チェック ON、ラベル表示、状態カード「ディレイ除去: 63 音を除去 — 矩形波1 → 矩形波2（遅延 5f = 0.083s、63 音・1 区間）」、UI から OFF→「オフ」・「ディレイ除去を無効に設定しました。再生中の曲に適用しました。」、ON→「63 音を除去 — …」・「…有効に設定しました。再生中の曲に適用しました。」、コンソールエラーなし、再生パネルのレイアウト崩れなし（横はみ出しなし）
     - サンプル 326 ファイル（nsffile_sample）の開始曲 15 秒スキャン（最終条件）: ヒット 14 ファイル・エラー 0・18.6 秒。内訳: Bonks Adventure JP（d=16, 4 音）/ Final Fantasy III 曲1（d=10, 6 音）/ Gemfire (Royal Blood)（d=3, 130 音）/ Gyruss FDS（d=3, 5 音）/ Hi no Tori Houou-hen（d=6, 24 音）/ Namco Classic II（d=6, 38 音）/ Nekketsu Kakutou Densetsu 曲33（d=9, 10 音）/ SD Gundam Gaiden（d=5, 16 音）/ STED（d=12, 12 音）/ Shanghai（d=4, 20 音）/ Wai Wai World（d=1, 10 音）/ Warpman（d=5, 8 音）/ What's Michael FDS（d=3, 16 音）/ Zunou Senkan Galg（d=2, 37 音）
     - **Z:\Music\nsf_all 全体（1577 ファイル）のスキャンは 17 分以上完了せず中断**（タイムアウト付きの抽出が未実装で、極端に重い NSF がある模様）。Z 側は Zelda 曲1 と SD Gundam 3 曲20 の個別検証のみ
+- **今回の変更: 音量エンベロープによる同音再アタックの分割（Zelda 曲1 F4→F4、Pooyan 曲3 など）**
+  - 背景: ユーザー指摘「Legend of Zelda, The ...nsf 1曲目、2 秒付近は FFG# となるはずが F〜G# になってしまう。おそらくボリュームエンベロープを調整することで音符を分割している。2 つの音に分割できるか」＋「Pooyan (1985-09-20)(Konami)(Hudson)(Hudson).nsf 3曲目も同じ」
+  - 原因（APU 状態のダンプで確認）:
+    - **Zelda 曲1**: pulse2 の F4 は 100 フレームで開始し、120 フレームで `$4007<=09`（再トリガー書き込み）＋ `$4006<=40` を書いて音量を 6→7→8→9 と上げ直す（140 フレームで A#4 に変化）。再アタック時に period が 319→320 と 1 カウント揺れるため旧条件 `cur.period === prev.period` を満たさず、音量上昇も +1 ずつで LEVEL_JUMP=6 に届かないため、100-140 の 1 音に統合されていた。pulse1 側（5 フレーム遅れのディレイ）も同様
+    - **Pooyan 曲3**: pulse1 の D5 (10-32) が正しくは 10-21 D5 + 21-32 D5、E5 (53-74) が 53-64 E5 + 64-74 E5、D5 (96-128) が 96-106 + 106-117 + 117-128。再アタック時に `$4002<=同じ値` と `$4000`（音量 7）を書いて音量を 3→7（+4）に戻す。`$4003` は書かず LEVEL_JUMP=6 未満なので 1 音に統合されていた
+  - 実装（`src/extract.mjs` の `detectNotesFromApu`）:
+    - 再トリガー書き込み（`retriggerAddrs`: pulse1 `$4003` / pulse2 `$4007` / MMC5 `$5003`,`$5007` / FDS `$4083`）がある場合、`samePeriod` でなくても同じ半音（半音未満の変化）のまま音量が上がっていれば（`cur.level > prev.level`、+1 でも）新規ノートにする → Zelda の 6→7 を拾う
+    - `CHANNELS` に `frequencyAddrs` を追加（pulse1 `[0x4002]` / pulse2 `[0x4006]`。周波数下位レジスタのみ）。同じ period のままこのレジスタが書き直され、音量が `RETRIGGER_LEVEL_JUMP = 4` 以上上昇したら再アタックとみなす → Pooyan の 3→7（+4）を拾う。ただしノートオンから `VELOCITY_PEAK_FRAMES = 4` フレーム以内のアタック立ち上がり（2→4→5→9 など）は分割しない
+    - `LEVEL_JUMP` は 6 のまま（トレモロ対策を維持）。判定は `(retrigger && (samePeriod || levelRise)) || (samePeriod && freqWrite && level - prevLevel >= 4 && framesSinceStart > 4) || levelJump`
+    - 途中の試行錯誤（ハマり）:
+      1. LEVEL_JUMP を 6→4 に下げるだけ → DQ3 開始曲（song 3）のアタック立ち上がり 10→15（+5、`$4000` のみの書き込み）を細切れに拾い、62 音→124 音に増えた（A4 が 0-1, 1-23, 23-24, 24-26, 26-27, 27-40 のように分裂）。撤回
+      2. frequencyAddrs に `$4002` と `$4006` を入れて「書き込み + 音量上昇（幅不問）」にすると、Zelda は音量更新のたびに `$4004/$4005/$4006/$4000/$4002/$4001` を全部書き直すため、+1 の音量上昇でも分割され、Zelda 曲1 が 229 音→613 音に細切れ化（100-102, 102-104, 104-120…）。`RETRIGGER_LEVEL_JUMP=4` と `$4002`/`$4006` のみに絞って解決
+      3. アタック中の上昇（Tetsuwan Atom pulse2 の 2→4→5→9、Double Moon Densetsu、Castle Quest）を分割してしまう問題 → `framesSinceStart > VELOCITY_PEAK_FRAMES` で除外。Tetsuwan Atom の pulse2 は 0-6 C5, 6-12 G4, 12-18 E4… の 6 フレームアルペジオに戻った
+  - 検証:
+    - Zelda 曲1 30 秒: OFF 229 音 / ON 215 音、ディレイ除去 14 音（冒頭の F4 が 2 音になったため 12→14）。2 秒付近の pulse2 = `100-120:F4 120-140:F4 140-160:A#4 160-170:G#4 170-180:F#4 180-307:G#4`。pulse1 も `105-125:F4 125-145:F4` に分割されディレイ除去される。テンポ ON 90 BPM / confidence 0.92（OFF 0.81）
+    - Pooyan 曲3 15 秒: 159 音（pulse1 93 / pulse2 0 / triangle 66）。pulse1 先頭: `0-10:F#5 10-21:D5 21-32:D5 32-37:E5 37-42:F#5 42-53:G5 53-64:E5 64-74:E5 74-85:A5 85-96:F#5 96-106:D5 106-117:D5 117-128:D5 128-133:E5 …`（同音再アタックが 2〜3 音に分割、ディレイ除去なし）。ループ検出 = 周期 11.383s / イントロ 0 / 一致率 100% / 120 音/周 × 10 周 = 1200 音、テンポ 84.5 BPM
+    - Zelda 曲1 ループ検出（120 秒プローブ）: 周期 79.997s / イントロ 0 / 一致率 100% / 670 音/周 × 10 周 = 6680 音（前回 634 音/周から増加）、delayRemoved=14、テンポ 90 BPM / confidence 0.85
+    - 回帰: DQ3 開始曲（song 3）の 6 秒抽出は pulse1 `0-23:A4 23-26:A4 26-40:A4 40-53:G4 …` の従来の `$4003` 再トリガー分割のみで、LEVEL_JUMP=4 のときの細切れは解消（15 秒で 62 音のまま）。SD Gundam 3 曲20 は OFF 513 / ON 399 / delay 114 で不変。DQ1 は 15 秒の音符数が修正前と一致（326 ファイルの差分リストに現れない）
+    - 326 ファイル（nsffile_sample）開始曲 15 秒・removeDelay OFF の修正前後: **60 ファイルで音符数が増加（減少 0）、合計 +519 音**。主な増加: L'Empereur 92→224（+132、同音連打 E4 E4 E4 / D4 D4 D4 等の分割。pulse1 先頭 `3-15:E4 15-19:E4 19-27:E4 27-35:D4 35-43:D4 43-59:D4 …` で 4〜16 フレームの自然な連打）/ Honoo no Toukyuuji 367→408（+41）/ Napoleon Senki 178→213（+35）/ Keroppi 315→334（+19）/ TMNT II 301→318（+17）/ 悪魔城伝説 JP 517→531（+14）/ Pooyan 523→530（+7）
+    - GUI サーバー再起動（PID 75736、MCP 子 PID 62628、`--dir Z:\Music\nsf_all`）。`/api/play` Zelda 曲1 loop:true → ok, notes=6460, durationSeconds=801.4, loop={periodSeconds:79.997, repeats:10, loopNotes:668}, delay.removedNotes=14, tempo confidence 0.85, warnings 0。Pooyan 曲3 loop:true → ok, notes=1200, durationSeconds=115.3, loop={periodSeconds:11.383, repeats:10, loopNotes:120}, delay 0, tempo 84.5 BPM, warnings 18 件（「The hands do not play 18 notes that share a key, are out of reach, or come too fast. The audio includes them.」= 同音連打を OpenPiano の手が届かない音として警告。音は鳴る）。最後に Zelda 曲1 を再送信してロード済み
+  - README 更新（ノートオン検出の同音再アタック条件、制限・注意点）
 
 ## 【未完了のタスク（次に実行するステップ）】
-- **ユーザーに GUI タブをリロードしてディレイ除去を確認してもらう**（GUI サーバー再起動済み PID 57224、`--dir Z:\Music\nsf_all` で起動。チェック「矩形波2chのディレイ（遅延重複）を除去」と状態カード「ディレイ除去」が新しい UI。検証で Zelda 曲1・SD Gundam 3 曲20 を送信したため、OpenPiano のロード曲は SD Gundam Gachapon Senshi 3 - Song 20（一時停止中）になっている。再起動前は「Nekketsu Koukou Sakkaahen - Song 5」がロードされていた）
+- **ユーザーに GUI タブをリロードして同音再アタックの分割を確認してもらう**（GUI サーバー再起動済み PID 75736、`--dir Z:\Music\nsf_all` で起動。OpenPiano のロード曲は Zelda 曲1。Zelda 曲1 の 2 秒付近が pulse2 `100-120:F4, 120-140:F4` の 2 音になり、冒頭のディレイ除去は 14 音。Pooyan 曲3 も `10-21:D5, 21-32:D5` 等に分割）
+- 同音再アタック分割の既知の制限: 条件は「再トリガー書き込み + 音量上昇（+1 でも）」「同じ period + 周波数下位レジスタ書き込み + 音量 +4 以上（ノートオン直後 4 フレーム以内は除外）」「同じ period + 音量 +6 以上」。音量エンベロープだけで +1〜+3 の上げ幅かつ書き込みなしの再アタックは 1 音のまま残る。326 ファイルでは 60 ファイル +519 音（減少 0）の変化。全曲での見た目の確認は未実施
 - ディレイ除去の既知の制限: 同音程・同程度の長さ・1 フレーム以上の重なり・4 音以上連続・2 音程以上という条件の自動判定。オクターブ違いのディレイ、遅延 30 フレーム（0.5 秒）超、3 音以下のディレイは対象外。意図的な 2ch ユニゾンや同じ伴奏パターンを 2ch でずらす曲は誤って除去される可能性があるため、その場合は GUI のチェックを OFF か `--no-remove-delay` にする。d=1〜3 フレーム（17〜50ms）の短い重複（Wai Wai World, Zunou Senkan Galg, Gemfire 等）も除去対象になる
 - Z:\Music\nsf_all 全体（1577 ファイル）のディレイ検出スキャンは 17 分以上完了せず中断した。全曲での誤検出分布を確認したい場合は、ファイルごとに時間制限（例: 一部の重い NSF をスキップ）を付けて再実行する
-- **今回の変更: マスター音量のピアノ表現適用・ファイル一覧の検索＋ABC インデックス・読込ボタンのフォルダ選択**（最新コミットに含む）
 - **今回の変更: マスター音量のピアノ表現適用・ファイル一覧の検索＋ABC インデックス・読込ボタンのフォルダ選択**（最新コミットに含む）
   1. **マスター音量だけはピアノ表現（自動強弱）にも掛かるように変更**
      - `src/piano-expression.mjs` の `applyPianoExpression` に `masterVolume` オプション（0..1、既定 1）を追加。
@@ -279,8 +300,8 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
 - サンプル NSF ディレクトリは `nfs2midi/nsffile_sample/`（326 ファイル）
 - **起動中のプロセス**:
   - OpenPiano dev サーバー: http://127.0.0.1:5173/（PID 36336、vite）
-  - GUI サーバー: http://127.0.0.1:5180/（PID 57224、`node gui-server.mjs --dir Z:\Music\nsf_all`、stdout/stderr は `%TEMP%\gui-server.out.log` / `.err.log`）
-  - GUI サーバーが起動した OpenPiano MCP サーバー（stdio 子プロセス、PID 67532、WS ブリッジ 4177）
+  - GUI サーバー: http://127.0.0.1:5180/（PID 75736、`node gui-server.mjs --dir Z:\Music\nsf_all`、stdout/stderr は `%TEMP%\gui-server.out.log` / `.err.log`）
+  - GUI サーバーが起動した OpenPiano MCP サーバー（stdio 子プロセス、PID 62628、WS ブリッジ 4177）
   - ブラウザに GUI タブと OpenPiano タブが開いている（MCP 再起動後は GUI タブのリロードが必要な場合がある）
 - **ユーザー設定**: `settings.json` は現在 `{"masterVolume":0.8,"bassVolume":0.7,"otherVolume":0.7,"durationScale":0.5,"lengthThreshold":1,"pianoExpression":true,"pianoDynamic":"mf","sustainPedal":true,"pedalStyle":"dry","removeDelay":true}`（removeDelay は今回追加。ユーザーが GUI で変更した他の値は触らないこと）
 - ループ検出・連結の実装メモ:

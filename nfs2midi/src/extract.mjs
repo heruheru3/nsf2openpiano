@@ -33,11 +33,35 @@ const ANALYSIS_SAMPLE_RATE = 8000
 const ANALYSIS_BUFFER_SIZE = 1024
 
 // retriggerAddrs: 同じ音程への再書き込みを再トリガーとみなすレジスタ（空ならレベル上昇と音程変化だけで判定）
+// frequencyAddrs: 周波数下位レジスタ。同じ period のままここへ書き込みがあり、かつ音量が大きく上がった場合は
+//   音量エンベロープの再アタック（同音の再発音）とみなす（例: Pooyan 曲3 は $4002 に同じ値を書いて音量を 3→7 に戻す）。
+//   音量だけを更新するドライバは周波数レジスタを毎回書き直すことがあるため、上昇幅の条件（RETRIGGER_LEVEL_JUMP）を併用する
 // fixedVelocity: 音量が一定のチャンネルの固定 velocity
 export const CHANNELS = [
-  { id: 'pulse1', label: '矩形波1', kind: 'pulse', hand: 'right', retriggerAddrs: [0x4003] },
-  { id: 'pulse2', label: '矩形波2', kind: 'pulse', hand: 'right', retriggerAddrs: [0x4007] },
-  { id: 'triangle', label: '三角波', kind: 'triangle', hand: 'left', retriggerAddrs: [], fixedVelocity: 0.75 },
+  {
+    id: 'pulse1',
+    label: '矩形波1',
+    kind: 'pulse',
+    hand: 'right',
+    retriggerAddrs: [0x4003],
+    frequencyAddrs: [0x4002],
+  },
+  {
+    id: 'pulse2',
+    label: '矩形波2',
+    kind: 'pulse',
+    hand: 'right',
+    retriggerAddrs: [0x4007],
+    frequencyAddrs: [0x4006],
+  },
+  {
+    id: 'triangle',
+    label: '三角波',
+    kind: 'triangle',
+    hand: 'left',
+    retriggerAddrs: [],
+    fixedVelocity: 0.75,
+  },
 ]
 
 /** NSF ヘッダの expansion 名 → 追加チャンネル定義（@xromdev/apu がエミュレーションできる音源） */
@@ -271,8 +295,15 @@ function traceApuFrames(file, song, maxFrame, channels) {
   return { writes, states }
 }
 
-/** 書き込みなしで音量だけで再アタックされたとみなす上昇幅（0..15 のレベル差。トレモロ程度の揺れは無視） */
+/** 書き込みなしで音量だけで再アタックされたとみなす上昇幅（0..15 のレベル差。上げ幅 3 程度のトレモロは無視） */
 const LEVEL_JUMP = 6
+/**
+ * 同じ period のまま周波数下位レジスタ（frequencyAddrs）が書き直され、かつ音量がこの幅以上上がったら
+ * 音量エンベロープの再アタック（同音の再発音）とみなす上昇幅。
+ * Pooyan 曲3 は $4002 に同じ値を書いて音量を 3→7（+4）に戻す。
+ * Zelda 曲1 は音量更新のたびに $4002/$4006 を書き直すが上昇は +1 ずつなので、ここでは拾わない。
+ */
+const RETRIGGER_LEVEL_JUMP = 4
 /** ノートオン直後のアタック音量を拾うフレーム数（エンベロープで数フレームかけて音量が上がる音の velocity 補正） */
 const VELOCITY_PEAK_FRAMES = 4
 
@@ -340,12 +371,44 @@ function detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels)
       } else if (prevAudible && curAudible) {
         if (Math.abs(curMidiF - prevMidiF) >= 0.5) {
           start = true
-        } else if (ch.kind === 'pulse' && cur.period === prev.period) {
-          // 同じ周波数への再トリガー書き込み（同じ高さの連打）
-          // または同じ周波数のままの大きな音量上昇（書き込みなしのレベル再アタック）
+        } else if (ch.kind === 'pulse') {
+          // 同じ高さ（半音未満の変化）のまま。
+          // ・同じ周波数への再トリガー書き込み（同じ高さの連打）
+          // ・周波数がわずかに揺れていても、再トリガー書き込みと同時に音量が上がっていれば
+          //   新しい音符として分割する。一部のドライバは同音の再アタックで $4003/$4007 を
+          //   書き直し（長さカウンタもリロード）、音量エンベロープを立ち上げ直す。
+          //   例: The Legend of Zelda 曲1 の F4→F4 は再アタック時に period が 1 カウント揺れ、
+          //   音量も 6→7→8→9 と +6 未満しか上がらないため、従来は 1 音に統合されていた。
+          //   （Zelda は音量を上げるたびに $4006/$4002 も書き直すため、周波数レジスタの書き込み
+          //    だけでは再アタックと判定できない。$4003/$4007 の書き込みで判定する）
+          // ・同じ period のまま周波数下位レジスタが書き直され、かつ音量が大きく上がっていれば
+          //   音量エンベロープの再アタックとして分割する（例: Pooyan 曲3 は $4002 に同じ値を
+          //   書いて音量を 3→7 に戻し、同じ音を 2 回鳴らす）。
+          // ・同じ周波数のままの大きな音量上昇（書き込みなしのレベル再アタック）
+          // 音量が一定・減少のまま周波数が毎回変わるビブラートは分割しない。
           const retrigger =
             ch.retriggerAddrs.length > 0 && ch.retriggerAddrs.some((a) => written?.has(a))
-          if (retrigger || cur.level - prev.level >= LEVEL_JUMP) {
+          const samePeriod = cur.period === prev.period
+          const levelJump = cur.level - prev.level >= LEVEL_JUMP
+          const levelRise = cur.level > prev.level
+          const freqWrite =
+            ch.frequencyAddrs != null &&
+            ch.frequencyAddrs.length > 0 &&
+            ch.frequencyAddrs.some((a) => written?.has(a))
+          // ノートオン直後のアタック中（VELOCITY_PEAK_FRAMES 以内）の音量上昇は、
+          // 2→4→5→9 のような立ち上がりであって新しい音ではない（velocity 補正で拾う）
+          const current = open.get(ch.id)
+          const framesSinceStart = current ? f - current.startFrame : Infinity
+          const retriggerLevelJump =
+            samePeriod &&
+            freqWrite &&
+            cur.level - prev.level >= RETRIGGER_LEVEL_JUMP &&
+            framesSinceStart > VELOCITY_PEAK_FRAMES
+          if (
+            (retrigger && (samePeriod || levelRise)) ||
+            retriggerLevelJump ||
+            levelJump
+          ) {
             start = true
           }
         }
