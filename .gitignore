@@ -1,0 +1,12 @@
+# OpenPiano 本体（別リポジトリ）は含めない
+openpiano/
+
+# NSF サンプル集は含めない
+nfs2midi/nsffile_sample/
+
+# 依存関係・ローカル設定・出力
+nfs2midi/node_modules/
+nfs2midi/favorites.json
+nfs2midi/settings.json
+nfs2midi/out/
+*.log

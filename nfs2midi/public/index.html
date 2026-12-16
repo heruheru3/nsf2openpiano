@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>NSF → OpenPiano</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%231b1611' stroke='%23e6c07a' stroke-width='2'/%3E%3Ctext x='32' y='44' font-size='36' text-anchor='middle' fill='%23ffd991'%3E%E2%99%AA%3C/text%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">♪</span>
+        <div>
+          <h1>NSF → OpenPiano</h1>
+          <p class="subtitle">NES 音楽（矩形波1・2 ＋ 三角波）をピアノで演奏</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <a id="openpiano-link" class="btn ghost" href="http://127.0.0.1:5173/" target="_blank" rel="noopener">
+          OpenPiano を開く ↗
+        </a>
+      </div>
+    </header>
+
+    <main class="layout">
+      <section class="panel files-panel">
+        <h2><span class="step">1</span>NSF ファイル</h2>
+        <div class="dir-box">
+          <label for="dir-input">ディレクトリ</label>
+          <div class="dir-row">
+            <input id="dir-input" type="text" spellcheck="false" autocomplete="off" />
+            <button id="dir-button" class="btn small" type="button">読込</button>
+          </div>
+        </div>
+        <ul id="file-list" class="list"></ul>
+        <p id="file-empty" class="empty hidden">NSF ファイルが見つかりません。</p>
+      </section>
+
+      <section class="panel songs-panel">
+        <h2><span class="step">2</span>曲を選択<span class="hint">クリックで再生</span></h2>
+        <div class="song-tabs" role="tablist" aria-label="曲リストの切り替え">
+          <button id="tab-all" class="song-tab active" type="button" role="tab" aria-selected="true">すべての曲</button>
+          <button id="tab-favorites" class="song-tab" type="button" role="tab" aria-selected="false">
+            ★ お気に入り <span id="fav-count" class="tab-count">0</span>
+          </button>
+        </div>
+        <div id="nsf-info" class="nsf-info empty">左の一覧から NSF ファイルを選択してください。</div>
+        <ul id="song-list" class="song-list"></ul>
+        <div id="favorites-panel" class="favorites-panel hidden">
+          <ul id="favorite-list" class="favorite-list"></ul>
+          <p id="favorites-empty" class="empty hidden">
+            お気に入りはまだありません。曲の ☆ をクリックすると追加できます。
+          </p>
+        </div>
+      </section>
+
+      <section class="panel play-panel">
+        <h2><span class="step">3</span>再生</h2>
+        <div class="options">
+          <label class="check">
+            <input id="loop-check" type="checkbox" checked />
+            ループ再生（自動検出）
+          </label>
+          <label class="num">
+            長さ（ループ OFF 時）
+            <input id="seconds-input" type="number" min="1" max="600" value="30" />
+            秒
+          </label>
+          <label class="vol">
+            <span>音量（エクスポート時）</span>
+            <input id="volume-slider" type="range" min="0" max="100" step="5" value="50" aria-label="エクスポート時の音量" />
+            <output id="volume-value" class="vol-value" for="volume-slider">50%</output>
+          </label>
+          <label class="vol">
+            <span>音の長さ（倍率）</span>
+            <input id="duration-slider" type="range" min="50" max="150" step="5" value="95" aria-label="音の長さの倍率" />
+            <output id="duration-value" class="vol-value" for="duration-slider">95%</output>
+          </label>
+        </div>
+        <button id="play-button" class="btn primary big" type="button" disabled>▶ 再生</button>
+        <div class="transport">
+          <button id="pause-button" class="btn small" type="button" disabled>⏸ 一時停止</button>
+          <button id="resume-button" class="btn small" type="button" disabled>▶ 再開</button>
+          <button id="restart-button" class="btn small" type="button" disabled>⏮ 先頭へ</button>
+          <button id="stop-button" class="btn small" type="button" disabled>⏹ 停止</button>
+        </div>
+
+        <div class="seek-row">
+          <span id="seek-current" class="seek-time">0:00</span>
+          <input id="seek-bar" type="range" min="0" max="1" step="0.01" value="0" disabled aria-label="再生位置" />
+          <span id="seek-total" class="seek-time">0:00</span>
+        </div>
+
+        <div class="status-card">
+          <h3>OpenPiano の状態</h3>
+          <div id="connection" class="conn">接続確認中...</div>
+          <dl class="kv">
+            <dt>曲名</dt>
+            <dd id="st-title">—</dd>
+            <dt>再生位置</dt>
+            <dd id="st-position">—</dd>
+            <dt>ループ</dt>
+            <dd id="st-loop">—</dd>
+          </dl>
+        </div>
+        <div id="message" class="message hidden"></div>
+      </section>
+    </main>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,822 @@
+#!/usr/bin/env node
+// NSF → OpenPiano GUI サーバー
+//   - ブラウザ UI（public/）を配信
+//   - 指定ディレクトリの NSF 一覧・NSF ヘッダ・曲リストを API で提供
+//   - 再生リクエストで NSF を抽出し、OpenPiano の MCP サーバー経由で play_music を送信
+//   - ループ再生時は常駐ウォッチャーが control_playback(seek) でループさせる
+//   - MCP クライアント（stdio 子プロセス）は起動時に接続し、サーバー終了まで維持する
+import { createServer } from 'node:http'
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { parseNsf } from '@xromdev/nsf'
+import { parseCliArgs, ROOT_DIR } from './src/lib/args.mjs'
+import { extractNsfNotes, toOpenPianoNotes } from './src/extract.mjs'
+import { detectNsfLoop } from './src/loop-detect.mjs'
+import { connectOpenPiano, DEFAULT_OPENPIANO_DIR } from './src/openpiano-mcp.mjs'
+
+const PUBLIC_DIR = join(ROOT_DIR, 'public')
+const opts = parseCliArgs(process.argv.slice(2), ['help'])
+
+if (opts.help) {
+  printHelp()
+  process.exit(0)
+}
+
+const GUI_HOST = '127.0.0.1'
+const GUI_PORT = opts.port != null ? Number(opts.port) : 5180
+const OPENPIANO_DIR = typeof opts.openpiano === 'string' ? resolve(String(opts.openpiano)) : DEFAULT_OPENPIANO_DIR
+const OPENPIANO_URL =
+  typeof opts['openpiano-url'] === 'string' ? String(opts['openpiano-url']) : 'http://127.0.0.1:5173/'
+const DEFAULT_SECONDS = opts.seconds != null ? Number(opts.seconds) : 30
+const PROBE_SECONDS = opts.probe != null ? Number(opts.probe) : 120
+const LOOP_MARGIN = 0.05
+const MAX_NOTES = 20000
+
+/** NSF を探すディレクトリ（--dir で変更可能。既定は nfs2midi/nsffile_sample） */
+let BASE_DIR = resolve(ROOT_DIR, typeof opts.dir === 'string' ? opts.dir : 'nsffile_sample')
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+// ---------------------------------------------------------------------------
+// 設定（settings.json に永続化）
+// ---------------------------------------------------------------------------
+const SETTINGS_FILE = join(ROOT_DIR, 'settings.json')
+/** エクスポート音量の既定値（velocity に掛ける倍率。音割れ対策で 50%） */
+const DEFAULT_VOLUME = 0.5
+/** 音の長さ倍率の既定値（duration に掛ける倍率。95% = わずかに短くして音の区切りを付ける） */
+const DEFAULT_DURATION_SCALE = 0.95
+
+function clampVolume(v, fallback = DEFAULT_VOLUME) {
+  const n = Number(v)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(1, Math.max(0, n))
+}
+
+function clampDurationScale(v, fallback = DEFAULT_DURATION_SCALE) {
+  const n = Number(v)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(3, Math.max(0.1, Math.round(n * 1000) / 1000))
+}
+
+function loadSettings() {
+  try {
+    if (!existsSync(SETTINGS_FILE)) return {}
+    const raw = JSON.parse(readFileSync(SETTINGS_FILE, 'utf8'))
+    const out = {}
+    if (raw && Number.isFinite(raw.volume)) out.volume = clampVolume(raw.volume)
+    if (raw && Number.isFinite(raw.durationScale)) {
+      out.durationScale = clampDurationScale(raw.durationScale)
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+const savedSettings = loadSettings()
+
+/** エクスポート音量（0..1）。`--volume` 指定があればそれを優先し、なければ settings.json → 既定 50% */
+let exportVolume =
+  opts.volume != null && Number.isFinite(Number(opts.volume))
+    ? clampVolume(opts.volume)
+    : (savedSettings.volume ?? DEFAULT_VOLUME)
+
+/** 音の長さ倍率。`--duration-scale` 指定があればそれを優先し、なければ settings.json → 既定 95% */
+let exportDurationScale =
+  opts['duration-scale'] != null && Number.isFinite(Number(opts['duration-scale']))
+    ? clampDurationScale(opts['duration-scale'])
+    : (savedSettings.durationScale ?? DEFAULT_DURATION_SCALE)
+
+function saveSettings() {
+  try {
+    writeFileSync(
+      SETTINGS_FILE,
+      JSON.stringify({ volume: exportVolume, durationScale: exportDurationScale }, null, 2),
+    )
+  } catch (err) {
+    console.error('設定の保存に失敗しました:', err instanceof Error ? err.message : err)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// MCP クライアント管理
+// ---------------------------------------------------------------------------
+let mcp = null
+let mcpConnecting = null
+let mcpLastError = null
+
+async function ensureMcp() {
+  if (mcp) return mcp
+  if (!mcpConnecting) {
+    mcpConnecting = connectOpenPiano({ openpianoDir: OPENPIANO_DIR })
+      .then((handle) => {
+        mcp = handle
+        mcpLastError = null
+        mcpConnecting = null
+        return handle
+      })
+      .catch((err) => {
+        mcpConnecting = null
+        mcpLastError = err instanceof Error ? err.message : String(err)
+        throw err
+      })
+  }
+  return mcpConnecting
+}
+
+function dropMcp() {
+  if (!mcp) return
+  const old = mcp
+  mcp = null
+  old.close().catch(() => {})
+}
+
+/** MCP ツール呼び出し（タイムアウト付き）。失敗時は接続を破棄して次回再接続させる */
+async function callTool(name, input = {}, timeoutMs = 5000) {
+  const handle = await ensureMcp()
+  try {
+    const res = await Promise.race([
+      handle.callTool(name, input),
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`MCP 応答タイムアウト（${name}）`)), timeoutMs)),
+    ])
+    return res
+  } catch (err) {
+    dropMcp()
+    throw err
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 再生状態・ループウォッチャー
+// ---------------------------------------------------------------------------
+const playback = {
+  title: null,
+  nsf: null,
+  song: null,
+  loop: null,
+  loopMode: false,
+  loopFallback: false,
+  seconds: null,
+  sending: false,
+  error: null,
+  lastAction: null,
+}
+const watcher = { active: false, token: 0, seeks: 0, mode: null }
+
+function stopWatcher() {
+  watcher.token++
+  watcher.active = false
+  watcher.mode = null
+}
+
+/** ループ再生を維持するウォッチャーを開始する */
+function startWatcher({ title, loop }) {
+  const token = ++watcher.token
+  watcher.active = true
+  watcher.seeks = 0
+  watcher.mode = loop ? 'seek' : 'restart-on-end'
+
+  ;(async () => {
+    while (token === watcher.token) {
+      let state
+      try {
+        state = await callTool('get_player_state', {}, 1500)
+      } catch {
+        await sleep(600)
+        continue
+      }
+      if (token !== watcher.token) break
+      if (!state || state.connected === false || state.ok === false) {
+        await sleep(800)
+        continue
+      }
+      if (state.title !== title) break // 別の曲がロードされた
+
+      if (loop) {
+        if (state.playing && state.position_seconds >= loop.loopEndSeconds - LOOP_MARGIN) {
+          try {
+            const res = await callTool('control_playback', {
+              action: 'seek',
+              seconds: loop.loopStartSeconds,
+            })
+            if (res.ok) watcher.seeks++
+          } catch {
+            // 次のポーリングで再試行
+          }
+          await sleep(100)
+          continue
+        }
+      } else {
+        const atEnd = state.position_seconds >= state.duration_seconds - 0.5
+        if (!state.playing && atEnd) {
+          try {
+            const res = await callTool('control_playback', { action: 'restart' })
+            if (res.ok) watcher.seeks++
+          } catch {
+            // 次のポーリングで再試行
+          }
+          await sleep(500)
+          continue
+        }
+      }
+      await sleep(50)
+    }
+    if (token === watcher.token) {
+      watcher.active = false
+      watcher.mode = null
+    }
+  })()
+}
+
+// ---------------------------------------------------------------------------
+// ファイル・NSF 関連
+// ---------------------------------------------------------------------------
+function scanDir(dir) {
+  if (!existsSync(dir)) return []
+  let entries
+  try {
+    entries = readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  return entries
+    .filter((d) => d.isFile() && d.name.toLowerCase().endsWith('.nsf'))
+    .map((d) => {
+      const p = join(dir, d.name)
+      let bytes = 0
+      try {
+        bytes = statSync(p).size
+      } catch {
+        // 無視
+      }
+      return { name: d.name, path: p, bytes }
+    })
+    .sort((a, b) => a.name.localeCompare(b.name))
+}
+
+function isInside(base, target) {
+  const rel = relative(base, target)
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
+/** リクエストのパスを BASE_DIR 内の NSF ファイルに解決する */
+function resolveNsfFile(inputPath) {
+  const raw = String(inputPath ?? '')
+  if (!raw) throw new Error('NSF ファイルが指定されていません。')
+  const abs = isAbsolute(raw) ? resolve(raw) : resolve(BASE_DIR, raw)
+  if (!abs.toLowerCase().endsWith('.nsf')) throw new Error('NSF ファイルではありません。')
+  if (!isInside(BASE_DIR, abs)) throw new Error('選択中のディレクトリ内の NSF のみ指定できます。')
+  if (!existsSync(abs) || !statSync(abs).isFile()) throw new Error(`NSF ファイルが見つかりません: ${abs}`)
+  return abs
+}
+
+function readNsfInfo(filePath) {
+  const file = new Uint8Array(readFileSync(filePath))
+  const info = parseNsf(file)
+  return { file, info }
+}
+
+// ---------------------------------------------------------------------------
+// お気に入り（favorites.json に永続化）
+// ---------------------------------------------------------------------------
+const FAVORITES_FILE = join(ROOT_DIR, 'favorites.json')
+let favorites = loadFavorites()
+
+function pathKey(p) {
+  return String(p).toLowerCase()
+}
+
+function favoriteKey(path, song) {
+  return pathKey(path) + '#' + Number(song)
+}
+
+function loadFavorites() {
+  try {
+    if (!existsSync(FAVORITES_FILE)) return []
+    const raw = JSON.parse(readFileSync(FAVORITES_FILE, 'utf8'))
+    const list = Array.isArray(raw) ? raw : Array.isArray(raw?.favorites) ? raw.favorites : []
+    return list
+      .filter((f) => f && typeof f.path === 'string' && Number.isInteger(f.song) && f.song >= 1)
+      .map((f) => ({
+        path: f.path,
+        song: f.song,
+        nsfTitle: typeof f.nsfTitle === 'string' ? f.nsfTitle : '',
+        artist: typeof f.artist === 'string' ? f.artist : '',
+        addedAt: typeof f.addedAt === 'string' ? f.addedAt : null,
+      }))
+  } catch {
+    return []
+  }
+}
+
+function saveFavorites() {
+  try {
+    writeFileSync(FAVORITES_FILE, JSON.stringify({ version: 1, favorites }, null, 2))
+  } catch (err) {
+    console.error('お気に入りの保存に失敗しました:', err instanceof Error ? err.message : err)
+  }
+}
+
+/** クライアント向けに、ファイル名と「現在のディレクトリに存在するか」を付けて返す */
+function favoritesForClient(files) {
+  const available = new Set(files.map((f) => pathKey(f.path)))
+  return favorites.map((f) => ({
+    ...f,
+    name: f.path.split(/[\\/]/).pop(),
+    available: available.has(pathKey(f.path)),
+  }))
+}
+
+function handleFavorite(body) {
+  let abs
+  try {
+    abs = resolveNsfFile(body.path)
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+  const songNo = Number(body.song)
+  if (!Number.isInteger(songNo) || songNo < 1 || songNo > 255) {
+    return { ok: false, error: '曲番号が不正です。' }
+  }
+  const key = favoriteKey(abs, songNo)
+  const index = favorites.findIndex((f) => favoriteKey(f.path, f.song) === key)
+  const want = typeof body.favorite === 'boolean' ? body.favorite : index < 0
+
+  let changed = false
+  if (want && index < 0) {
+    let nsfTitle = ''
+    let artist = ''
+    try {
+      const { info } = readNsfInfo(abs)
+      nsfTitle = info.title || ''
+      artist = info.artist || ''
+    } catch {
+      // タイトルが取れなくても登録はできる
+    }
+    favorites.push({ path: abs, song: songNo, nsfTitle, artist, addedAt: new Date().toISOString() })
+    changed = true
+  } else if (!want && index >= 0) {
+    favorites.splice(index, 1)
+    changed = true
+  }
+  if (changed) saveFavorites()
+  return { ok: true, favorites: favoritesForClient(scanDir(BASE_DIR)) }
+}
+
+// ---------------------------------------------------------------------------
+// API ハンドラー
+// ---------------------------------------------------------------------------
+async function collectState() {
+  let player = null
+  let connected = false
+  let tabs = 0
+  let error = mcpLastError
+  try {
+    const st = await callTool('get_player_state', {}, 1500)
+    if (st && st.connected === false) {
+      connected = false
+      tabs = 0
+    } else if (st && st.ok !== false) {
+      connected = true
+      tabs = st.connected_tabs ?? 1
+      player = {
+        title: st.title,
+        composer: st.composer,
+        notes: st.notes,
+        duration_seconds: st.duration_seconds,
+        position_seconds: st.position_seconds,
+        playing: st.playing,
+        camera: st.camera,
+        speed: st.speed,
+        volume: st.volume,
+        hands: st.hands,
+        cinema: st.cinema,
+      }
+      error = null
+    }
+  } catch (err) {
+    error = err instanceof Error ? err.message : String(err)
+    if (mcpLastError) error = mcpLastError
+  }
+
+  const files = scanDir(BASE_DIR)
+
+  return {
+    ok: true,
+    baseDir: BASE_DIR,
+    files,
+    favorites: favoritesForClient(files),
+    mcp: {
+      ready: !!mcp,
+      mode: mcp?.mode ?? null,
+      connected,
+      tabs,
+      error: connected ? null : error,
+    },
+    player,
+    playback: {
+      title: playback.title,
+      nsf: playback.nsf,
+      song: playback.song,
+      loop: playback.loop,
+      loopFallback: playback.loopFallback,
+      sending: playback.sending,
+      error: playback.error,
+      lastAction: playback.lastAction,
+    },
+    watcher: { active: watcher.active, seeks: watcher.seeks, mode: watcher.mode },
+    openpianoUrl: OPENPIANO_URL,
+    settings: { volume: exportVolume, durationScale: exportDurationScale },
+    defaults: { seconds: DEFAULT_SECONDS, probeSeconds: PROBE_SECONDS },
+  }
+}
+
+/** エクスポート音量（0..1）を変更して保存する */
+function handleVolume(body) {
+  const v = Number(body.volume)
+  if (!Number.isFinite(v) || v < 0 || v > 1) {
+    return { ok: false, error: '音量は 0〜1 の数値で指定してください。' }
+  }
+  exportVolume = Math.round(v * 1000) / 1000
+  saveSettings()
+  return {
+    ok: true,
+    settings: { volume: exportVolume, durationScale: exportDurationScale },
+  }
+}
+
+/** 音の長さ倍率（0.1〜3）を変更して保存する */
+function handleDuration(body) {
+  const v = Number(body.durationScale ?? body.scale)
+  if (!Number.isFinite(v) || v < 0.1 || v > 3) {
+    return { ok: false, error: '音の長さ倍率は 0.1〜3 の数値で指定してください。' }
+  }
+  exportDurationScale = clampDurationScale(v)
+  saveSettings()
+  return {
+    ok: true,
+    settings: { volume: exportVolume, durationScale: exportDurationScale },
+  }
+}
+
+function handleNsfInfo(query) {
+  try {
+    const abs = resolveNsfFile(query.get('path'))
+    const { info } = readNsfInfo(abs)
+    return {
+      ok: true,
+      path: abs,
+      name: abs.split(/[\\/]/).pop(),
+      title: info.title,
+      artist: info.artist,
+      copyright: info.copyright,
+      songs: info.songs,
+      startSong: info.startSong,
+      playHz: info.playHz,
+      region: info.region,
+      loadAddress: '0x' + info.loadAddress.toString(16).toUpperCase(),
+      initAddress: '0x' + info.initAddress.toString(16).toUpperCase(),
+      playAddress: '0x' + info.playAddress.toString(16).toUpperCase(),
+      expansion: info.expansion,
+    }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+function handleDir(body) {
+  const raw = String(body.dir ?? '').trim()
+  if (!raw) return { ok: false, error: 'ディレクトリを入力してください。' }
+  const dir = isAbsolute(raw) ? resolve(raw) : resolve(ROOT_DIR, raw)
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) {
+    return { ok: false, error: `ディレクトリが見つかりません: ${dir}` }
+  }
+  BASE_DIR = dir
+  return { ok: true, baseDir: BASE_DIR, files: scanDir(BASE_DIR) }
+}
+
+/** ループ検出＋抽出を行い、OpenPiano に送る譜面を作る */
+function buildScore(file, info, songNo, { loopMode, seconds, volume, durationScale }) {
+  const result = { extracted: null, opNotes: null, loop: null }
+  if (loopMode) {
+    const probe = detectNsfLoop(file, { song: songNo, seconds: PROBE_SECONDS })
+    if (probe.found) {
+      const loopStartFrame = probe.loopStartFrame
+      const loopEndFrame = loopStartFrame + probe.periodFrames
+      const endSeconds = Math.min(PROBE_SECONDS, (loopEndFrame + 1) / probe.playHz)
+      const raw = extractNsfNotes(file, { song: probe.song, seconds: endSeconds, writes: probe.writes })
+      const trimmed = raw.notes.filter((n) => n.startFrame < loopEndFrame)
+      const firstFrame = trimmed.length ? trimmed[0].startFrame : 0
+      result.loop = {
+        periodSeconds: probe.periodFrames / probe.playHz,
+        loopStartSeconds: Math.max(0, (loopStartFrame - firstFrame) / probe.playHz),
+        loopEndSeconds: (loopEndFrame - firstFrame) / probe.playHz,
+        matchRate: probe.matchRate,
+      }
+      result.extracted = { ...raw, notes: trimmed }
+      result.opNotes = toOpenPianoNotes(trimmed, raw.playHz, { volume, durationScale })
+      return result
+    }
+  }
+  // ループなし、または検出できなかった場合: 指定秒数をそのまま抽出
+  const extracted = extractNsfNotes(file, { song: songNo, seconds })
+  result.extracted = extracted
+  result.opNotes = toOpenPianoNotes(extracted.notes, extracted.playHz, { volume, durationScale })
+  return result
+}
+
+async function handlePlay(body) {
+  if (playback.sending) return { ok: false, error: '別の曲を送信中です。少し待ってください。' }
+  let abs
+  try {
+    abs = resolveNsfFile(body.path)
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+
+  stopWatcher()
+  playback.sending = true
+  playback.error = null
+  try {
+    const { file, info } = readNsfInfo(abs)
+    const songNo = Number(body.song ?? info.startSong)
+    if (!Number.isInteger(songNo) || songNo < 1 || songNo > 255) {
+      throw new Error('曲番号が不正です。')
+    }
+    const loopMode = body.loop !== false
+    let seconds = Number(body.seconds ?? DEFAULT_SECONDS)
+    if (!Number.isFinite(seconds)) seconds = DEFAULT_SECONDS
+    seconds = Math.min(600, Math.max(1, seconds))
+
+    // エクスポート音量（0..1）。body.volume があれば設定を更新して使う
+    let volume = exportVolume
+    if (body.volume != null && Number.isFinite(Number(body.volume))) {
+      const v = clampVolume(body.volume)
+      if (v !== exportVolume) {
+        exportVolume = v
+        saveSettings()
+      }
+      volume = v
+    }
+
+    // 音の長さ倍率（0.1〜3）。body.durationScale があれば設定を更新して使う
+    let durationScale = exportDurationScale
+    if (body.durationScale != null && Number.isFinite(Number(body.durationScale))) {
+      const v = clampDurationScale(body.durationScale)
+      if (v !== exportDurationScale) {
+        exportDurationScale = v
+        saveSettings()
+      }
+      durationScale = v
+    }
+
+    const built = buildScore(file, info, songNo, { loopMode, seconds, volume, durationScale })
+    const opNotes = built.opNotes
+    if (!opNotes || !opNotes.length) {
+      throw new Error('この曲には矩形波1・矩形波2・三角波の音符がありません（効果音トラックの可能性があります）。')
+    }
+    if (opNotes.length > MAX_NOTES) {
+      throw new Error(`音符が多すぎます（${opNotes.length} 音、上限は ${MAX_NOTES} 音）。長さを短くしてください。`)
+    }
+
+    // ブラウザタブの接続確認
+    let st
+    try {
+      st = await callTool('get_player_state', {}, 4000)
+    } catch (err) {
+      throw new Error(
+        `OpenPiano の MCP サーバーに接続できません: ${err instanceof Error ? err.message : err}`,
+      )
+    }
+    if (st.connected === false) {
+      throw new Error(
+        'OpenPiano のブラウザタブが接続されていません。右上の「OpenPiano を開く」からページを開いてから、もう一度再生してください。',
+      )
+    }
+
+    const title = `${info.title} - Song ${songNo}`
+    const res = await callTool('play_music', { title, notes: opNotes, autoplay: true }, 30000)
+    if (!res.ok) throw new Error(res.error ?? 'play_music に失敗しました。')
+
+    playback.title = title
+    playback.nsf = abs
+    playback.song = songNo
+    playback.loop = built.loop
+    playback.loopMode = loopMode
+    playback.loopFallback = loopMode && !built.loop
+    playback.seconds = built.loop ? null : seconds
+    playback.error = null
+    playback.lastAction = 'play'
+
+    if (loopMode) startWatcher({ title, loop: built.loop })
+
+    return {
+      ok: true,
+      title,
+      notes: res.notes,
+      durationSeconds: res.duration_seconds,
+      playing: res.playing,
+      loop: built.loop,
+      loopFallback: loopMode && !built.loop,
+      warnings: Array.isArray(res.warnings) ? res.warnings : [],
+      sound: res.sound ?? null,
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    playback.error = message
+    return { ok: false, error: message }
+  } finally {
+    playback.sending = false
+  }
+}
+
+async function handleControl(body) {
+  const action = String(body.action ?? '')
+  if (!['pause', 'play', 'restart', 'stop', 'seek'].includes(action)) {
+    return { ok: false, error: '不明な操作です。' }
+  }
+  try {
+    if (action === 'stop') {
+      stopWatcher()
+      const res = await callTool('control_playback', { action: 'pause' }, 4000)
+      playback.lastAction = 'stop'
+      return { ok: res.ok !== false, ...res }
+    }
+    if (action === 'seek') {
+      const seconds = Number(body.seconds)
+      if (!Number.isFinite(seconds) || seconds < 0) {
+        return { ok: false, error: 'シーク位置が不正です。' }
+      }
+      const res = await callTool('control_playback', { action: 'seek', seconds }, 5000)
+      playback.lastAction = 'seek'
+      return { ok: res.ok !== false, ...res }
+    }
+    const res = await callTool('control_playback', { action }, 5000)
+    playback.lastAction = action
+    // 停止後に「再開」「先頭へ」を押したときも、ループ設定が生きていれば監視を再開する
+    if (
+      (action === 'play' || action === 'restart') &&
+      playback.loopMode &&
+      playback.title &&
+      !watcher.active
+    ) {
+      startWatcher({ title: playback.title, loop: playback.loop })
+    }
+    return { ok: res.ok !== false, ...res }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP サーバー
+// ---------------------------------------------------------------------------
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+}
+
+function sendJson(res, data, status = 200) {
+  const text = JSON.stringify(data)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  })
+  res.end(text)
+}
+
+function readBody(req) {
+  return new Promise((resolveBody, rejectBody) => {
+    let size = 0
+    const chunks = []
+    req.on('data', (chunk) => {
+      size += chunk.length
+      if (size > 1_000_000) {
+        rejectBody(new Error('リクエストが大きすぎます。'))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      try {
+        const text = Buffer.concat(chunks).toString('utf8')
+        resolveBody(text ? JSON.parse(text) : {})
+      } catch {
+        rejectBody(new Error('JSON を解釈できません。'))
+      }
+    })
+    req.on('error', rejectBody)
+  })
+}
+
+function serveStatic(res, pathname) {
+  const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '')
+  const filePath = resolve(PUBLIC_DIR, rel)
+  if (!isInside(PUBLIC_DIR, filePath)) {
+    res.writeHead(403)
+    res.end('Forbidden')
+    return
+  }
+  if (!existsSync(filePath) || !statSync(filePath).isFile()) {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('Not found')
+    return
+  }
+  res.writeHead(200, {
+    'content-type': MIME[extname(filePath).toLowerCase()] ?? 'application/octet-stream',
+    'cache-control': 'no-store',
+  })
+  res.end(readFileSync(filePath))
+}
+
+const server = createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url ?? '/', `http://${GUI_HOST}:${GUI_PORT}`)
+    const pathname = url.pathname
+
+    if (req.method === 'GET' && pathname === '/api/state') {
+      return sendJson(res, await collectState())
+    }
+    if (req.method === 'GET' && pathname === '/api/nsf') {
+      return sendJson(res, handleNsfInfo(url.searchParams))
+    }
+    if (req.method === 'POST' && pathname === '/api/play') {
+      return sendJson(res, await handlePlay(await readBody(req)))
+    }
+    if (req.method === 'POST' && pathname === '/api/control') {
+      return sendJson(res, await handleControl(await readBody(req)))
+    }
+    if (req.method === 'POST' && pathname === '/api/dir') {
+      return sendJson(res, handleDir(await readBody(req)))
+    }
+    if (req.method === 'POST' && pathname === '/api/favorites') {
+      return sendJson(res, handleFavorite(await readBody(req)))
+    }
+    if (req.method === 'POST' && pathname === '/api/volume') {
+      return sendJson(res, handleVolume(await readBody(req)))
+    }
+    if (req.method === 'POST' && pathname === '/api/duration') {
+      return sendJson(res, handleDuration(await readBody(req)))
+    }
+    if (req.method === 'GET') {
+      return serveStatic(res, pathname)
+    }
+    return sendJson(res, { ok: false, error: 'Not found' }, 404)
+  } catch (err) {
+    return sendJson(res, { ok: false, error: err instanceof Error ? err.message : String(err) }, 500)
+  }
+})
+
+server.on('error', (err) => {
+  console.error(`GUI サーバーの起動に失敗しました: ${err.message}`)
+  process.exit(1)
+})
+
+server.listen(GUI_PORT, GUI_HOST, () => {
+  console.log(`NSF → OpenPiano GUI:  http://${GUI_HOST}:${GUI_PORT}/`)
+  console.log(`NSF ディレクトリ     :  ${BASE_DIR}`)
+  console.log(`OpenPiano URL        :  ${OPENPIANO_URL}`)
+  console.log(`OpenPiano MCP (stdio):  ${OPENPIANO_DIR}`)
+  console.log(`エクスポート音量     :  ${Math.round(exportVolume * 100)}%`)
+  console.log(`音の長さ倍率         :  ${Math.round(exportDurationScale * 100)}%`)
+  // 起動時に MCP サーバー（と WS ブリッジ 4177）を立ち上げておく
+  ensureMcp()
+    .then(() => console.log(`MCP サーバー起動済み（モード: ${mcp?.mode}）`))
+    .catch((err) => console.error(`MCP サーバー起動失敗: ${err instanceof Error ? err.message : err}`))
+})
+
+let shuttingDown = false
+async function shutdown() {
+  if (shuttingDown) return
+  shuttingDown = true
+  stopWatcher()
+  server.close()
+  if (mcp) await mcp.close().catch(() => {})
+  process.exit(0)
+}
+process.on('SIGINT', shutdown)
+process.on('SIGTERM', shutdown)
+
+function printHelp() {
+  console.log(`NSF → OpenPiano GUI サーバー
+
+使い方:
+  node gui-server.mjs [オプション]
+
+オプション:
+  --dir PATH         NSF を探すディレクトリ（既定: ${resolve(ROOT_DIR, 'nsffile_sample')}）
+  --port N            GUI サーバーのポート（既定: 5180）
+  --openpiano DIR     OpenPiano リポジトリのパス（既定: ${DEFAULT_OPENPIANO_DIR}）
+  --openpiano-url U   「OpenPiano を開く」の URL（既定: http://127.0.0.1:5173/）
+  --volume V          エクスポート音量 0〜1（既定: 0.5 = 50%。settings.json があればそちらを優先）
+  --duration-scale V  音の長さ倍率 0.1〜3（既定: 0.95 = 95%。settings.json があればそちらを優先）
+  --seconds S         ループ OFF 時に抽出する長さ（秒。既定: 30）
+  --probe S           ループ検出に使うエミュレーション長（秒。既定: 120）
+  -h, --help          このヘルプを表示
+`)
+}

@@ -1,0 +1,18 @@
+{
+  "name": "nfs2openpiano",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "NSF (NES Sound Format) の矩形波1・矩形波2・三角波チャンネルを抽出し、MCP 経由で OpenPiano に送信して再生する中間アプリ",
+  "scripts": {
+    "inspect": "node src/inspect-nsf.mjs",
+    "dump": "node src/dump-writes.mjs",
+    "extract": "node src/extract-notes.mjs",
+    "play": "node nsf2openpiano.mjs",
+    "gui": "node gui-server.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@xromdev/nsf": "^0.4.1"
+  }
+}

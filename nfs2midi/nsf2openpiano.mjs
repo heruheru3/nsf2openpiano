@@ -1,0 +1,384 @@
+#!/usr/bin/env node
+// NSF → OpenPiano 中間アプリ
+// NSF の矩形波1・矩形波2・三角波チャンネルを抽出し、MCP 経由で OpenPiano に送って再生する。
+//
+// --loop を付けると、NSF のループ周期を自動検出して、MCP 接続を維持したまま流しっぱなし再生する。
+//
+// 使い方:
+//   node nsf2openpiano.mjs [NSFファイル] [オプション]
+import { readFileSync, writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { parseCliArgs, resolveNsfPath } from './src/lib/args.mjs'
+import { extractNsfNotes, toOpenPianoNotes } from './src/extract.mjs'
+import { detectNsfLoop } from './src/loop-detect.mjs'
+import { connectOpenPiano, DEFAULT_OPENPIANO_DIR } from './src/openpiano-mcp.mjs'
+
+const BOOLEAN_KEYS = ['no-autoplay', 'dry-run', 'help', 'list', 'loop']
+const opts = parseCliArgs(process.argv.slice(2), BOOLEAN_KEYS)
+
+if (opts.help) {
+  printHelp()
+  process.exit(0)
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+let stopping = false
+process.on('SIGINT', () => {
+  stopping = true
+})
+process.on('SIGTERM', () => {
+  stopping = true
+})
+
+// ---- 1. NSF を読み込んで音符を抽出 ----
+let nsfPath
+try {
+  nsfPath = resolveNsfPath(opts)
+} catch (err) {
+  console.error(err instanceof Error ? err.message : err)
+  process.exit(1)
+}
+const file = new Uint8Array(readFileSync(nsfPath))
+const song = opts.song != null ? Number(opts.song) : undefined
+const seconds = opts.seconds != null ? Number(opts.seconds) : 30
+const loopMode = Boolean(opts.loop)
+const probeSeconds = opts.probe != null ? Number(opts.probe) : 120
+// エクスポート音量（velocity に掛ける倍率）。既定は 50%（音割れ対策）
+const rawVolume = opts.volume != null ? Number(opts.volume) : 0.5
+const volume = Number.isFinite(rawVolume) ? Math.min(1, Math.max(0, rawVolume)) : 0.5
+// 音の長さ倍率（duration に掛ける倍率）。既定は 95%
+const rawDurationScale = opts['duration-scale'] != null ? Number(opts['duration-scale']) : 0.95
+const durationScale = Number.isFinite(rawDurationScale)
+  ? Math.min(3, Math.max(0.1, rawDurationScale))
+  : 0.95
+
+if (opts.list) {
+  const { parseNsf } = await import('@xromdev/nsf')
+  const info = parseNsf(file)
+  console.log(`${info.title} / ${info.artist}（全 ${info.songs} 曲、開始曲 ${info.startSong}）`)
+  for (let s = 1; s <= info.songs; s++) console.log(`  song ${s}`)
+  process.exit(0)
+}
+
+let extracted
+let opNotes
+/** 検出したループ情報（--loop で見つかった場合のみ） */
+let loop = null
+
+if (loopMode) {
+  console.log(`ループ検出中（${probeSeconds} 秒エミュレーション）...`)
+  let probe
+  try {
+    probe = detectNsfLoop(file, { song, seconds: probeSeconds })
+  } catch (err) {
+    console.error('NSF の解析に失敗しました:', err instanceof Error ? err.message : err)
+    process.exit(1)
+  }
+  if (probe.found) {
+    const loopStartFrame = probe.loopStartFrame
+    const loopEndFrame = probe.loopStartFrame + probe.periodFrames
+    const endSeconds = Math.min(probeSeconds, (loopEndFrame + 1) / probe.playHz)
+    // 検出に使った書き込みを再利用して、イントロ + ループ 1 周分の音符を取り出す
+    const raw = extractNsfNotes(file, { song: probe.song, seconds: endSeconds, writes: probe.writes })
+    const trimmed = raw.notes.filter((n) => n.startFrame < loopEndFrame)
+    const firstFrame = trimmed.length ? trimmed[0].startFrame : 0
+    loop = {
+      periodSeconds: probe.periodFrames / probe.playHz,
+      loopStartSeconds: Math.max(0, (loopStartFrame - firstFrame) / probe.playHz),
+      loopEndSeconds: (loopEndFrame - firstFrame) / probe.playHz,
+      periodFrames: probe.periodFrames,
+      loopStartFrame,
+      matchRate: probe.matchRate,
+    }
+    extracted = { ...raw, notes: trimmed }
+    opNotes = toOpenPianoNotes(trimmed, raw.playHz, { volume, durationScale })
+  } else {
+    console.log('ループを検出できませんでした。先頭から曲末まで再生し、終わったら最初から繰り返します。')
+    extracted = extractNsfNotes(file, { song, seconds })
+    opNotes = toOpenPianoNotes(extracted.notes, extracted.playHz, { volume, durationScale })
+  }
+} else {
+  try {
+    extracted = extractNsfNotes(file, { song, seconds })
+  } catch (err) {
+    console.error('NSF の抽出に失敗しました:', err instanceof Error ? err.message : err)
+    process.exit(1)
+  }
+  opNotes = toOpenPianoNotes(extracted.notes, extracted.playHz, { volume, durationScale })
+}
+
+const { info, playHz, stats } = extracted
+
+console.log(`NSF: ${nsfPath}`)
+console.log(`曲: ${info.title} / ${info.artist} / song ${extracted.song}（全 ${info.songs} 曲）`)
+console.log(`エクスポート音量: ${Math.round(volume * 100)}%  /  音の長さ倍率: ${Math.round(durationScale * 100)}%`)
+if (loop) {
+  console.log(
+    `ループ: 周期 ${loop.periodSeconds.toFixed(3)}s / イントロ ${loop.loopStartSeconds.toFixed(3)}s` +
+      `（一致率 ${(loop.matchRate * 100).toFixed(1)}%）`,
+  )
+}
+console.log(
+  `抽出: ${extracted.seconds.toFixed(2)}s  →  ${stats.totalNotes} 音  ` +
+    `（矩形波1 ${stats.perChannel.pulse1.notes} / 矩形波2 ${stats.perChannel.pulse2.notes} / 三角波 ${stats.perChannel.triangle.notes}）  ` +
+    `長さ約 ${Math.round((stats.musicEndSeconds - stats.firstNoteSeconds) * 10) / 10}s`,
+)
+for (const [id, s] of Object.entries(stats.perChannel)) {
+  if (!s.notes) continue
+  console.log(`  ${s.label}: ${s.notes} 音（${s.minMidiName}〜${s.maxMidiName}）`)
+}
+
+if (!opNotes.length) {
+  console.error(
+    'この曲には矩形波1・矩形波2・三角波の音符がありません（効果音トラックの可能性があります）。',
+  )
+  process.exit(1)
+}
+if (opNotes.length > 20000) {
+  console.error(
+    `音符が多すぎます（${opNotes.length} 音、OpenPiano の上限は 20,000 音）。--seconds を短くしてください。`,
+  )
+  process.exit(1)
+}
+
+if (opts.json) {
+  const outPath = resolve(String(opts.json))
+  writeFileSync(
+    outPath,
+    JSON.stringify(
+      {
+        source: nsfPath,
+        title: info.title,
+        artist: info.artist,
+        copyright: info.copyright,
+        song: extracted.song,
+        seconds: extracted.seconds,
+        playHz,
+        loop,
+        stats,
+        notes: extracted.notes,
+        openpianoNotes: opNotes,
+      },
+      null,
+      2,
+    ),
+  )
+  console.log(`JSON を保存しました: ${outPath}`)
+}
+
+if (opts['dry-run']) {
+  console.log('--dry-run のため MCP には接続しません。')
+  process.exit(0)
+}
+
+// ---- 2. OpenPiano の MCP サーバーに接続 ----
+const title = typeof opts.title === 'string' ? opts.title : `${info.title} - Song ${extracted.song}`
+const autoplay = !opts['no-autoplay']
+
+let mcp
+try {
+  console.log('\nOpenPiano MCP サーバーに接続中...')
+  mcp = await connectOpenPiano({
+    openpianoDir: typeof opts.openpiano === 'string' ? opts.openpiano : undefined,
+    httpUrl: typeof opts.http === 'string' ? opts.http : undefined,
+    port: typeof opts.port === 'string' ? opts.port : undefined,
+  })
+  console.log(
+    `接続モード: ${mcp.mode === 'stdio' ? `stdio（${typeof opts.openpiano === 'string' ? opts.openpiano : DEFAULT_OPENPIANO_DIR}）` : `http（${opts.http}）`}`,
+  )
+} catch (err) {
+  console.error(err instanceof Error ? err.message : err)
+  process.exit(1)
+}
+
+try {
+  // ---- 3. ブラウザタブの接続を待つ ----
+  const waitSeconds = opts.wait != null ? Number(opts.wait) : 8
+  const deadline = Date.now() + waitSeconds * 1000
+  let state
+  for (;;) {
+    try {
+      state = await mcp.callTool('get_player_state', {})
+    } catch (err) {
+      state = { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+    if (state.ok !== false && state.connected !== false) break
+    if (Date.now() >= deadline) break
+    await sleep(400)
+  }
+
+  if (state.ok === false) {
+    console.error('プレイヤー状態の取得に失敗しました:', state.error ?? JSON.stringify(state))
+    process.exitCode = 1
+  } else if (state.connected === false) {
+    console.error('\nOpenPiano のブラウザタブがまだ接続されていません。')
+    if (state.hint) console.error('  ' + state.hint)
+    console.error('  OpenPiano の Web ページ（例: http://127.0.0.1:5173/）をブラウザで開くと、')
+    console.error(`  自動的にブリッジ ${state.bridge_url ?? 'ws://127.0.0.1:4177/ws'} に接続します。`)
+    process.exitCode = 1
+  } else {
+    // ---- 4. play_music でスコアを送信して再生 ----
+    console.log(`\nplay_music を送信中: 「${title}」 ${opNotes.length} 音 ...`)
+    const res = await mcp.callTool('play_music', {
+      title,
+      notes: opNotes,
+      autoplay,
+    })
+    if (!res.ok) {
+      console.error('OpenPiano がエラーを返しました:', res.error ?? JSON.stringify(res))
+      process.exitCode = 1
+    } else {
+      console.log('送信完了:')
+      console.log(`  曲名      : ${res.title}`)
+      console.log(`  音符数    : ${res.notes}`)
+      console.log(`  長さ      : ${res.duration_seconds} 秒`)
+      console.log(`  再生中    : ${res.playing ? 'はい' : 'いいえ'}`)
+      if (Array.isArray(res.warnings) && res.warnings.length) {
+        console.log(`  警告      : ${res.warnings.length} 件`)
+        for (const w of res.warnings) console.log(`    - ${w}`)
+      }
+      if (res.sound) {
+        console.log(`\n注意: ${res.sound}`)
+        console.log('  → ブラウザの OpenPiano 画面で再生ボタン（▶）をクリックすると音が鳴ります。')
+      }
+      if (!autoplay) console.log('  （--no-autoplay のため停止状態でロードしました）')
+
+      // ---- 5. --loop なら常駐してループ再生を維持する ----
+      if (loopMode) {
+        if (loop) {
+          await runLoopWatcher(mcp, {
+            title,
+            mode: 'seek',
+            loopStartSeconds: loop.loopStartSeconds,
+            loopEndSeconds: loop.loopEndSeconds,
+          })
+        } else {
+          await runLoopWatcher(mcp, { title, mode: 'restart-on-end' })
+        }
+      }
+    }
+  }
+} finally {
+  await mcp.close()
+}
+
+/**
+ * ループ再生を維持する常駐ウォッチャー。
+ *   mode 'seek': 再生位置がループ終端に近づいたら control_playback(seek) でループ開始点に戻す。
+ *   mode 'restart-on-end': 曲末で停止したら control_playback(restart) で先頭から再生し直す。
+ * 別の曲がロードされたら終了する。Ctrl+C（SIGINT/SIGTERM）でも終了する。
+ */
+async function runLoopWatcher(mcp, options) {
+  const {
+    title,
+    mode,
+    loopStartSeconds = 0,
+    loopEndSeconds = 0,
+    pollMs = 50,
+    marginSeconds = 0.05,
+  } = options
+  let seeks = 0
+  let restarts = 0
+  let lastDisconnectedNotice = 0
+
+  console.log('')
+  if (mode === 'seek') {
+    console.log(
+      `ループ再生を開始しました（イントロ ${loopStartSeconds.toFixed(2)}s → ループ ${loopEndSeconds.toFixed(2)}s、周期 ${(loopEndSeconds - loopStartSeconds).toFixed(2)}s）。終了は Ctrl+C。`,
+    )
+  } else {
+    console.log('繰り返し再生を開始しました（曲末で先頭に戻ります）。終了は Ctrl+C。')
+  }
+
+  while (!stopping) {
+    let state
+    try {
+      state = await mcp.callTool('get_player_state', {})
+    } catch (err) {
+      if (!stopping) console.error('状態取得に失敗しました:', err instanceof Error ? err.message : err)
+      await sleep(500)
+      continue
+    }
+
+    if (state.connected === false) {
+      if (Date.now() - lastDisconnectedNotice > 5000) {
+        console.error(
+          'ブラウザタブが未接続です。OpenPiano のページを開いて再接続を待っています...',
+        )
+        lastDisconnectedNotice = Date.now()
+      }
+      await sleep(1000)
+      continue
+    }
+    if (state.ok === false) {
+      console.error('プレイヤー状態の取得に失敗しました:', state.error ?? JSON.stringify(state))
+      await sleep(1000)
+      continue
+    }
+    if (state.title !== title) {
+      console.log(`別の曲（「${state.title}」）がロードされたため、ループ再生を終了します。`)
+      return
+    }
+
+    if (mode === 'seek') {
+      if (state.playing && state.position_seconds >= loopEndSeconds - marginSeconds) {
+        const res = await mcp.callTool('control_playback', {
+          action: 'seek',
+          seconds: loopStartSeconds,
+        })
+        if (res.ok) {
+          seeks++
+          console.log(
+            `↻ ループ #${seeks}: ${state.position_seconds.toFixed(2)}s → ${loopStartSeconds.toFixed(2)}s`,
+          )
+        } else {
+          console.error('seek に失敗しました:', res.error ?? JSON.stringify(res))
+        }
+        await sleep(Math.max(pollMs, 100))
+        continue
+      }
+    } else {
+      // 曲末（duration 付近）で停止したら先頭から再生し直す
+      const atEnd = state.position_seconds >= state.duration_seconds - 0.5
+      if (!state.playing && atEnd) {
+        const res = await mcp.callTool('control_playback', { action: 'restart' })
+        if (res.ok) {
+          restarts++
+          console.log(`↻ リピート #${restarts}: 曲末 → 先頭`)
+        } else {
+          console.error('restart に失敗しました:', res.error ?? JSON.stringify(res))
+        }
+        await sleep(500)
+        continue
+      }
+    }
+    await sleep(pollMs)
+  }
+  console.log('\nループ再生を終了します。')
+}
+
+function printHelp() {
+  console.log(`NSF → OpenPiano 中間アプリ
+
+使い方:
+  node nsf2openpiano.mjs [NSFファイル] [オプション]
+
+オプション:
+  --song N         曲番号（1 始まり。既定: NSF ヘッダの開始曲）
+  --seconds S      抽出する長さ（秒。既定: 30。--loop 時は未使用）
+  --volume V       エクスポート音量 0〜1（velocity に掛ける倍率。既定: 0.5 = 50%）
+  --duration-scale V  音の長さ倍率 0.1〜3（duration に掛ける倍率。既定: 0.95 = 95%）
+  --loop           NSF のループを自動検出して流しっぱなし再生（MCP 接続を維持）
+  --probe S        --loop のループ検出に使うエミュレーション長（秒。既定: 120）
+  --title T        OpenPiano に表示するタイトル（既定: "<NSFタイトル> - Song N"）
+  --list           NSF の曲数を一覧表示して終了
+  --no-autoplay    ロードのみ（自動再生しない）
+  --dry-run        抽出結果だけ表示し、MCP には接続しない
+  --json FILE      抽出結果（notes と OpenPiano 用 notes）を JSON に保存
+  --openpiano DIR  OpenPiano リポジトリのパス（既定: ${DEFAULT_OPENPIANO_DIR}）
+  --port N         OpenPiano MCP ブリッジのポート（stdio モードで子プロセスに渡す）
+  --http URL       既存の OpenPiano MCP HTTP サーバーに接続（例: http://127.0.0.1:4177/mcp）
+  --wait S         ブラウザタブの接続を待つ秒数（既定: 8）
+  -h, --help       このヘルプを表示
+`)
+}
