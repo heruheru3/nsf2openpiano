@@ -258,6 +258,12 @@ for (const [id, s] of Object.entries(stats.perChannel)) {
   if (!s.notes) continue
   console.log(`  ${s.label}: ${s.notes} 音（${s.minMidiName}〜${s.maxMidiName}）`)
 }
+if (extracted.tuning && extracted.tuning.largeOffset) {
+  const t = extracted.tuning
+  console.log(
+    `チューニング: A4 = ${t.a4Hz} Hz（${t.cents >= 0 ? '+' : ''}${t.cents} セント）— マスターピッチがずれているため、音符内で最も長く続いた音程で音名を補正`,
+  )
+}
 if (extracted.delay) {
   const dl = extracted.delay
   if (!dl.enabled) {
@@ -315,6 +321,7 @@ if (opts.json) {
         playHz,
         loop,
         delay: extracted.delay,
+        tuning: extracted.tuning,
         stats,
         notes: extracted.notes,
         openpianoNotes: opNotes,

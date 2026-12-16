@@ -307,6 +307,60 @@ const RETRIGGER_LEVEL_JUMP = 4
 /** ノートオン直後のアタック音量を拾うフレーム数（エンベロープで数フレームかけて音量が上がる音の velocity 補正） */
 const VELOCITY_PEAK_FRAMES = 4
 
+// ---------------------------------------------------------------------------
+// マスターピッチ（チューニング）の推定
+// ---------------------------------------------------------------------------
+/**
+ * マスターピッチのずれがこの値（半音）以上なら「マスターピッチが大きくずれている曲」とみなす。
+ * Ys II は A4 約 448Hz（+0.31 半音）で、半音の境界（.5）付近の音がノートオン時の 1 点で半音上に
+ * 丸められやすい。A4=440Hz に近い曲（大多数）では最頻値補正を行わず、他の曲の音名を変えない。
+ */
+export const TUNING_LARGE_OFFSET = 0.25
+/** チューニング推定に必要な最小サンプル数 */
+const TUNING_MIN_SAMPLES = 60
+/** 推定を信頼する最小の集中度（円周平均のベクトル長。0..1） */
+const TUNING_MIN_CONCENTRATION = 0.5
+
+/**
+ * 曲全体のマスターピッチ（A4=440Hz からのずれ）を、発音中フレームの音程の小数部の円周平均から推定する。
+ * 戻り値の offset は半音単位（+0.31 なら A4 = 440 × 2^(0.31/12) ≒ 448Hz）。
+ */
+export function estimateTuning(states, maxFrame, channels) {
+  let sx = 0
+  let sy = 0
+  let samples = 0
+  for (let f = 0; f <= maxFrame; f++) {
+    const st = states[f]
+    for (const ch of channels) {
+      const c = st[ch.id]
+      if (!c || !c.audible || !(c.freq > 0)) continue
+      const m = frequencyToMidi(c.freq)
+      const frac = m - Math.round(m)
+      const angle = 2 * Math.PI * frac
+      sx += Math.sin(angle)
+      sy += Math.cos(angle)
+      samples++
+    }
+  }
+  if (samples < TUNING_MIN_SAMPLES) {
+    return { offset: 0, cents: 0, a4Hz: 440, samples, concentration: 0, reliable: false, largeOffset: false }
+  }
+  const concentration = Math.hypot(sx, sy) / samples
+  const raw = Math.atan2(sx, sy) / (2 * Math.PI)
+  const offset = Math.round(raw * 10000) / 10000
+  const reliable = concentration >= TUNING_MIN_CONCENTRATION
+  const largeOffset = reliable && Math.abs(offset) >= TUNING_LARGE_OFFSET
+  return {
+    offset,
+    cents: Math.round(offset * 100),
+    a4Hz: Math.round(440 * 2 ** (offset / 12) * 100) / 100,
+    samples,
+    concentration: Math.round(concentration * 1000) / 1000,
+    reliable,
+    largeOffset,
+  }
+}
+
 /**
  * チップ状態のフレーム系列から音符を検出する。
  *   - 無音 → 発音: 新規ノート
@@ -317,7 +371,9 @@ const VELOCITY_PEAK_FRAMES = 4
  *     （周波数が毎回変わるビブラートはここに該当しないので分割されない）
  *   - 無音化: そのフレームで音符終了
  */
-function detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels) {
+function detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels, tuning) {
+  // マスターピッチが大きくずれている曲（例: Ys II）だけ、音符内の最頻値でアタック先頭の上ずりを補正する
+  const useMajorityPitch = !!tuning && tuning.largeOffset
   const writesByFrame = new Map()
   for (const w of writes) {
     const f = Math.round(w.time * playHz)
@@ -331,6 +387,54 @@ function detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels)
 
   const notes = []
   const open = new Map()
+  /** 音符内で観測した音程（midiF）を集計する */
+  const recordPitch = (o, midiF) => {
+    const m = Math.round(midiF)
+    if (o.pitchFrames === 0) o.startRun = 1
+    else if (o.startRun === o.pitchFrames && m === o.startMidi) o.startRun++
+    o.pitchCounts.set(m, (o.pitchCounts.get(m) ?? 0) + 1)
+    o.pitchSum += midiF
+    o.pitchFrames++
+  }
+  /**
+   * 音符の音程を確定する。ノートオン時の 1 点ではなく、音符内で最も多く観測された丸め値（最頻値）を使う。
+   * 一部のドライバはアタックの先頭 1〜2 フレームだけ period を小さくし（ピッチを半音寄りに上げ）、
+   * 直後に本来の period へ戻す（例: Ys II 曲1 の 8〜11 秒 Ch1 は A#3 のアタックが period 465 →
+   * midiF 58.51 → B3 に丸められ、続く 5 フレームは 469 → 58.36 → A#3）。
+   * ノートオン時の値だけで決めるとこの一瞬の上ずりを拾って半音上の音になってしまうため、
+   * 音符内の最頻値で判定する。同数なら平均の丸めを使う。
+   */
+  const resolvePitch = (o) => {
+    // マスターピッチが A4=440Hz に近い曲は、従来どおりノートオン時の音程を使う
+    if (!useMajorityPitch) return o.startMidi
+    let bestMidi = null
+    let bestCount = 0
+    let tie = false
+    let minMidi = Infinity
+    let maxMidi = -Infinity
+    for (const [m, count] of o.pitchCounts) {
+      if (m < minMidi) minMidi = m
+      if (m > maxMidi) maxMidi = m
+      if (count > bestCount) {
+        bestMidi = m
+        bestCount = count
+        tie = false
+      } else if (count === bestCount) {
+        tie = true
+      }
+    }
+    if (bestMidi == null) return o.startMidi
+    // 1 半音を超えて音程が動く場合はグリッサンド等とみなし、開始時の音程を使う
+    if (maxMidi - minMidi > 1) return o.startMidi
+    // ノートオン時の音程が 2 フレーム以上続くなら一瞬の上ずりではない（例: スイープ音は
+    // 音の間ずっと音程が動き続けるため、開始時の音程のままにする）
+    if (o.startRun > 1) return o.startMidi
+    // 最頻値が音符の過半数を占める場合のみ採用する。Ys II のアタック先頭 1 フレームだけ
+    // 半音上に丸められる音は、2 フレーム目以降の本来の音程が過半数を占める
+    if (bestCount * 2 < o.pitchFrames) return o.startMidi
+    if (tie) return Math.round(o.pitchSum / o.pitchFrames)
+    return bestMidi
+  }
   const close = (ch, frame) => {
     const o = open.get(ch.id)
     if (!o) return
@@ -340,12 +444,17 @@ function detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels)
       dropped.tooShort++
       return
     }
+    const midi = resolvePitch(o)
+    if (midi < MIN_MIDI || midi > MAX_MIDI) {
+      dropped.pitchOutOfRange++
+      return
+    }
     notes.push({
       ch: ch.id,
       hand: ch.hand,
-      midi: o.midi,
-      pitch: o.midi,
-      name: midiToName(o.midi),
+      midi,
+      pitch: midi,
+      name: midiToName(midi),
       startFrame: o.startFrame,
       endFrame: end,
       velocity: Math.round(o.velocity * 100) / 100,
@@ -419,21 +528,31 @@ function detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels)
 
       if (start) {
         close(ch, f)
-        const midi = Math.round(curMidiF)
-        if (midi < MIN_MIDI || midi > MAX_MIDI) {
-          dropped.pitchOutOfRange++
-          continue
-        }
         // 音量はノートオン時の実効レベル（0..15）から算出する。三角波など音量一定の
         // チャンネルは ch.fixedVelocity（0.75）を使う。
         const velocity = ch.fixedVelocity ?? 0.25 + 0.6 * (cur.level / 15)
-        open.set(ch.id, { startFrame: f, midi, velocity, peakUntil: f + VELOCITY_PEAK_FRAMES })
-      } else if (ch.fixedVelocity == null) {
-        // ノートオン直後の数フレームは、エンベロープで音量が立ち上がる途中の値を含めて
-        // ピーク音量を拾い velocity を更新する（例: MMC5 パルスの 3→8→10 のようなアタック）
+        const o = {
+          startFrame: f,
+          startMidi: Math.round(curMidiF),
+          velocity,
+          peakUntil: f + VELOCITY_PEAK_FRAMES,
+          pitchCounts: new Map(),
+          pitchSum: 0,
+          pitchFrames: 0,
+          startRun: 0,
+        }
+        recordPitch(o, curMidiF)
+        open.set(ch.id, o)
+      } else {
         const o = open.get(ch.id)
-        if (o && f <= o.peakUntil) {
-          o.velocity = Math.max(o.velocity, 0.25 + 0.6 * (cur.level / 15))
+        if (o) {
+          // 音符が続いている間の音程を集計する（音名は close 時に最頻値で確定）
+          recordPitch(o, curMidiF)
+          // ノートオン直後の数フレームは、エンベロープで音量が立ち上がる途中の値を含めて
+          // ピーク音量を拾い velocity を更新する（例: MMC5 パルスの 3→8→10 のようなアタック）
+          if (ch.fixedVelocity == null && f <= o.peakUntil) {
+            o.velocity = Math.max(o.velocity, 0.25 + 0.6 * (cur.level / 15))
+          }
         }
       }
     }
@@ -630,7 +749,8 @@ export function extractNsfNotes(file, options = {}) {
 
   const { states, writes } = traceApuFrames(file, song, maxFrame, channels)
   const dropped = { pitchOutOfRange: 0, tooShort: 0 }
-  const detectedNotes = detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels)
+  const tuning = estimateTuning(states, maxFrame, channels)
+  const detectedNotes = detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels, tuning)
 
   // 矩形波 2ch のディレイ（エコー）音符を除去する
   const delayEnabled = options.removeDelay !== false
@@ -668,11 +788,11 @@ export function extractNsfNotes(file, options = {}) {
     notes,
     playHz,
     dropped,
-    { totalWrites: writes.length, frames: maxFrame, delay },
+    { totalWrites: writes.length, frames: maxFrame, delay, tuning },
     channels,
   )
 
-  return { info, song, seconds, playHz, notes, stats, bass, tempo, delay }
+  return { info, song, seconds, playHz, notes, stats, bass, tempo, delay, tuning }
 }
 
 // ---------------------------------------------------------------------------

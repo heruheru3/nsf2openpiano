@@ -204,9 +204,32 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
     - 326 ファイル（nsffile_sample）開始曲 15 秒・removeDelay OFF の修正前後: **60 ファイルで音符数が増加（減少 0）、合計 +519 音**。主な増加: L'Empereur 92→224（+132、同音連打 E4 E4 E4 / D4 D4 D4 等の分割。pulse1 先頭 `3-15:E4 15-19:E4 19-27:E4 27-35:D4 35-43:D4 43-59:D4 …` で 4〜16 フレームの自然な連打）/ Honoo no Toukyuuji 367→408（+41）/ Napoleon Senki 178→213（+35）/ Keroppi 315→334（+19）/ TMNT II 301→318（+17）/ 悪魔城伝説 JP 517→531（+14）/ Pooyan 523→530（+7）
     - GUI サーバー再起動（PID 75736、MCP 子 PID 62628、`--dir Z:\Music\nsf_all`）。`/api/play` Zelda 曲1 loop:true → ok, notes=6460, durationSeconds=801.4, loop={periodSeconds:79.997, repeats:10, loopNotes:668}, delay.removedNotes=14, tempo confidence 0.85, warnings 0。Pooyan 曲3 loop:true → ok, notes=1200, durationSeconds=115.3, loop={periodSeconds:11.383, repeats:10, loopNotes:120}, delay 0, tempo 84.5 BPM, warnings 18 件（「The hands do not play 18 notes that share a key, are out of reach, or come too fast. The audio includes them.」= 同音連打を OpenPiano の手が届かない音として警告。音は鳴る）。最後に Zelda 曲1 を再送信してロード済み
   - README 更新（ノートオン検出の同音再アタック条件、制限・注意点）
+- **今回の変更: マスターピッチの推定と音名補正（Ys II 曲1 8〜11 秒 Ch1 の半音ズレ）**
+  - 背景: ユーザー指摘「Ys II 1曲目 8秒付近 ピッチで音を半音上げているっぽくて、実際にピアノに渡る音がズレてしまっている。このパターンを修正できる？ ピッチのしきい値で音を上げるか上げないかを判別することになると思う」→ 追加情報「ch1 8〜11秒付近 G#2 A#2 B2 D3 が正解」「オクターブはズレているかもしれない」「Ys2 はマスターピッチ（440Hz）がズレている可能性」「他の曲は問題なく鳴っている。1曲目の8〜11秒のCh1のみがズレているようだ」
+  - 原因（APU 状態のダンプで確認）:
+    - Ys II のマスターピッチは **A4 ≈ 448Hz（+31 セント）**。曲1 +0.309 / 曲2 +0.311 / 曲3 +0.330 半音
+    - Ys II 曲1 の 8〜11 秒 Ch1（pulse1）は、各音のアタック先頭 1 フレームだけ period が 4 カウント小さく、midiF がちょうど .5 を超えて半音上に丸められる。直後から本来の period に戻る（末尾 2 フレームも上ずる）。例: 588f の音は period 465 → midiF 58.51 → round 59 (B3)、589〜593f は 469 → 58.36 → A#3、594〜595f は 465 に戻る。ノートオン時の 1 点だけで音名を決めていたため、8〜11 秒が B3, C4, D#4, F#4, G4… になっていた（本来 A#3, B3, D4, F4, F#4, G#4…。オクターブはさらに上で、ユーザーの正解 G#2 A#2 B2 D3 とは 1 オクターブ差）
+    - 8 秒付近の pulse1 の 16 分アルペジオ（B4 D5 F5 D5 B4 F#5 D5 B4、opNotes 7.75〜8.28 秒）は APU の音名どおりで問題なし。ズレていたのは 8.55 秒以降の Ch1（G#3, A#3, B3, D4 …）
+  - 実装（`src/extract.mjs`）:
+    - `estimateTuning(states, maxFrame, channels)`: 発音中フレームの midiF の小数部を全チャンネル分集め、円周平均（`atan2(Σsin, Σcos)/(2π)`）で A4=440Hz からのずれを推定。戻り値 `{ offset, cents, a4Hz, samples, concentration, reliable, largeOffset }`。`TUNING_LARGE_OFFSET = 0.25` 半音（25 セント）以上・集中度 0.5 以上・サンプル 60 以上で `largeOffset: true`
+    - `detectNotesFromApu(..., tuning)`: `tuning.largeOffset` の曲だけ、音符の音程をノートオン時の 1 点ではなく **音符内で観測した丸め値の最頻値** で確定（`recordPitch` で毎フレーム集計し、`close` の `resolvePitch` で確定）。条件: 音程の広がりが 1 半音以内、ノートオン時の音程の連続が 1 フレーム（`startRun <= 1`）、最頻値が音符の過半数（同数なら平均の丸め）。条件外（A4=440Hz に近い曲、グリッサンド・スイープ音、開始音程が 2 フレーム以上続く音）は従来どおり開始時の音程
+    - 途中の試行錯誤: 最頻値補正をチューニング条件なしで全曲に適用すると 10 ファイル 187 音が変化（Napoleon Senki のスイープ低音 C#2→D2 が 59 音、Thunder & Lightning 48 音、Kart Fighter 29 音、Pooyan 7 音など）。当初の「1 半音以内」だけの条件では Bayou Billy の C4→E4 などグリッサンド音も変わった。`startRun <= 1`・過半数・1 半音以内の条件に絞ったうえで、`largeOffset`（|offset| >= 25 セント）の曲だけに適用して影響を最小化した
+    - `extractNsfNotes`: tuning を推定して `detectNotesFromApu` に渡し、戻り値と `stats` に `tuning` を追加
+    - CLI（`nsf2openpiano.mjs`）: `largeOffset` のとき「チューニング: A4 = 447.9 Hz（+31 セント）— マスターピッチがずれているため、音符内で最も長く続いた音程で音名を補正」を表示。`--json` に `tuning` を追加
+  - 検証:
+    - Ys II 曲1 30 秒: 651 音（pulse1 155）、音名変化は 14 音のみ（pulse1@588 B3→A#3 / @596 C4→B3 / @604 D#4→D4 / @652 F#4→F4 / @660 G4→F#4 …）。tuning = offset +0.3086（+31 セント、A4 447.91Hz、samples 2174、concentration 0.794、reliable true、largeOffset true）
+    - Ys II 曲1 の 8〜11 秒 Ch1（opNotes time）: 8.550 G#3, 9.350 A#3, 9.483 B3, 9.616 D4, 10.416 F4, 10.550 F#4, 10.683 G#4, 10.816 F#4, 10.950 F4, 11.083 F#4, 11.216 G#4, 11.350 A#4, 11.483 B4, 11.616 D5, 11.750 F5 …（ユーザーの正解 G#2 A#2 B2 D3 とオクターブを除いて一致）
+    - Ys II 曲2・曲3（15 秒）: 音符数・音名とも変化なし（曲2 182 音、曲3 120 音）。tuning は曲2 +0.3112（A4 447.98Hz）、曲3 +0.3304（A4 448.48Hz）
+    - Ys II 曲1 ループ検出: 周期 63.997s / イントロ 0.450s / 一致率 98.5%（120 秒プローブ）、曲3: 周期 76.797s / イントロ 0.850s / 100.0%、曲2 は未検出（従来どおり）
+    - 回帰: Zelda 曲1（215 音、2 秒の F4×2 分割、ディレイ除去 14 音）、Pooyan 曲3（159 音、同音再アタック分割）、DQ3 曲3（62 音）、SD Gundam 3 曲20（399 音、ディレイ 114 音）で音名・音数の変化なし
+    - 326 ファイル（nsffile_sample）開始曲 15 秒の修正前後比較: 音名が変わるのは **2 ファイル・15 音** のみ。Ys II 14 音（上記）と Obocchama-kun 1 音（pulse1@594 A4→A#4。Obocchama-kun は offset -0.276 半音 = A4 433Hz の低めチューニング）
+    - 326 ファイルのチューニング推定（15 秒）: |offset| >= 0.15 半音は 35 ファイル（Back to the Future +0.375、Last Armageddon +0.355、Time Twist -0.352、Banana -0.343、Niji no Silk Road +0.336、Seirei Gari +0.314、Ys II +0.309、Nekketsu Kakutou Densetsu -0.305 など）。`largeOffset`（>= 0.25 半音）の曲だけ最頻値補正を適用
+    - GUI サーバー再起動（PID 25760、MCP 子 PID 49792、`--dir Z:\Music\nsf_all`）。`/api/play` Ys II 曲1 loop:true → ok, notes=14300, durationSeconds=641.6, loop={periodSeconds:63.997, loopStartSeconds:0, matchRate:0.9845, repeats:10, loopNotes:1448}, tempo=112.5 BPM, bass=triangle, delay.removedNotes=0, warnings 60 件（「The hands do not play 60 notes ...」= 1 フレームの低音や高速アルペジオで OpenPiano の手が届かない音。音声には含まれる）。プレイヤーのタイトルは「Ys 2 - Song 1」
+  - README 更新（マスターピッチの推定と音名の補正、制限・注意点）
 
 ## 【未完了のタスク（次に実行するステップ）】
-- **ユーザーに GUI タブをリロードして同音再アタックの分割を確認してもらう**（GUI サーバー再起動済み PID 75736、`--dir Z:\Music\nsf_all` で起動。OpenPiano のロード曲は Zelda 曲1。Zelda 曲1 の 2 秒付近が pulse2 `100-120:F4, 120-140:F4` の 2 音になり、冒頭のディレイ除去は 14 音。Pooyan 曲3 も `10-21:D5, 21-32:D5` 等に分割）
+- **ユーザーに GUI タブをリロードして Ys II 曲1 の音名補正を確認してもらう**（GUI サーバー再起動済み PID 25760、`--dir Z:\Music\nsf_all` で起動。OpenPiano のロード曲は Ys II 曲1。8〜11 秒 Ch1 が G#3, A#3, B3, D4, F4, F#4, G#4… になり、曲2・曲3 は変化なし。Zelda 曲1・Pooyan 曲3 の分割もそのまま）
+- マスターピッチ補正の既知の制限: 補正（音符内の最頻値による音名確定）は |offset| >= 25 セントかつ集中度 0.5 以上の曲に限定。25 セント未満の曲はノートオン時の 1 点のままなので、同様のアタック上ずりがあっても補正されない（326 ファイルでは Ys II 14 音と Obocchama-kun 1 音だけが変化）。チューニング推定は曲の開始 15〜240 秒の音程分布から行う。Ys II 曲1 の OpenPiano 送信時は 1 フレームの低音・高速アルペジオにより warnings 60 件（音は鳴る）
 - 同音再アタック分割の既知の制限: 条件は「再トリガー書き込み + 音量上昇（+1 でも）」「同じ period + 周波数下位レジスタ書き込み + 音量 +4 以上（ノートオン直後 4 フレーム以内は除外）」「同じ period + 音量 +6 以上」。音量エンベロープだけで +1〜+3 の上げ幅かつ書き込みなしの再アタックは 1 音のまま残る。326 ファイルでは 60 ファイル +519 音（減少 0）の変化。全曲での見た目の確認は未実施
 - ディレイ除去の既知の制限: 同音程・同程度の長さ・1 フレーム以上の重なり・4 音以上連続・2 音程以上という条件の自動判定。オクターブ違いのディレイ、遅延 30 フレーム（0.5 秒）超、3 音以下のディレイは対象外。意図的な 2ch ユニゾンや同じ伴奏パターンを 2ch でずらす曲は誤って除去される可能性があるため、その場合は GUI のチェックを OFF か `--no-remove-delay` にする。d=1〜3 フレーム（17〜50ms）の短い重複（Wai Wai World, Zunou Senkan Galg, Gemfire 等）も除去対象になる
 - Z:\Music\nsf_all 全体（1577 ファイル）のディレイ検出スキャンは 17 分以上完了せず中断した。全曲での誤検出分布を確認したい場合は、ファイルごとに時間制限（例: 一部の重い NSF をスキップ）を付けて再実行する
@@ -300,8 +323,8 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
 - サンプル NSF ディレクトリは `nfs2midi/nsffile_sample/`（326 ファイル）
 - **起動中のプロセス**:
   - OpenPiano dev サーバー: http://127.0.0.1:5173/（PID 36336、vite）
-  - GUI サーバー: http://127.0.0.1:5180/（PID 75736、`node gui-server.mjs --dir Z:\Music\nsf_all`、stdout/stderr は `%TEMP%\gui-server.out.log` / `.err.log`）
-  - GUI サーバーが起動した OpenPiano MCP サーバー（stdio 子プロセス、PID 62628、WS ブリッジ 4177）
+  - GUI サーバー: http://127.0.0.1:5180/（PID 25760、`node gui-server.mjs --dir Z:\Music\nsf_all`、stdout/stderr は `%TEMP%\gui-server.out.log` / `.err.log`）
+  - GUI サーバーが起動した OpenPiano MCP サーバー（stdio 子プロセス、PID 49792、WS ブリッジ 4177）
   - ブラウザに GUI タブと OpenPiano タブが開いている（MCP 再起動後は GUI タブのリロードが必要な場合がある）
 - **ユーザー設定**: `settings.json` は現在 `{"masterVolume":0.8,"bassVolume":0.7,"otherVolume":0.7,"durationScale":0.5,"lengthThreshold":1,"pianoExpression":true,"pianoDynamic":"mf","sustainPedal":true,"pedalStyle":"dry","removeDelay":true}`（removeDelay は今回追加。ユーザーが GUI で変更した他の値は触らないこと）
 - ループ検出・連結の実装メモ:
