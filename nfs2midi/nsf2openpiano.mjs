@@ -11,9 +11,24 @@ import { resolve } from 'node:path'
 import { parseCliArgs, resolveNsfPath } from './src/lib/args.mjs'
 import { extractNsfNotes, toOpenPianoNotes, recalculateStats } from './src/extract.mjs'
 import { detectNsfLoop, buildLoopedNotes, LOOP_REPEATS } from './src/loop-detect.mjs'
+import {
+  applyPianoExpression,
+  PIANO_DYNAMICS,
+  PEDAL_STYLES,
+  DEFAULT_PIANO_DYNAMIC,
+  DEFAULT_PEDAL_STYLE,
+} from './src/piano-expression.mjs'
 import { connectOpenPiano, DEFAULT_OPENPIANO_DIR } from './src/openpiano-mcp.mjs'
 
-const BOOLEAN_KEYS = ['no-autoplay', 'dry-run', 'help', 'list', 'loop']
+const BOOLEAN_KEYS = [
+  'no-autoplay',
+  'dry-run',
+  'help',
+  'list',
+  'loop',
+  'no-piano-expression',
+  'no-pedal',
+]
 const opts = parseCliArgs(process.argv.slice(2), BOOLEAN_KEYS)
 
 if (opts.help) {
@@ -65,6 +80,17 @@ const rawThreshold = opts['length-threshold'] != null ? Number(opts['length-thre
 const lengthThreshold = Number.isFinite(rawThreshold)
   ? Math.min(4, Math.max(0.5, rawThreshold))
   : 0.75
+// ピアノ表現（piano-velocity による自動強弱・サスティンペダル）。既定は有効（強弱 mf / ペダル classical）
+const pianoExpression = !opts['no-piano-expression']
+const pianoDynamic =
+  typeof opts['piano-dynamic'] === 'string' && PIANO_DYNAMICS.includes(opts['piano-dynamic'])
+    ? opts['piano-dynamic']
+    : DEFAULT_PIANO_DYNAMIC
+const sustainPedal = !opts['no-pedal']
+const pedalStyle =
+  typeof opts['pedal-style'] === 'string' && PEDAL_STYLES.includes(opts['pedal-style'])
+    ? opts['pedal-style']
+    : DEFAULT_PEDAL_STYLE
 
 if (opts.list) {
   const { parseNsf } = await import('@xromdev/nsf')
@@ -78,6 +104,24 @@ let extracted
 let opNotes
 /** 検出したループ情報（--loop で見つかった場合のみ） */
 let loop = null
+/** ピアノ表現（piano-velocity）が生成したサスティンペダル区間 */
+let pedals = []
+
+/** OpenPiano 形式の音符にピアノ表現（自動強弱・サスティンペダル）を付ける */
+function finalizeNotes(notesForOpenPiano, sourceNotes, tempo) {
+  const expr = applyPianoExpression(notesForOpenPiano, sourceNotes, {
+    enabled: pianoExpression,
+    dynamic: pianoDynamic,
+    pedal: sustainPedal,
+    pedalStyle,
+    beatSeconds: tempo?.beatSeconds ?? 0.5,
+    masterVolume,
+    bassVolume,
+    otherVolume,
+  })
+  pedals = expr.pedals
+  return expr.notes
+}
 
 if (loopMode) {
   console.log(
@@ -120,25 +164,33 @@ if (loopMode) {
       notes: looped.notes,
       stats: recalculateStats(looped.notes, raw.stats, raw.playHz),
     }
-    opNotes = toOpenPianoNotes(looped.notes, raw.playHz, {
-      masterVolume,
-      bassVolume,
-      otherVolume,
-      durationScale,
-      lengthThreshold,
-      beatSeconds: raw.tempo?.beatSeconds,
-    })
+    opNotes = finalizeNotes(
+      toOpenPianoNotes(looped.notes, raw.playHz, {
+        masterVolume,
+        bassVolume,
+        otherVolume,
+        durationScale,
+        lengthThreshold,
+        beatSeconds: raw.tempo?.beatSeconds,
+      }),
+      looped.notes,
+      raw.tempo,
+    )
   } else {
     console.log('ループを検出できませんでした。先頭から曲末まで再生し、終わったら最初から繰り返します。')
     extracted = extractNsfNotes(file, { song, seconds })
-    opNotes = toOpenPianoNotes(extracted.notes, extracted.playHz, {
-      masterVolume,
-      bassVolume,
-      otherVolume,
-      durationScale,
-      lengthThreshold,
-      beatSeconds: extracted.tempo?.beatSeconds,
-    })
+    opNotes = finalizeNotes(
+      toOpenPianoNotes(extracted.notes, extracted.playHz, {
+        masterVolume,
+        bassVolume,
+        otherVolume,
+        durationScale,
+        lengthThreshold,
+        beatSeconds: extracted.tempo?.beatSeconds,
+      }),
+      extracted.notes,
+      extracted.tempo,
+    )
   }
 } else {
   try {
@@ -147,14 +199,18 @@ if (loopMode) {
     console.error('NSF の抽出に失敗しました:', err instanceof Error ? err.message : err)
     process.exit(1)
   }
-  opNotes = toOpenPianoNotes(extracted.notes, extracted.playHz, {
-    masterVolume,
-    bassVolume,
-    otherVolume,
-    durationScale,
-    lengthThreshold,
-    beatSeconds: extracted.tempo?.beatSeconds,
-  })
+  opNotes = finalizeNotes(
+    toOpenPianoNotes(extracted.notes, extracted.playHz, {
+      masterVolume,
+      bassVolume,
+      otherVolume,
+      durationScale,
+      lengthThreshold,
+      beatSeconds: extracted.tempo?.beatSeconds,
+    }),
+    extracted.notes,
+    extracted.tempo,
+  )
 }
 
 const { info, playHz, stats } = extracted
@@ -168,6 +224,13 @@ console.log(
 console.log(
   `音量: マスター ${Math.round(masterVolume * 100)}% / ベース ${Math.round(bassVolume * 100)}% / その他 ${Math.round(otherVolume * 100)}%  /  音の長さ倍率: ${Math.round(durationScale * 100)}%（しきい値 ${lengthThreshold}拍 以上は対象外）`,
 )
+if (pianoExpression) {
+  console.log(
+    `ピアノ表現: 有効（強弱 ${pianoDynamic} / サスティンペダル ${sustainPedal ? `${pedalStyle}（${pedals.length} 区間）` : 'なし'}）`,
+  )
+} else {
+  console.log('ピアノ表現: 無効（NSF の音量をそのまま使用）')
+}
 if (loop) {
   console.log(
     `ループ: 周期 ${loop.periodSeconds.toFixed(3)}s / イントロ ${loop.loopStartSeconds.toFixed(3)}s` +
@@ -223,6 +286,7 @@ if (opts.json) {
         stats,
         notes: extracted.notes,
         openpianoNotes: opNotes,
+        pedals,
       },
       null,
       2,
@@ -284,11 +348,10 @@ try {
   } else {
     // ---- 4. play_music でスコアを送信して再生 ----
     console.log(`\nplay_music を送信中: 「${title}」 ${opNotes.length} 音 ...`)
-    const res = await mcp.callTool('play_music', {
-      title,
-      notes: opNotes,
-      autoplay,
-    })
+    const playInput = { title, notes: opNotes, autoplay }
+    // サスティンペダル（piano-velocity が生成した区間）は OpenPiano の pedals として渡す
+    if (pedals.length) playInput.pedals = pedals
+    const res = await mcp.callTool('play_music', playInput)
     if (!res.ok) {
       console.error('OpenPiano がエラーを返しました:', res.error ?? JSON.stringify(res))
       process.exitCode = 1
@@ -396,6 +459,10 @@ function printHelp() {
   --volume V       旧オプション: ベース・その他の両方に同じ音量を設定
   --duration-scale V  音の長さ倍率 0.1〜2（duration に掛ける倍率。既定: 0.65 = 65%）
   --length-threshold V  レガートカット対象外のしきい値 0.5〜4（4分音符 = 1。既定: 0.75 = 付点八分音符相当）
+  --no-piano-expression  ピアノ表現（piano-velocity による自動強弱・サスティンペダル）を無効にして NSF の音量をそのまま使う
+  --piano-dynamic D  ピアノ表現の強弱 ppp/pp/p/mp/mf/f/ff/fff（既定: mf）
+  --no-pedal       サスティンペダルを付けない
+  --pedal-style S  サスティンペダルのスタイル dry/classical/romantic/wet（既定: classical）
   --loop           NSF のループを自動検出し、イントロ + ループ 10 周を連結して流しっぱなし再生（MCP 接続を維持）
   --probe S        --loop のループ検出に使うエミュレーション長（秒）。未指定時は 120 秒 → 見つからなければ 240 秒
   --title T        OpenPiano に表示するタイトル（既定: "<NSFタイトル> - Song N"）

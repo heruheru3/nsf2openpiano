@@ -51,6 +51,12 @@
         <div id="nsf-info" class="nsf-info empty">左の一覧から NSF ファイルを選択してください。</div>
         <ul id="song-list" class="song-list"></ul>
         <div id="favorites-panel" class="favorites-panel hidden">
+          <div class="fav-toolbar">
+            <div class="song-tabs fav-sort-tabs" role="tablist" aria-label="お気に入りの並び順">
+              <button id="fav-sort-added" class="song-tab active" type="button" role="tab" aria-selected="true">追加順</button>
+              <button id="fav-sort-az" class="song-tab" type="button" role="tab" aria-selected="false">A-Z</button>
+            </div>
+          </div>
           <ul id="favorite-list" class="favorite-list"></ul>
           <p id="favorites-empty" class="empty hidden">
             お気に入りはまだありません。曲の ☆ をクリックすると追加できます。
@@ -70,6 +76,38 @@
             <input id="seconds-input" type="number" min="1" max="600" value="30" />
             秒
           </label>
+          <label class="check">
+            <input id="piano-expression-check" type="checkbox" checked />
+            ピアノ表現を自動調整（強弱・サスティンペダル）
+          </label>
+          <div class="expr-row">
+            <label class="num">
+              強弱
+              <select id="piano-dynamic-select" aria-label="ピアノ表現の強弱">
+                <option value="ppp">ppp</option>
+                <option value="pp">pp</option>
+                <option value="p">p</option>
+                <option value="mp">mp</option>
+                <option value="mf" selected>mf</option>
+                <option value="f">f</option>
+                <option value="ff">ff</option>
+                <option value="fff">fff</option>
+              </select>
+            </label>
+            <label class="check">
+              <input id="sustain-pedal-check" type="checkbox" checked />
+              ペダル
+            </label>
+            <label class="num">
+              スタイル
+              <select id="pedal-style-select" aria-label="サスティンペダルのスタイル">
+                <option value="dry">dry</option>
+                <option value="classical" selected>classical</option>
+                <option value="romantic">romantic</option>
+                <option value="wet">wet</option>
+              </select>
+            </label>
+          </div>
           <label class="vol">
             <span>マスター音量</span>
             <input id="master-volume-slider" type="range" min="0" max="100" step="5" value="100" aria-label="マスター音量" />
@@ -134,6 +172,8 @@
             <dd id="st-tempo">—</dd>
             <dt>ベース</dt>
             <dd id="st-bass">—</dd>
+            <dt>ピアノ表現</dt>
+            <dd id="st-expression">—</dd>
           </dl>
         </div>
         <div id="message" class="message hidden"></div>

@@ -104,8 +104,47 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
      - 段階試行後の確認: Mad City（8.483s / intro 81.263s / 99.1%）、Ai Sensei no Oshiete-WNH（20.299s / 66.264s / 99.2%）、Shadow Gate（23.632s / 59.681s / 99.5%）は 120 秒で found。19 Neunzehn（68.264s / 34.682s / 100%）、Maten Douji（102.663s / 7.483s / 100%）は 240 秒で found。Ys II（63.997s / 0.450s / 98.5%）、DQ2 song1（30.774s / 9.450s / 100%）、DQ4 song13（53.898s / 3.067s / 100%）、Castlevania 3 JP（49.853s / 0.815s / 100%）は 120 秒で found。DQ1 song1（240 秒時 31.996s / 9.633s / 100%）。Marble Madness（最高一致率 95%）・Backgammon は未検出のまま
      - GUI 再起動（最終版）後、`POST /api/play { loop: true }` で 19 Neunzehn を再生確認: 約 2 秒で ok、notes=4405、durationSeconds=718.8、loop={periodSeconds:68.264, loopStartSeconds:34.665, repeats:10, introNotes:285, loopNotes:412}、watcher={active:true, mode:'restart-on-end'}
   - README 更新（マスター音量、ループ検出の仕組み、10 周連結、つなぎ目の制限、オプション表）
+- **今回の変更: GUI のお気に入り階層表示・並び替え、曲番号表記の簡略化**（`public/index.html` / `public/app.js` / `public/style.css`、サーバー側変更なし）
+  - お気に入りタブ: ソフト（NSF）ごとのグループ表示（`.fav-group` / `.fav-group-head` / `.fav-songs` / `.fav-song-item`）に変更。各曲は番号チップ（例: `03`、クリックで再生）＋★（解除）
+  - 並び順切替「追加順」/「A-Z」を追加（`#fav-sort-added` / `#fav-sort-az`、`.fav-toolbar` / `.fav-sort-tabs`）。localStorage キー `nsf2openpiano.favSort`（既定 `added`）に保存
+    - `buildFavoriteGroups(list, sort)`: `added` は favorites 配列の順（グループは最初に追加した曲の順、グループ内も追加順）、`az` はソフト名の `localeCompare('ja', { numeric: true, sensitivity: 'base' })` 順（グループ内は曲番号順）
+  - ソフト名ヘッダのクリックで `openNsfFromFavorites(group)` → 「すべての曲」タブに切り替えて `selectNsf(path)`（曲は再生しない）。利用不可ならメッセージ表示
+  - NSF 一覧クリック時: `renderFiles` のクリックハンドラで `ui.tab === 'favorites'` なら `ui.tab = 'all'; updateTabs()` してから `selectNsf`（`playFavorite` 経由の `selectNsf` はタブを変えない）
+  - 曲一覧: 表記を `03` の番号のみに変更し、「開始曲」バッジと title の「（NSF の開始曲）」を削除。`.song-list` を `minmax(56px, 1fr)`・gap 4px、`.song-item` を padding 7px 4px・font-size 13px に詰めた（ボタン実測 約 61×31px、1 行 9 個）
+  - レイアウト修正: `.layout` のメディアクエリを `minmax(0, 1fr)` に、`.panel { min-width: 0 }` を追加（曲パネルが横に広がるのを防止）。`.fav-group { flex: none }`（縦 flex の `.favorite-list` 内で `overflow: hidden` により高さ 4px に潰れるのを防止）、`.fav-group-titles` に `flex: 1 1 auto; overflow: hidden`
+  - 検証（ブラウザで新規タブを開いて確認、テスト後タブは閉じた）:
+    - すべての曲タブ: ボタンが「01」「02」…、バッジ 0、サイズ 約 61×31px。横スクロールなし（docScrollW 670 < viewport 686）
+    - お気に入りタブ A-Z: 1943: The Battle of Midway → Adventure Island → Adventures of Lolo 3 → Amagon → Asmik Kun Land …（50 グループ・90 チップ）。追加順: Dragon Quest（02,04,05,01）→ Doraemon（02,05,07）→ Doraemon RPG → City Connection …
+    - ソフト名ヘッダ「Dragon Quest」クリック → すべての曲タブに切替、NSF タイトル Dragon Quest、48 曲（01..）、ファイル一覧の active も該当 NSF
+    - お気に入りタブ表示中に NSF 一覧の '89 Dennou Kyuusei Uranai をクリック → すべての曲タブに切替、16 曲表示
+    - テスト後 localStorage は `added` に戻した。お気に入り件数はユーザー操作で 89→91 に増加していた
+  - README 更新（お気に入りの階層・並び順・遷移、曲ボタンの番号表記）
+- **今回の変更: piano-velocity を取り込み、自動ベロシティ・サスティンペダル（ピアノ表現）を追加**
+  - `tool_sample/piano-velocity` の `src/*.mjs`・`src/index.d.ts`・README・SPEC を `nfs2midi/vendor/piano-velocity/` にコピーして vendor 化（元は `tool_sample` に残置。依存なし）
+  - 新規 `src/piano-expression.mjs`:
+    - `applyPianoExpression(opNotes, sourceNotes, options)`: opNotes（OpenPiano 形式・秒・velocity 0..1）と、同じ並びの抽出音符 sourceNotes（`bass` フラグ参照）を受け取る
+    - 拍へ変換（`time / beatSeconds`、`duration / beatSeconds`、beatSeconds 未指定は 0.5）。入力 velocity は 80 固定（piano-velocity は元 velocity を計算に使わない）
+    - `assignPianoVelocities(pvNotes, { dynamic, timeSignature: [4,4], seed: 1, humanize: 2 })`。ベース判定された音符だけ `role: 'bass'`、それ以外は同時発音の最高音を旋律とする推定に任せる
+    - 結果の velocity（1..127）を `(v/127) × (bass ? bassVolume : otherVolume) × masterVolume` に変換（0.01..1、小数 2 桁丸め）
+    - `assignSustainPedal(pvNotes, { tempoBpm: 60/beatSeconds, style: pedalStyle, timeSignature: [4,4] })` の CC64 events の `value > 0` 区間を OpenPiano の `pedals: [{ time, duration }]`（秒）に変換（閉じ忘れは最終音符＋リリースで閉じる）
+    - `enabled: false` なら元の opNotes と `pedals: []` を返す
+    - 性能: 1843 音 80ms / 4587 音 124ms / 16480 音 242ms / 4405 音 142ms（10 周連結後でも軽い）
+  - OpenPiano 側の受け口を確認: `play_music` は `notes` に加えて任意の `pedals: [{ time, duration }]`（秒、最大 20,000 件、MAX_TIMELINE_SECONDS = 268,000）を受け付け、MIDI の CC64 としてペダルが付く（`openpiano/packages/agent/src/tools.ts`）
+  - GUI サーバー: settings に `pianoExpression`（既定 true）/ `pianoDynamic`（既定 mf）/ `sustainPedal`（既定 true）/ `pedalStyle`（既定 classical）を追加。`POST /api/expression`（バリデーションあり）、`GET /api/state.settings`、`playback.expression`、`buildScore` で `toOpenPianoNotes` の後に `applyPianoExpression` を適用（ループ・非ループ・reapply すべて）、`play_music` に `pedals`（空なら付けない）
+  - CLI `nsf2openpiano.mjs`: `--no-piano-expression` / `--piano-dynamic D` / `--no-pedal` / `--pedal-style S` を追加。表示に「ピアノ表現: 有効（強弱 mf / サスティンペダル classical（N 区間））」、`--json` に `pedals` を追加、`play_music` に `pedals` を渡す
+  - GUI UI: 再生パネルに「ピアノ表現を自動調整（強弱・サスティンペダル）」チェック、強弱セレクト（ppp..fff）、ペダルチェック、スタイルセレクト（dry/classical/romantic/wet）を `.expr-row` として追加。状態カードに「ピアノ表現」行（`#st-expression`）を追加。`select` のスタイル追加。変更時は `POST /api/expression` → `/api/reapply` で即時適用
+  - 検証:
+    - CLI dry-run（DQ1 song1 15 秒）: 93 音、既定で「ピアノ表現: 有効（強弱 mf / サスティンペダル classical（19 区間））」、`--no-piano-expression` で無効表示、`--piano-dynamic f --pedal-style romantic` で反映
+    - API: `/api/expression` で pianoDynamic f / xx（エラー）/ mf・sustainPedal false / true を確認、settings.json に保存。`/api/state.settings` に新キーが入る
+    - 実送信: 再起動直後にユーザーが GUI で複数曲を再生しており、`Final Fantasy 3 - Song 2`（410.8 秒、plays true、`expression: {enabled:true, dynamic:'mf', pedal:true, pedalStyle:'classical', pedals:132}`、エラーなし）や `Flappy - Song 1`（3 区間）で **pedals 付きの play_music が成功**しているのを状態で確認（私からの追加送信はユーザー操作中のため「別の曲を送信中」で弾かれた）
+    - ブラウザ UI（新規タブ）: コンソールエラーなし。チェック ON、強弱 mf、ペダル ON、スタイル classical、状態カード「強弱 mf / サスティンペダル classical（3 区間）」を確認。テストタブは閉じた
+  - ユーザー設定（現在）: `settings.json` は `{"masterVolume":0.7,"bassVolume":0.7,"otherVolume":0.7,"durationScale":0.65,"lengthThreshold":0.75,"pianoExpression":true,"pianoDynamic":"mf","sustainPedal":true,"pedalStyle":"classical"}`
+  - README 更新（ピアノ表現の説明、オプション表、ファイル構成、制限）
 
 ## 【未完了のタスク（次に実行するステップ）】
+- **ユーザーに GUI タブをリロードしてピアノ表現（強弱・ペダル）を確認してもらう**（GUI サーバーは再起動済み。設定 UI は UI の「ピアノ表現を自動調整」＋強弱＋ペダル＋スタイル）
+- ピアノ表現の既知の制限: 拍子は 4/4 固定、テンポは推定値で一定とみなす、`dynamic` は曲全体で 1 つ（`sections` 未使用）、ペダルは `pedals` の区間として扱いハーフペダルの深さは区別されない。適用時は NSF の音量エンベロープ由来の velocity は使わない（OFF で従来どおり）
+- お気に入り曲チップのクリック再生は既存の `playFavorite` をそのまま使用（ブラウザ確認では再生クリックは実施せず、DOM と遷移のみ確認）
 - **ユーザーに今回の 3 点（マスター音量・ループ検出の改善・10 周連結ループ）を確認してもらう**（GUI タブをリロード。マスター音量スライダー、DQ3 song13・DQ4 song13・悪魔城伝説 JP などのループ検出、ループ曲のつなぎ目）
 - ループ検出が未検出のままの曲が一部ある（段階試行後の全曲スキャンは未実施だが、240 秒スキャンで未検出 110 件の多くは曲末無音のワンショット）。一致率が 98% に届かず未検出の曲: Marble Madness（最高 95%）、Mendel Palace（92.7%）、Napoleon Senki（89%）、Silva Saga（89.7%）、Backgammon、Deep Dungeon III、Hiryuu no Ken 2、Startropics など
   - 原因は未調査。音符抽出の周回ごとの揺れ（欠落・余分）か、ドライバの装飾音・テンポ変化の可能性。必要なら一致率の閾値調整（95% など）や、ミスの多いイベントを無視する比較（音程だけ／チャンネル別）を検討
@@ -123,10 +162,10 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
 - サンプル NSF ディレクトリは `nfs2midi/nsffile_sample/`（326 ファイル）
 - **起動中のプロセス**:
   - OpenPiano dev サーバー: http://127.0.0.1:5173/（PID 36336、vite）
-  - GUI サーバー: http://127.0.0.1:5180/（PID 17940、`node gui-server.mjs`、stdout/stderr は `%TEMP%\gui-server.out.log` / `.err.log`）
-  - GUI サーバーが起動した OpenPiano MCP サーバー（stdio 子プロセス、PID 73808、WS ブリッジ 4177）
+  - GUI サーバー: http://127.0.0.1:5180/（PID 30444、`node gui-server.mjs`、stdout/stderr は `%TEMP%\gui-server.out.log` / `.err.log`）
+  - GUI サーバーが起動した OpenPiano MCP サーバー（stdio 子プロセス、PID 48324、WS ブリッジ 4177）
   - ブラウザに GUI タブと OpenPiano タブが開いている（MCP 再起動後は GUI タブのリロードが必要な場合がある）
-- **ユーザー設定**: `settings.json` は現在 `{"masterVolume":1,"bassVolume":0.55,"otherVolume":0.55,"durationScale":0.65,"lengthThreshold":0.75}`（ユーザーが GUI で変更した値。触らないこと）
+- **ユーザー設定**: `settings.json` は現在 `{"masterVolume":0.7,"bassVolume":0.7,"otherVolume":0.7,"durationScale":0.65,"lengthThreshold":0.75,"pianoExpression":true,"pianoDynamic":"mf","sustainPedal":true,"pedalStyle":"classical"}`（ユーザーが GUI で変更した値。触らないこと）
 - ループ検出・連結の実装メモ:
   - `detectLoopFromNotes(notes, playHz, maxFrame, options)`: 既定 `checkSeconds=30`、`minMatchRate=0.98`、`minTailGroups=16`、`minPeriodSeconds=1`、`minPeriodEvents=4`
   - 検証区間の末尾は `min(最後の音符のフレーム, maxFrame)` を基準にする（プローブ末尾の無音を無視。曲がプローブ長より前に終わる場合も、鳴っている末尾 30 秒を使う）

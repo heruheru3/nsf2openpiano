@@ -11,6 +11,13 @@ import { extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { parseNsf } from '@xromdev/nsf'
 import { parseCliArgs, ROOT_DIR } from './src/lib/args.mjs'
 import { extractNsfNotes, toOpenPianoNotes, recalculateStats } from './src/extract.mjs'
+import {
+  applyPianoExpression,
+  PIANO_DYNAMICS,
+  PEDAL_STYLES,
+  DEFAULT_PIANO_DYNAMIC,
+  DEFAULT_PEDAL_STYLE,
+} from './src/piano-expression.mjs'
 import { detectNsfLoop, buildLoopedNotes, LOOP_REPEATS } from './src/loop-detect.mjs'
 import { connectOpenPiano, DEFAULT_OPENPIANO_DIR } from './src/openpiano-mcp.mjs'
 
@@ -51,6 +58,9 @@ const DEFAULT_MASTER_VOLUME = 1
 const DEFAULT_DURATION_SCALE = 0.65
 /** レガートカット対象外にする長さのしきい値の既定値（4分音符 = 1 とした拍。0.75 = 付点八分音符相当） */
 const DEFAULT_LENGTH_THRESHOLD = 0.75
+/** ピアノ表現（piano-velocity による自動強弱・サスティンペダル）の既定値 */
+const DEFAULT_PIANO_EXPRESSION = true
+const DEFAULT_SUSTAIN_PEDAL = true
 
 function clampVolume(v, fallback = DEFAULT_VOLUME) {
   const n = Number(v)
@@ -86,6 +96,10 @@ function loadSettings() {
     if (raw && Number.isFinite(raw.lengthThreshold)) {
       out.lengthThreshold = clampLengthThreshold(raw.lengthThreshold)
     }
+    if (raw && typeof raw.pianoExpression === 'boolean') out.pianoExpression = raw.pianoExpression
+    if (raw && PIANO_DYNAMICS.includes(raw.pianoDynamic)) out.pianoDynamic = raw.pianoDynamic
+    if (raw && typeof raw.sustainPedal === 'boolean') out.sustainPedal = raw.sustainPedal
+    if (raw && PEDAL_STYLES.includes(raw.pedalStyle)) out.pedalStyle = raw.pedalStyle
     return out
   } catch {
     return {}
@@ -126,6 +140,12 @@ let exportLengthThreshold =
     ? clampLengthThreshold(opts['length-threshold'])
     : (savedSettings.lengthThreshold ?? DEFAULT_LENGTH_THRESHOLD)
 
+/** ピアノ表現（自動強弱・サスティンペダル）。settings.json → 既定（有効 / mf / ペダル有効 / classical） */
+let exportPianoExpression = savedSettings.pianoExpression ?? DEFAULT_PIANO_EXPRESSION
+let exportPianoDynamic = savedSettings.pianoDynamic ?? DEFAULT_PIANO_DYNAMIC
+let exportSustainPedal = savedSettings.sustainPedal ?? DEFAULT_SUSTAIN_PEDAL
+let exportPedalStyle = savedSettings.pedalStyle ?? DEFAULT_PEDAL_STYLE
+
 function settingsPayload() {
   return {
     masterVolume: exportMasterVolume,
@@ -133,6 +153,10 @@ function settingsPayload() {
     otherVolume: exportOtherVolume,
     durationScale: exportDurationScale,
     lengthThreshold: exportLengthThreshold,
+    pianoExpression: exportPianoExpression,
+    pianoDynamic: exportPianoDynamic,
+    sustainPedal: exportSustainPedal,
+    pedalStyle: exportPedalStyle,
   }
 }
 
@@ -204,6 +228,7 @@ const playback = {
   loopFallback: false,
   tempo: null,
   bass: null,
+  expression: null,
   seconds: null,
   sending: false,
   error: null,
@@ -459,6 +484,7 @@ async function collectState() {
       loopFallback: playback.loopFallback,
       tempo: playback.tempo,
       bass: playback.bass,
+      expression: playback.expression,
       sending: playback.sending,
       error: playback.error,
       lastAction: playback.lastAction,
@@ -536,6 +562,44 @@ function handleThreshold(body) {
   return { ok: true, settings: settingsPayload() }
 }
 
+/** ピアノ表現（piano-velocity による自動強弱・サスティンペダル）の設定を変更して保存する */
+function handleExpression(body) {
+  if (body.pianoExpression != null) {
+    if (typeof body.pianoExpression !== 'boolean') {
+      return { ok: false, error: 'pianoExpression は true または false で指定してください。' }
+    }
+    exportPianoExpression = body.pianoExpression
+  }
+  if (body.pianoDynamic != null) {
+    const v = String(body.pianoDynamic)
+    if (!PIANO_DYNAMICS.includes(v)) {
+      return {
+        ok: false,
+        error: `pianoDynamic は ${PIANO_DYNAMICS.join(' / ')} のいずれかを指定してください。`,
+      }
+    }
+    exportPianoDynamic = v
+  }
+  if (body.sustainPedal != null) {
+    if (typeof body.sustainPedal !== 'boolean') {
+      return { ok: false, error: 'sustainPedal は true または false で指定してください。' }
+    }
+    exportSustainPedal = body.sustainPedal
+  }
+  if (body.pedalStyle != null) {
+    const v = String(body.pedalStyle)
+    if (!PEDAL_STYLES.includes(v)) {
+      return {
+        ok: false,
+        error: `pedalStyle は ${PEDAL_STYLES.join(' / ')} のいずれかを指定してください。`,
+      }
+    }
+    exportPedalStyle = v
+  }
+  saveSettings()
+  return { ok: true, settings: settingsPayload() }
+}
+
 function handleNsfInfo(query) {
   try {
     const abs = resolveNsfFile(query.get('path'))
@@ -577,9 +641,38 @@ function buildScore(
   file,
   info,
   songNo,
-  { loopMode, seconds, masterVolume, bassVolume, otherVolume, durationScale, lengthThreshold },
+  {
+    loopMode,
+    seconds,
+    masterVolume,
+    bassVolume,
+    otherVolume,
+    durationScale,
+    lengthThreshold,
+    pianoExpression,
+    pianoDynamic,
+    sustainPedal,
+    pedalStyle,
+  },
 ) {
-  const result = { extracted: null, opNotes: null, loop: null, tempo: null, bass: null }
+  const result = { extracted: null, opNotes: null, pedals: [], loop: null, tempo: null, bass: null }
+
+  // OpenPiano 形式へ変換した音符に、ピアノ表現（自動強弱・サスティンペダル）を付ける
+  const finalize = (opNotes, sourceNotes, tempo) => {
+    const expr = applyPianoExpression(opNotes, sourceNotes, {
+      enabled: pianoExpression,
+      dynamic: pianoDynamic,
+      pedal: sustainPedal,
+      pedalStyle,
+      beatSeconds: tempo?.beatSeconds ?? 0.5,
+      masterVolume,
+      bassVolume,
+      otherVolume,
+    })
+    result.opNotes = expr.notes
+    result.pedals = expr.pedals
+  }
+
   if (loopMode) {
     const probe = detectNsfLoop(file, { song: songNo, probeLengths: PROBE_LENGTHS })
     if (probe.found) {
@@ -611,14 +704,18 @@ function buildScore(
       }
       result.tempo = raw.tempo
       result.bass = raw.bass
-      result.opNotes = toOpenPianoNotes(looped.notes, raw.playHz, {
-        masterVolume,
-        bassVolume,
-        otherVolume,
-        durationScale,
-        lengthThreshold,
-        beatSeconds: raw.tempo?.beatSeconds,
-      })
+      finalize(
+        toOpenPianoNotes(looped.notes, raw.playHz, {
+          masterVolume,
+          bassVolume,
+          otherVolume,
+          durationScale,
+          lengthThreshold,
+          beatSeconds: raw.tempo?.beatSeconds,
+        }),
+        looped.notes,
+        raw.tempo,
+      )
       return result
     }
   }
@@ -627,14 +724,18 @@ function buildScore(
   result.extracted = extracted
   result.tempo = extracted.tempo
   result.bass = extracted.bass
-  result.opNotes = toOpenPianoNotes(extracted.notes, extracted.playHz, {
-    masterVolume,
-    bassVolume,
-    otherVolume,
-    durationScale,
-    lengthThreshold,
-    beatSeconds: extracted.tempo?.beatSeconds,
-  })
+  finalize(
+    toOpenPianoNotes(extracted.notes, extracted.playHz, {
+      masterVolume,
+      bassVolume,
+      otherVolume,
+      durationScale,
+      lengthThreshold,
+      beatSeconds: extracted.tempo?.beatSeconds,
+    }),
+    extracted.notes,
+    extracted.tempo,
+  )
   return result
 }
 
@@ -744,6 +845,10 @@ async function handlePlay(body) {
       otherVolume,
       durationScale,
       lengthThreshold,
+      pianoExpression: exportPianoExpression,
+      pianoDynamic: exportPianoDynamic,
+      sustainPedal: exportSustainPedal,
+      pedalStyle: exportPedalStyle,
     })
     const opNotes = built.opNotes
     if (!opNotes || !opNotes.length) {
@@ -769,11 +874,10 @@ async function handlePlay(body) {
     }
 
     const title = `${info.title} - Song ${songNo}`
-    const res = await callTool(
-      'play_music',
-      { title, notes: opNotes, autoplay: !reapply },
-      30000,
-    )
+    const playInput = { title, notes: opNotes, autoplay: !reapply }
+    // サスティンペダル（piano-velocity が生成した区間）は OpenPiano の pedals として渡す
+    if (built.pedals.length) playInput.pedals = built.pedals
+    const res = await callTool('play_music', playInput, 30000)
     if (!res.ok) throw new Error(res.error ?? 'play_music に失敗しました。')
 
     // 再適用時は、ロード後に元の位置へシークし、再生中だったら再開する
@@ -805,6 +909,15 @@ async function handlePlay(body) {
           totalNotes: built.extracted?.notes?.length ?? null,
         }
       : null
+    playback.expression = exportPianoExpression
+      ? {
+          enabled: true,
+          dynamic: exportPianoDynamic,
+          pedal: exportSustainPedal,
+          pedalStyle: exportSustainPedal ? exportPedalStyle : null,
+          pedals: built.pedals.length,
+        }
+      : { enabled: false, dynamic: null, pedal: false, pedalStyle: null, pedals: 0 }
     playback.seconds = built.loop ? null : seconds
     playback.error = null
     playback.lastAction = 'play'
@@ -822,6 +935,7 @@ async function handlePlay(body) {
       loopFallback: loopMode && !built.loop,
       tempo: built.tempo,
       bass: playback.bass,
+      expression: playback.expression,
       warnings: Array.isArray(res.warnings) ? res.warnings : [],
       sound: reapply ? null : (res.sound ?? null),
     }
@@ -1001,6 +1115,9 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/threshold') {
       return sendJson(res, handleThreshold(await readBody(req)))
     }
+    if (req.method === 'POST' && pathname === '/api/expression') {
+      return sendJson(res, handleExpression(await readBody(req)))
+    }
     if (req.method === 'GET') {
       return serveStatic(res, pathname)
     }
@@ -1025,6 +1142,9 @@ server.listen(GUI_PORT, GUI_HOST, () => {
   console.log(`その他の音量         :  ${Math.round(exportOtherVolume * 100)}%`)
   console.log(`音の長さ倍率         :  ${Math.round(exportDurationScale * 100)}%`)
   console.log(`カット対象外しきい値 :  ${exportLengthThreshold} 拍（4分音符 = 1）`)
+  console.log(
+    `ピアノ表現           :  ${exportPianoExpression ? `有効（強弱 ${exportPianoDynamic} / ペダル ${exportSustainPedal ? exportPedalStyle : 'なし'}）` : '無効'}`,
+  )
   // 起動時に MCP サーバー（と WS ブリッジ 4177）を立ち上げておく
   ensureMcp()
     .then(() => console.log(`MCP サーバー起動済み（モード: ${mcp?.mode}）`))

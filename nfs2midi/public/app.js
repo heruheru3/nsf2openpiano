@@ -1,6 +1,17 @@
 // NSF → OpenPiano GUI フロントエンド
 const $ = (id) => document.getElementById(id)
 
+const FAV_SORT_STORAGE_KEY = 'nsf2openpiano.favSort'
+/** お気に入りの並び順（'added' = 追加順 / 'az' = ソフト名の A-Z 順）を読み込む */
+function loadFavSort() {
+  try {
+    const v = localStorage.getItem(FAV_SORT_STORAGE_KEY)
+    return v === 'az' ? 'az' : 'added'
+  } catch {
+    return 'added'
+  }
+}
+
 const ui = {
   baseDir: '',
   files: [],
@@ -11,6 +22,7 @@ const ui = {
   favorites: [],
   favSig: '',
   tab: 'all',
+  favSort: loadFavSort(),
   busy: false,
   playing: false,
   seeking: false,
@@ -24,6 +36,10 @@ const ui = {
   durationDragging: false,
   lengthThreshold: 0.75,
   thresholdDragging: false,
+  pianoExpression: true,
+  pianoDynamic: 'mf',
+  sustainPedal: true,
+  pedalStyle: 'classical',
   lastPlayKey: null,
   lastPlayAt: 0,
   defaults: { seconds: 30, probeSeconds: 120 },
@@ -117,7 +133,14 @@ function renderFiles() {
     meta.textContent = fmtBytes(f.bytes)
 
     btn.append(name, meta)
-    btn.addEventListener('click', () => selectNsf(f.path))
+    btn.addEventListener('click', () => {
+      // お気に入りタブを開いているときに NSF 一覧から選んだら「すべての曲」に切り替える
+      if (ui.tab === 'favorites') {
+        ui.tab = 'all'
+        updateTabs()
+      }
+      selectNsf(f.path)
+    })
     li.append(btn)
     list.append(li)
   }
@@ -166,16 +189,10 @@ function renderSongs() {
     btn.dataset.song = String(s)
 
     const label = document.createElement('span')
-    label.textContent = `曲 ${String(s).padStart(2, '0')}`
+    // 曲リストは全曲なので番号だけ表示する（例: 03）
+    label.textContent = String(s).padStart(2, '0')
     btn.append(label)
-
-    if (s === ui.nsf.startSong) {
-      const badge = document.createElement('span')
-      badge.className = 'badge'
-      badge.textContent = '開始曲'
-      btn.append(badge)
-    }
-    btn.title = `Song ${s}` + (s === ui.nsf.startSong ? '（NSF の開始曲）' : '')
+    btn.title = `Song ${s}`
 
     // お気に入り星ボタン（曲タイルの右上に重ねる）
     const on = isFavorite(ui.selectedPath, s)
@@ -210,9 +227,13 @@ function normPath(p) {
   return String(p || '').toLowerCase()
 }
 
+function favKey(f) {
+  return normPath(f.path) + '#' + Number(f.song)
+}
+
 function isFavorite(path, song) {
   const key = normPath(path) + '#' + Number(song)
-  return ui.favorites.some((f) => normPath(f.path) + '#' + Number(f.song) === key)
+  return ui.favorites.some((f) => favKey(f) === key)
 }
 
 function favSignature(list) {
@@ -233,45 +254,160 @@ function updateTabs() {
   $('favorites-panel').classList.toggle('hidden', !favTab)
 }
 
+/**
+ * お気に入りをソフト（NSF）ごとのグループに分け、指定の並び順で返す。
+ *   sort = 'az'    … ソフト名の A-Z 順（グループ内は曲番号順）
+ *   sort = 'added' … 追加された順（グループは最初に追加した曲の順、グループ内も追加順）
+ */
+function buildFavoriteGroups(list, sort) {
+  const order = new Map()
+  list.forEach((f, i) => order.set(favKey(f), i))
+  const map = new Map()
+  for (const fav of list) {
+    const key = normPath(fav.path)
+    let g = map.get(key)
+    if (!g) {
+      g = {
+        key,
+        path: fav.path,
+        label: fav.nsfTitle || fav.name || 'NSF',
+        name: fav.name || '',
+        artist: fav.artist || '',
+        available: fav.available !== false,
+        songs: [],
+        firstIndex: Infinity,
+      }
+      map.set(key, g)
+    }
+    g.songs.push(fav)
+    g.firstIndex = Math.min(g.firstIndex, order.get(favKey(fav)))
+  }
+  const groups = [...map.values()]
+  for (const g of groups) {
+    if (sort === 'added') {
+      g.songs.sort((a, b) => order.get(favKey(a)) - order.get(favKey(b)))
+    } else {
+      g.songs.sort((a, b) => Number(a.song) - Number(b.song))
+    }
+  }
+  if (sort === 'added') {
+    groups.sort((a, b) => a.firstIndex - b.firstIndex || a.label.localeCompare(b.label, 'ja'))
+  } else {
+    groups.sort(
+      (a, b) =>
+        a.label.localeCompare(b.label, 'ja', { numeric: true, sensitivity: 'base' }) ||
+        a.key.localeCompare(b.key),
+    )
+  }
+  return groups
+}
+
+/** お気に入りの並び替えボタンの表示を現在の状態に合わせる */
+function updateFavSortUi() {
+  const az = ui.favSort === 'az'
+  $('fav-sort-added').classList.toggle('active', !az)
+  $('fav-sort-az').classList.toggle('active', az)
+  $('fav-sort-added').setAttribute('aria-selected', String(!az))
+  $('fav-sort-az').setAttribute('aria-selected', String(az))
+}
+
+/** お気に入りの並び順を切り替えて保存する */
+function setFavSort(sort) {
+  const next = sort === 'az' ? 'az' : 'added'
+  if (next === ui.favSort) return
+  ui.favSort = next
+  try {
+    localStorage.setItem(FAV_SORT_STORAGE_KEY, next)
+  } catch {
+    // localStorage が使えなくても表示は切り替わる
+  }
+  if (ui.tab === 'favorites') renderFavorites()
+  else updateFavSortUi()
+}
+
 function renderFavorites() {
   const list = $('favorite-list')
   list.innerHTML = ''
   $('favorites-empty').classList.toggle('hidden', ui.favorites.length > 0)
-  for (const fav of ui.favorites) {
+  updateFavSortUi()
+  if (!ui.favorites.length) return
+
+  for (const group of buildFavoriteGroups(ui.favorites, ui.favSort)) {
     const li = document.createElement('li')
-    li.className = 'fav-row' + (fav.available === false ? ' unavailable' : '')
+    li.className = 'fav-group' + (group.available ? '' : ' unavailable')
 
-    const main = document.createElement('button')
-    main.type = 'button'
-    main.className = 'fav-main'
-    main.title = 'クリックで再生'
+    // ソフト名ヘッダ: クリックでその NSF の「すべての曲」へ移動する
+    const head = document.createElement('button')
+    head.type = 'button'
+    head.className = 'fav-group-head'
+    head.title = group.available
+      ? 'このソフトのすべての曲を開く'
+      : 'この NSF は現在のディレクトリにありません'
 
+    const titles = document.createElement('span')
+    titles.className = 'fav-group-titles'
     const title = document.createElement('span')
-    title.className = 'fav-title'
-    title.textContent = `${fav.nsfTitle || fav.name || 'NSF'} — 曲 ${String(fav.song).padStart(2, '0')}`
-
+    title.className = 'fav-group-title'
+    title.textContent = group.label
     const sub = document.createElement('span')
-    sub.className = 'fav-sub'
-    const parts = []
-    if (fav.artist) parts.push(fav.artist)
-    if (fav.name) parts.push(fav.name)
-    if (fav.available === false) parts.push('現在のディレクトリにありません')
-    sub.textContent = parts.join(' · ')
+    sub.className = 'fav-group-sub'
+    sub.textContent = [group.artist, group.name].filter(Boolean).join(' · ')
+    titles.append(title)
+    if (sub.textContent) titles.append(sub)
 
-    main.append(title, sub)
-    main.addEventListener('click', () => playFavorite(fav))
+    const go = document.createElement('span')
+    go.className = 'fav-group-go'
+    go.textContent = `${group.songs.length} 曲 ›`
 
-    const star = document.createElement('button')
-    star.type = 'button'
-    star.className = 'fav-btn on'
-    star.textContent = '★'
-    star.title = 'お気に入りから解除'
-    star.setAttribute('aria-label', star.title)
-    star.addEventListener('click', () => setFavorite(fav.path, fav.song, false))
+    head.append(titles, go)
+    head.addEventListener('click', () => openNsfFromFavorites(group))
 
-    li.append(main, star)
+    // ソフトに属するお気に入り曲（番号チップ）。クリックで再生、星で解除
+    const songs = document.createElement('div')
+    songs.className = 'fav-songs'
+    for (const fav of group.songs) {
+      const cell = document.createElement('div')
+      cell.className = 'song-cell fav-song-cell'
+
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'song-item fav-song-item'
+      btn.textContent = String(fav.song).padStart(2, '0')
+      btn.title = `Song ${fav.song}（クリックで再生）`
+      btn.addEventListener('click', () => playFavorite(fav))
+
+      const star = document.createElement('button')
+      star.type = 'button'
+      star.className = 'fav-btn on'
+      star.textContent = '★'
+      star.title = 'お気に入りから解除'
+      star.setAttribute('aria-label', star.title)
+      star.addEventListener('click', () => setFavorite(fav.path, fav.song, false))
+
+      cell.append(btn, star)
+      songs.append(cell)
+    }
+
+    li.append(head, songs)
     list.append(li)
   }
+}
+
+/** お気に入りのソフト名から、その NSF の「すべての曲」へ移動する */
+async function openNsfFromFavorites(group) {
+  if (!group.available) {
+    showMessage(
+      'このソフトの NSF は現在のディレクトリにありません。ディレクトリを変更してから開いてください。',
+      true,
+    )
+    return
+  }
+  // お気に入りタブから「すべての曲」タブに切り替えて、その NSF を選択する
+  if (ui.tab !== 'all') {
+    ui.tab = 'all'
+    updateTabs()
+  }
+  await selectNsf(group.path)
 }
 
 function applyFavorites(list) {
@@ -481,6 +617,15 @@ async function playSelected() {
   } else if (res.loopFallback) {
     msg += '\nループ未検出のため、曲末で先頭から繰り返します。'
   }
+  if (res.expression) {
+    msg += res.expression.enabled
+      ? `\nピアノ表現: 強弱 ${res.expression.dynamic} / サスティンペダル ${
+          res.expression.pedal && res.expression.pedalStyle
+            ? `${res.expression.pedalStyle}（${res.expression.pedals} 区間）`
+            : 'なし'
+        }`
+      : '\nピアノ表現: オフ'
+  }
   if (res.sound) {
     msg += '\nOpenPiano 画面の再生ボタン（▶）を押すと音が出ます。'
   }
@@ -517,6 +662,41 @@ async function setVolumes(patch) {
   await reapplySettings(
     `音量を設定しました（マスター ${masterPct}% / ベース ${bassPct}% / その他 ${otherPct}%）。`,
   )
+}
+
+/** ピアノ表現のコントロールの表示を ui の状態に合わせる */
+function applyExpressionControls() {
+  const exprOn = !!ui.pianoExpression
+  $('piano-expression-check').checked = exprOn
+  $('piano-dynamic-select').value = ui.pianoDynamic
+  $('piano-dynamic-select').disabled = !exprOn
+  $('sustain-pedal-check').checked = !!ui.sustainPedal
+  $('sustain-pedal-check').disabled = !exprOn
+  $('pedal-style-select').value = ui.pedalStyle
+  $('pedal-style-select').disabled = !exprOn || !ui.sustainPedal
+}
+
+/** ピアノ表現（piano-velocity による自動強弱・サスティンペダル）の設定を変更して保存する */
+async function setExpression(patch) {
+  const res = await api('/api/expression', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(patch),
+  })
+  if (!res.ok) {
+    showMessage(res.error || 'ピアノ表現の設定を保存できませんでした。', true)
+    applyExpressionControls()
+    return
+  }
+  ui.pianoExpression = res.settings.pianoExpression
+  ui.pianoDynamic = res.settings.pianoDynamic
+  ui.sustainPedal = res.settings.sustainPedal
+  ui.pedalStyle = res.settings.pedalStyle
+  applyExpressionControls()
+  const summary = ui.pianoExpression
+    ? `強弱 ${ui.pianoDynamic} / ペダル ${ui.sustainPedal ? ui.pedalStyle : 'なし'}`
+    : 'オフ'
+  await reapplySettings(`ピアノ表現を設定しました（${summary}）。`)
 }
 
 /** 設定変更を再生中の曲へ即時適用する（同じ曲を新しい設定で送り直して現在位置から再開） */
@@ -659,6 +839,20 @@ function renderStatus(data) {
   $('st-bass').textContent = bassText
   $('st-bass').title = bassText
 
+  // ピアノ表現（自動強弱・サスティンペダル）
+  let exprText = '—'
+  if (pb.expression) {
+    exprText = pb.expression.enabled
+      ? `強弱 ${pb.expression.dynamic} / サスティンペダル ${
+          pb.expression.pedal && pb.expression.pedalStyle
+            ? `${pb.expression.pedalStyle}（${pb.expression.pedals} 区間）`
+            : 'なし'
+        }`
+      : 'オフ'
+  }
+  $('st-expression').textContent = exprText
+  $('st-expression').title = exprText
+
   // シークバー
   const seekBar = $('seek-bar')
   if (player && player.duration_seconds > 0) {
@@ -766,6 +960,13 @@ async function applyState(data) {
     : ui.lengthThreshold
   if (!ui.thresholdDragging) renderThresholdControl(serverThreshold)
 
+  // ピアノ表現（自動強弱・サスティンペダル）の同期
+  if (typeof settings.pianoExpression === 'boolean') ui.pianoExpression = settings.pianoExpression
+  if (typeof settings.pianoDynamic === 'string') ui.pianoDynamic = settings.pianoDynamic
+  if (typeof settings.sustainPedal === 'boolean') ui.sustainPedal = settings.sustainPedal
+  if (typeof settings.pedalStyle === 'string') ui.pedalStyle = settings.pedalStyle
+  applyExpressionControls()
+
   renderStatus(data)
 }
 
@@ -783,6 +984,24 @@ function bindEvents() {
   // 曲リストのタブ切り替え（すべての曲 / お気に入り）
   $('tab-all').addEventListener('click', () => switchTab('all'))
   $('tab-favorites').addEventListener('click', () => switchTab('favorites'))
+
+  // お気に入りの並び順（追加順 / A-Z）
+  $('fav-sort-added').addEventListener('click', () => setFavSort('added'))
+  $('fav-sort-az').addEventListener('click', () => setFavSort('az'))
+
+  // ピアノ表現（piano-velocity による自動強弱・サスティンペダル）
+  $('piano-expression-check').addEventListener('change', (e) => {
+    setExpression({ pianoExpression: e.target.checked })
+  })
+  $('piano-dynamic-select').addEventListener('change', (e) => {
+    setExpression({ pianoDynamic: e.target.value })
+  })
+  $('sustain-pedal-check').addEventListener('change', (e) => {
+    setExpression({ sustainPedal: e.target.checked })
+  })
+  $('pedal-style-select').addEventListener('change', (e) => {
+    setExpression({ pedalStyle: e.target.value })
+  })
 
   // 曲リスト: シングルクリックで選択＋再生（イベント委譲）。星ボタンはお気に入りのトグル
   $('song-list').addEventListener('click', (e) => {
