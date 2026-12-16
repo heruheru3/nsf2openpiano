@@ -9,8 +9,8 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { parseCliArgs, resolveNsfPath } from './src/lib/args.mjs'
-import { extractNsfNotes, toOpenPianoNotes } from './src/extract.mjs'
-import { detectNsfLoop } from './src/loop-detect.mjs'
+import { extractNsfNotes, toOpenPianoNotes, recalculateStats } from './src/extract.mjs'
+import { detectNsfLoop, buildLoopedNotes, LOOP_REPEATS } from './src/loop-detect.mjs'
 import { connectOpenPiano, DEFAULT_OPENPIANO_DIR } from './src/openpiano-mcp.mjs'
 
 const BOOLEAN_KEYS = ['no-autoplay', 'dry-run', 'help', 'list', 'loop']
@@ -42,7 +42,8 @@ const file = new Uint8Array(readFileSync(nsfPath))
 const song = opts.song != null ? Number(opts.song) : undefined
 const seconds = opts.seconds != null ? Number(opts.seconds) : 30
 const loopMode = Boolean(opts.loop)
-const probeSeconds = opts.probe != null ? Number(opts.probe) : 120
+// ループ検出のプローブ長。--probe 指定時はその長さのみ、未指定時は 120 秒 → 240 秒の順に試す
+const probeLengths = opts.probe != null ? [Number(opts.probe)] : [120, 240]
 // エクスポート音量（velocity に掛ける倍率）。既定はベース・その他とも 50%（音割れ対策）
 const clamp01 = (v, fallback = 0.5) =>
   Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : fallback
@@ -51,11 +52,19 @@ const bassVolume =
   opts['bass-volume'] != null ? clamp01(Number(opts['bass-volume'])) : (legacyVolume ?? 0.5)
 const otherVolume =
   opts['other-volume'] != null ? clamp01(Number(opts['other-volume'])) : (legacyVolume ?? 0.5)
-// 音の長さ倍率（duration に掛ける倍率）。既定は 95%
-const rawDurationScale = opts['duration-scale'] != null ? Number(opts['duration-scale']) : 0.95
+// マスター音量（0..1）。ベース／その他のバランスを保ったまま全体に掛ける。既定 100%
+const masterVolume =
+  opts['master-volume'] != null ? clamp01(Number(opts['master-volume']), 1) : 1
+// 音の長さ倍率（duration に掛ける倍率。10〜200%）。既定は 65%
+const rawDurationScale = opts['duration-scale'] != null ? Number(opts['duration-scale']) : 0.65
 const durationScale = Number.isFinite(rawDurationScale)
-  ? Math.min(3, Math.max(0.1, rawDurationScale))
-  : 0.95
+  ? Math.min(2, Math.max(0.1, rawDurationScale))
+  : 0.65
+// レガートカット対象外のしきい値（4分音符 = 1 とした拍。既定 0.75 = 付点八分音符相当）
+const rawThreshold = opts['length-threshold'] != null ? Number(opts['length-threshold']) : 0.75
+const lengthThreshold = Number.isFinite(rawThreshold)
+  ? Math.min(4, Math.max(0.5, rawThreshold))
+  : 0.75
 
 if (opts.list) {
   const { parseNsf } = await import('@xromdev/nsf')
@@ -71,10 +80,12 @@ let opNotes
 let loop = null
 
 if (loopMode) {
-  console.log(`ループ検出中（${probeSeconds} 秒エミュレーション）...`)
+  console.log(
+    `ループ検出中（${opts.probe != null ? `${probeLengths[0]} 秒` : '120〜240 秒'}エミュレーション）...`,
+  )
   let probe
   try {
-    probe = detectNsfLoop(file, { song, seconds: probeSeconds })
+    probe = detectNsfLoop(file, { song, probeLengths })
   } catch (err) {
     console.error('NSF の解析に失敗しました:', err instanceof Error ? err.message : err)
     process.exit(1)
@@ -82,11 +93,17 @@ if (loopMode) {
   if (probe.found) {
     const loopStartFrame = probe.loopStartFrame
     const loopEndFrame = probe.loopStartFrame + probe.periodFrames
-    const endSeconds = Math.min(probeSeconds, (loopEndFrame + 1) / probe.playHz)
-    // 検出に使った書き込みを再利用して、イントロ + ループ 1 周分の音符を取り出す
-    const raw = extractNsfNotes(file, { song: probe.song, seconds: endSeconds, writes: probe.writes })
-    const trimmed = raw.notes.filter((n) => n.startFrame < loopEndFrame)
-    const firstFrame = trimmed.length ? trimmed[0].startFrame : 0
+    const endSeconds = Math.min(probe.seconds, (loopEndFrame + 1) / probe.playHz)
+    // 検出したループに合わせて、イントロ + ループ 1 周分の音符を取り出す
+    const raw = extractNsfNotes(file, { song: probe.song, seconds: endSeconds })
+    // 送信前に「イントロ + ループ本体 × LOOP_REPEATS 周」を連結しておく
+    // （OpenPiano 側ではシークなしで、つなぎ目もそのまま弾ける）
+    const looped = buildLoopedNotes(
+      raw.notes,
+      { loopStartFrame, periodFrames: probe.periodFrames },
+      { repeats: LOOP_REPEATS, maxNotes: 20000 },
+    )
+    const firstFrame = raw.notes.length ? raw.notes[0].startFrame : 0
     loop = {
       periodSeconds: probe.periodFrames / probe.playHz,
       loopStartSeconds: Math.max(0, (loopStartFrame - firstFrame) / probe.playHz),
@@ -94,21 +111,32 @@ if (loopMode) {
       periodFrames: probe.periodFrames,
       loopStartFrame,
       matchRate: probe.matchRate,
+      repeats: looped.repeats,
+      introNotes: looped.introCount,
+      loopNotes: looped.loopCount,
     }
-    extracted = { ...raw, notes: trimmed }
-    opNotes = toOpenPianoNotes(trimmed, raw.playHz, {
+    extracted = {
+      ...raw,
+      notes: looped.notes,
+      stats: recalculateStats(looped.notes, raw.stats, raw.playHz),
+    }
+    opNotes = toOpenPianoNotes(looped.notes, raw.playHz, {
+      masterVolume,
       bassVolume,
       otherVolume,
       durationScale,
+      lengthThreshold,
       beatSeconds: raw.tempo?.beatSeconds,
     })
   } else {
     console.log('ループを検出できませんでした。先頭から曲末まで再生し、終わったら最初から繰り返します。')
     extracted = extractNsfNotes(file, { song, seconds })
     opNotes = toOpenPianoNotes(extracted.notes, extracted.playHz, {
+      masterVolume,
       bassVolume,
       otherVolume,
       durationScale,
+      lengthThreshold,
       beatSeconds: extracted.tempo?.beatSeconds,
     })
   }
@@ -120,9 +148,11 @@ if (loopMode) {
     process.exit(1)
   }
   opNotes = toOpenPianoNotes(extracted.notes, extracted.playHz, {
+    masterVolume,
     bassVolume,
     otherVolume,
     durationScale,
+    lengthThreshold,
     beatSeconds: extracted.tempo?.beatSeconds,
   })
 }
@@ -136,17 +166,26 @@ console.log(
     ` / ベース: ${extracted.bass?.channel ? `${extracted.bass.label}（G3 以下の音 ${Math.round((extracted.bass.lowRatio ?? 0) * 100)}%）` : 'なし'}`,
 )
 console.log(
-  `音量: ベース ${Math.round(bassVolume * 100)}% / その他 ${Math.round(otherVolume * 100)}%  /  音の長さ倍率: ${Math.round(durationScale * 100)}%（2分音符以上は対象外）`,
+  `音量: マスター ${Math.round(masterVolume * 100)}% / ベース ${Math.round(bassVolume * 100)}% / その他 ${Math.round(otherVolume * 100)}%  /  音の長さ倍率: ${Math.round(durationScale * 100)}%（しきい値 ${lengthThreshold}拍 以上は対象外）`,
 )
 if (loop) {
   console.log(
     `ループ: 周期 ${loop.periodSeconds.toFixed(3)}s / イントロ ${loop.loopStartSeconds.toFixed(3)}s` +
       `（一致率 ${(loop.matchRate * 100).toFixed(1)}%）`,
   )
+  console.log(
+    `連結: イントロ ${loop.introNotes} 音 + ループ ${loop.loopNotes} 音 × ${loop.repeats} 周 = ${stats.totalNotes} 音（送信前に連結済み）`,
+  )
 }
+const channelBreakdown = Object.values(stats.perChannel)
+  .map((s) => `${s.label} ${s.notes}`)
+  .join(' / ')
+const extractPrefix = loop
+  ? `抽出: ${extracted.seconds.toFixed(2)}s（1 周分） → 連結後 ${stats.totalNotes} 音`
+  : `抽出: ${extracted.seconds.toFixed(2)}s  →  ${stats.totalNotes} 音`
 console.log(
-  `抽出: ${extracted.seconds.toFixed(2)}s  →  ${stats.totalNotes} 音  ` +
-    `（矩形波1 ${stats.perChannel.pulse1.notes} / 矩形波2 ${stats.perChannel.pulse2.notes} / 三角波 ${stats.perChannel.triangle.notes}）  ` +
+  `${extractPrefix}  ` +
+    `（${channelBreakdown}）  ` +
     `長さ約 ${Math.round((stats.musicEndSeconds - stats.firstNoteSeconds) * 10) / 10}s`,
 )
 for (const [id, s] of Object.entries(stats.perChannel)) {
@@ -269,18 +308,10 @@ try {
       }
       if (!autoplay) console.log('  （--no-autoplay のため停止状態でロードしました）')
 
-      // ---- 5. --loop なら常駐してループ再生を維持する ----
+      // ---- 5. --loop なら常駐して繰り返し再生を維持する ----
+      // ループは送信前に連結済みなので、曲末（連結したループの終わり）で先頭から再生し直す
       if (loopMode) {
-        if (loop) {
-          await runLoopWatcher(mcp, {
-            title,
-            mode: 'seek',
-            loopStartSeconds: loop.loopStartSeconds,
-            loopEndSeconds: loop.loopEndSeconds,
-          })
-        } else {
-          await runLoopWatcher(mcp, { title, mode: 'restart-on-end' })
-        }
+        await runLoopWatcher(mcp, { title })
       }
     }
   }
@@ -289,32 +320,18 @@ try {
 }
 
 /**
- * ループ再生を維持する常駐ウォッチャー。
- *   mode 'seek': 再生位置がループ終端に近づいたら control_playback(seek) でループ開始点に戻す。
- *   mode 'restart-on-end': 曲末で停止したら control_playback(restart) で先頭から再生し直す。
+ * 繰り返し再生を維持する常駐ウォッチャー。
+ * ループ曲は送信前に「イントロ + ループ本体 × LOOP_REPEATS 周」を連結してあるので、
+ * シークは使わず（seek の 800ms トランジションでつなぎ目が切れるのを避ける）、
+ * 曲末（連結したループの終わり）で停止したのを検知したら control_playback(restart) で先頭から再生し直す。
  * 別の曲がロードされたら終了する。Ctrl+C（SIGINT/SIGTERM）でも終了する。
  */
-async function runLoopWatcher(mcp, options) {
-  const {
-    title,
-    mode,
-    loopStartSeconds = 0,
-    loopEndSeconds = 0,
-    pollMs = 50,
-    marginSeconds = 0.05,
-  } = options
-  let seeks = 0
+async function runLoopWatcher(mcp, { title, pollMs = 50 }) {
   let restarts = 0
   let lastDisconnectedNotice = 0
 
   console.log('')
-  if (mode === 'seek') {
-    console.log(
-      `ループ再生を開始しました（イントロ ${loopStartSeconds.toFixed(2)}s → ループ ${loopEndSeconds.toFixed(2)}s、周期 ${(loopEndSeconds - loopStartSeconds).toFixed(2)}s）。終了は Ctrl+C。`,
-    )
-  } else {
-    console.log('繰り返し再生を開始しました（曲末で先頭に戻ります）。終了は Ctrl+C。')
-  }
+  console.log('繰り返し再生を開始しました（連結したループの終わり＝曲末で先頭に戻ります）。終了は Ctrl+C。')
 
   while (!stopping) {
     let state
@@ -342,45 +359,26 @@ async function runLoopWatcher(mcp, options) {
       continue
     }
     if (state.title !== title) {
-      console.log(`別の曲（「${state.title}」）がロードされたため、ループ再生を終了します。`)
+      console.log(`別の曲（「${state.title}」）がロードされたため、繰り返し再生を終了します。`)
       return
     }
 
-    if (mode === 'seek') {
-      if (state.playing && state.position_seconds >= loopEndSeconds - marginSeconds) {
-        const res = await mcp.callTool('control_playback', {
-          action: 'seek',
-          seconds: loopStartSeconds,
-        })
-        if (res.ok) {
-          seeks++
-          console.log(
-            `↻ ループ #${seeks}: ${state.position_seconds.toFixed(2)}s → ${loopStartSeconds.toFixed(2)}s`,
-          )
-        } else {
-          console.error('seek に失敗しました:', res.error ?? JSON.stringify(res))
-        }
-        await sleep(Math.max(pollMs, 100))
-        continue
+    // 曲末（duration 付近）で停止したら先頭から再生し直す
+    const atEnd = state.position_seconds >= state.duration_seconds - 0.5
+    if (!state.playing && atEnd) {
+      const res = await mcp.callTool('control_playback', { action: 'restart' })
+      if (res.ok) {
+        restarts++
+        console.log(`↻ リピート #${restarts}: 曲末 → 先頭`)
+      } else {
+        console.error('restart に失敗しました:', res.error ?? JSON.stringify(res))
       }
-    } else {
-      // 曲末（duration 付近）で停止したら先頭から再生し直す
-      const atEnd = state.position_seconds >= state.duration_seconds - 0.5
-      if (!state.playing && atEnd) {
-        const res = await mcp.callTool('control_playback', { action: 'restart' })
-        if (res.ok) {
-          restarts++
-          console.log(`↻ リピート #${restarts}: 曲末 → 先頭`)
-        } else {
-          console.error('restart に失敗しました:', res.error ?? JSON.stringify(res))
-        }
-        await sleep(500)
-        continue
-      }
+      await sleep(500)
+      continue
     }
     await sleep(pollMs)
   }
-  console.log('\nループ再生を終了します。')
+  console.log('\n繰り返し再生を終了します。')
 }
 
 function printHelp() {
@@ -392,12 +390,14 @@ function printHelp() {
 オプション:
   --song N         曲番号（1 始まり。既定: NSF ヘッダの開始曲）
   --seconds S      抽出する長さ（秒。既定: 30。--loop 時は未使用）
+  --master-volume V  マスター音量 0〜1（ベース・その他のバランスを保ったまま全体の velocity に掛ける。既定: 1 = 100%）
   --bass-volume V  ベース音量 0〜1（velocity に掛ける倍率。既定: 0.5 = 50%）
   --other-volume V ベース以外の音量 0〜1（velocity に掛ける倍率。既定: 0.5 = 50%）
   --volume V       旧オプション: ベース・その他の両方に同じ音量を設定
-  --duration-scale V  音の長さ倍率 0.1〜3（duration に掛ける倍率。既定: 0.95 = 95%。2分音符以上の音は対象外）
-  --loop           NSF のループを自動検出して流しっぱなし再生（MCP 接続を維持）
-  --probe S        --loop のループ検出に使うエミュレーション長（秒。既定: 120）
+  --duration-scale V  音の長さ倍率 0.1〜2（duration に掛ける倍率。既定: 0.65 = 65%）
+  --length-threshold V  レガートカット対象外のしきい値 0.5〜4（4分音符 = 1。既定: 0.75 = 付点八分音符相当）
+  --loop           NSF のループを自動検出し、イントロ + ループ 10 周を連結して流しっぱなし再生（MCP 接続を維持）
+  --probe S        --loop のループ検出に使うエミュレーション長（秒）。未指定時は 120 秒 → 見つからなければ 240 秒
   --title T        OpenPiano に表示するタイトル（既定: "<NSFタイトル> - Song N"）
   --list           NSF の曲数を一覧表示して終了
   --no-autoplay    ロードのみ（自動再生しない）

@@ -1,27 +1,84 @@
-// NSF の APU レジスタ書き込みから、矩形波1・矩形波2・三角波の音符イベントを抽出する。
+// NSF の音源チップの実際の状態から、矩形波1・矩形波2・三角波（＋拡張音源）の音符イベントを抽出する。
 //
 // 方針:
-//   - @xromdev/nsf が NSF のドライバを 6502 上で実行し、APU への全書き込みを時刻付きで返す。
-//   - それを 60Hz のフレームに丸め、チャンネルごとに「ノートオン（$4003/$4007/$400B 書き込み）」を検出し、
-//     次ノートオンや消音条件までの長さをフレーム数で算出する。
-//   - ノイズ（$400C-$400F, $4015 bit3）と DPCM（$4010-$4013, bit4）は使わない。
-import { parseNsf, renderNsf } from '@xromdev/nsf'
+//   - @xromdev/nsf の NsfPlayer で NSF のドライバを 6502 上で実行し、@xromdev/apu の APU／拡張音源を
+//     フレームごとに進める。従来のようにレジスタ書き込みの列を解釈するのではなく、チップの実際の状態
+//     （スイープ後の周波数、ハードウェアエンベロープの減衰値、長さカウンタ／リニアカウンタによる
+//     無音化など）をフレーム末に観測して音符を検出する。
+//     DQ2〜4 のように「毎フレーム $4000 を書き換える」「同じフレーム内で $4003 の後に $4000 を書く」
+//     「$4003 を書かずに音量でリトリガーする」「スイープを使う」ドライバでも正しく鳴る。
+//   - 対応音源: 内蔵 APU（矩形波1・2、三角波）＋ NSF ヘッダの expansion に応じて
+//       VRC6（コナミ: 矩形波2 + ノコギリ波）/ FDS（ディスクシステム: 波形1ch）/
+//       N163（ナムコ 106: 最大8ch）/ MMC5（矩形波2）
+//     VRC7・Sunsoft 5B は未対応（従来どおり内蔵 APU のみ抽出）。
+//   - ノートオン:
+//       ・無音 → 発音（チップが実際に音を出せる状態になった）
+//       ・発音中に音程が半音以上の変化（半音未満の変化はピッチベンド相当なので音符を分割しない）
+//       ・トーン系チャンネルで同じ周波数への再トリガー書き込み（APU $4003/$4007、MMC5 $5003/$5007、FDS $4083）
+//       ・トーン系チャンネルで同じ周波数のまま音量が大きく上昇（書き込みなしのレベル再アタック。
+//         VRC6 ノコギリ波・N163 など再トリガー用レジスタを特定しにくい音源もこれで拾う）
+//         ※ nsf2midi の「レベル変化時検出」に相当。細かいトレモロ（上げ幅 3 程度）は拾わない
+//   - ノートオフ: 無音化（長さカウンタ・リニアカウンタ・スイープミュート・$4015 無効化・音量 0 など）
+//     または次のノートオン。
+//   - ノイズ（$400C-$400F）、DPCM（$4010-$4013）、MMC5 PCM は使わない。
+import { parseNsf, NsfPlayer } from '@xromdev/nsf'
 
 export const CPU_HZ = 1789773
 export const MIN_MIDI = 21
 export const MAX_MIDI = 108
 
-// NES APU の長さカウンタテーブル（$4003/$4007/$400B の上位5bit → フレーム数）
-const LENGTH_TABLE = [
-  10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12, 26, 14, 12, 16, 24, 18, 48, 20, 96, 22,
-  192, 24, 72, 26, 16, 28, 32, 30,
+/** APU 状態の観測用サンプルレート（音声は作らないのでループ検出と同じ粗さでよい） */
+const ANALYSIS_SAMPLE_RATE = 8000
+/** 1 フレーム分（8000Hz で約 133 サンプル）より十分大きい作業バッファ */
+const ANALYSIS_BUFFER_SIZE = 1024
+
+// retriggerAddrs: 同じ音程への再書き込みを再トリガーとみなすレジスタ（空ならレベル上昇と音程変化だけで判定）
+// fixedVelocity: 音量が一定のチャンネルの固定 velocity
+export const CHANNELS = [
+  { id: 'pulse1', label: '矩形波1', kind: 'pulse', hand: 'right', retriggerAddrs: [0x4003] },
+  { id: 'pulse2', label: '矩形波2', kind: 'pulse', hand: 'right', retriggerAddrs: [0x4007] },
+  { id: 'triangle', label: '三角波', kind: 'triangle', hand: 'left', retriggerAddrs: [], fixedVelocity: 0.75 },
 ]
 
-export const CHANNELS = [
-  { id: 'pulse1', label: '矩形波1', kind: 'pulse', base: 0x4000, enableBit: 0x01, hand: 'right' },
-  { id: 'pulse2', label: '矩形波2', kind: 'pulse', base: 0x4004, enableBit: 0x02, hand: 'right' },
-  { id: 'triangle', label: '三角波', kind: 'triangle', base: 0x4008, enableBit: 0x04, hand: 'left' },
-]
+/** NSF ヘッダの expansion 名 → 追加チャンネル定義（@xromdev/apu がエミュレーションできる音源） */
+const EXPANSION_CHANNELS = {
+  VRC6: [
+    { id: 'vrc6_pulse1', label: 'VRC6 矩形波1', kind: 'pulse', hand: 'right', expansion: 'VRC6', retriggerAddrs: [] },
+    { id: 'vrc6_pulse2', label: 'VRC6 矩形波2', kind: 'pulse', hand: 'right', expansion: 'VRC6', retriggerAddrs: [] },
+    { id: 'vrc6_saw', label: 'VRC6 ノコギリ波', kind: 'pulse', hand: 'right', expansion: 'VRC6', retriggerAddrs: [] },
+  ],
+  MMC5: [
+    { id: 'mmc5_pulse1', label: 'MMC5 矩形波1', kind: 'pulse', hand: 'right', expansion: 'MMC5', retriggerAddrs: [0x5003] },
+    { id: 'mmc5_pulse2', label: 'MMC5 矩形波2', kind: 'pulse', hand: 'right', expansion: 'MMC5', retriggerAddrs: [0x5007] },
+  ],
+  FDS: [
+    { id: 'fds', label: 'FDS', kind: 'pulse', hand: 'right', expansion: 'FDS', retriggerAddrs: [0x4083] },
+  ],
+  N163: Array.from({ length: 8 }, (_, i) => ({
+    id: `n163_${i + 1}`,
+    label: `N163-${i + 1}`,
+    kind: 'pulse',
+    hand: 'right',
+    expansion: 'N163',
+    slot: i,
+    // N163 はアドレスポート($F800)経由の書き込みでスロットを onWrite のアドレスだけでは特定できないため、
+    // レベル上昇と音程変化でノートオンを検出する
+    retriggerAddrs: [],
+  })),
+}
+
+/**
+ * NSF が使う音源に応じたチャンネル一覧を返す（基本 3ch + 拡張音源）。
+ * 順序は基本 3ch → VRC6 → MMC5 → FDS → N163 の 8 スロット。
+ */
+export function channelsFor(info) {
+  const channels = [...CHANNELS]
+  const expansion = info?.expansion ?? []
+  for (const name of ['VRC6', 'MMC5', 'FDS', 'N163']) {
+    if (expansion.includes(name)) channels.push(...EXPANSION_CHANNELS[name])
+  }
+  return channels
+}
 
 /** パルス波の周波数（Hz）。timer は 11bit */
 export function pulseFrequency(timer) {
@@ -31,6 +88,31 @@ export function pulseFrequency(timer) {
 /** 三角波の周波数（Hz）。timer は 11bit */
 export function triangleFrequency(timer) {
   return CPU_HZ / (32 * (timer + 1))
+}
+
+/** VRC6 矩形波の周波数（Hz）。period は 12bit、shift は $9003 の周波数シフト（0/4/8） */
+export function vrc6PulseFrequency(period, shift = 0) {
+  return CPU_HZ / (16 * ((period >> shift) + 1))
+}
+
+/** VRC6 ノコギリ波の周波数（Hz）。14 ステップで 1 周期 */
+export function vrc6SawFrequency(period, shift = 0) {
+  return CPU_HZ / (14 * ((period >> shift) + 1))
+}
+
+/** FDS 波形チャンネルの周波数（Hz）。frequency は 12bit */
+export function fdsFrequency(frequency) {
+  return (CPU_HZ * frequency) / 4194304
+}
+
+/** N163 の周波数（Hz）。frequency は 18bit、length は波形長、channels は有効チャンネル数 */
+export function n163Frequency(frequency, length, channels) {
+  return (CPU_HZ * frequency) / (15 * 65536 * channels * length)
+}
+
+/** MMC5 矩形波の周波数（Hz）。period は 11bit（2A03 パルスと同じ式） */
+export function mmc5PulseFrequency(period) {
+  return CPU_HZ / (16 * (period + 1))
 }
 
 /** 周波数（Hz）→ MIDI ノート番号（小数） */
@@ -45,32 +127,278 @@ export function midiToName(midi) {
   return NOTE_NAMES[midi % 12] + String(Math.floor(midi / 12) - 1)
 }
 
-// 音量設定から velocity（0..1）を推定する
-function pulseVelocity(state) {
-  if (state.constVol) {
-    // 定音量: volume 0..15 を 0.25..0.85 にマップ（0 は無音なので呼ばれない想定）
-    return 0.25 + 0.6 * (state.volParam / 15)
-  }
-  // エンベロープ: 初期音量は常に 15。減衰が遅いほどやや大きめにする
-  return 0.7 + 0.15 * Math.min(1, state.volParam / 7)
-}
+/**
+ * 1 フレーム末の snapshot から、各チャンネルの状態を読む。
+ * 状態: { audible（実際に発音しているか）, period（音程の生値）, freq（Hz）, level（実効音量 0..15） }
+ */
+function readChannelStates(s, channels) {
+  const out = {}
+  const vrc6 = s.vrc6
+  const fds = s.fds
+  const n163 = s.n163
+  const mmc5 = s.mmc5
+  const n163Slots = n163 ? new Map(n163.active.map((c) => [c.slot, c])) : null
 
-function clampInt(v, lo, hi) {
-  return Math.min(hi, Math.max(lo, Math.round(v)))
+  for (const ch of channels) {
+    let audible = false
+    let period = 0
+    let freq = 0
+    let level = 0
+    switch (ch.id) {
+      case 'pulse1':
+      case 'pulse2': {
+        const p = s.pulse[ch.id === 'pulse1' ? 0 : 1]
+        period = p.period
+        audible = p.enabled && !p.muted && p.length > 0 && p.level > 0
+        if (audible) {
+          freq = pulseFrequency(period)
+          level = p.level
+        }
+        break
+      }
+      case 'triangle': {
+        const t = s.triangle
+        period = t.period
+        audible = t.enabled && t.length > 0 && t.linear > 0 && t.period >= 2
+        if (audible) {
+          freq = triangleFrequency(period)
+          level = 15
+        }
+        break
+      }
+      case 'vrc6_pulse1':
+      case 'vrc6_pulse2': {
+        if (!vrc6) break
+        const p = vrc6.pulse[ch.id === 'vrc6_pulse1' ? 0 : 1]
+        period = p.period
+        audible = !vrc6.halted && p.enabled && p.volume > 0
+        if (audible) {
+          freq = vrc6PulseFrequency(period, vrc6.shift)
+          level = p.volume
+        }
+        break
+      }
+      case 'vrc6_saw': {
+        if (!vrc6) break
+        const saw = vrc6.saw
+        period = saw.period
+        audible = !vrc6.halted && saw.enabled && saw.rate > 0
+        if (audible) {
+          freq = vrc6SawFrequency(period, vrc6.shift)
+          // rate は 0..63 の音量（アキュムレータの増分）なので 0..15 に正規化する
+          level = Math.round((saw.rate / 63) * 15)
+        }
+        break
+      }
+      case 'fds': {
+        if (!fds) break
+        period = fds.frequency
+        audible = !fds.halted && fds.frequency > 0 && fds.gain > 0
+        if (audible) {
+          freq = fdsFrequency(period)
+          // gain は 0..32 の音量エンベロープ値なので 0..15 に正規化する
+          level = Math.round((fds.gain / 32) * 15)
+        }
+        break
+      }
+      case 'mmc5_pulse1':
+      case 'mmc5_pulse2': {
+        if (!mmc5) break
+        const p = mmc5.pulse[ch.id === 'mmc5_pulse1' ? 0 : 1]
+        period = p.period
+        audible = p.enabled && p.length > 0 && p.volume > 0
+        if (audible) {
+          freq = mmc5PulseFrequency(period)
+          level = p.volume
+        }
+        break
+      }
+      default: {
+        // N163 の各スロット（ch.slot = 0..7）
+        if (ch.expansion === 'N163' && n163 && n163.channels > 0) {
+          const c = n163Slots.get(ch.slot)
+          if (c) {
+            period = c.frequency
+            audible = c.volume > 0 && c.frequency > 0 && c.length > 0
+            if (audible) {
+              freq = n163Frequency(c.frequency, c.length, n163.channels)
+              level = c.volume
+            }
+          }
+        }
+        break
+      }
+    }
+    out[ch.id] = { audible, period, freq, level }
+  }
+  return out
 }
 
 /**
- * NSF ファイルから指定曲の 3 チャンネル（矩形波1・2、三角波）の音符を抽出する。
+ * NsfPlayer を 1 フレームずつ進め、フレーム末の各チャンネルの状態
+ * （聴感上の発音可否・実効周波数 Hz・実効レベル 0..15・生の period）を記録する。
+ * 併せてチップへの書き込みを onWrite で収集する（同じ高さの再トリガー検出に使う）。
+ */
+function traceApuFrames(file, song, maxFrame, channels) {
+  const writes = []
+  const player = new NsfPlayer(file, {
+    sampleRate: ANALYSIS_SAMPLE_RATE,
+    oversample: 1,
+    onWrite: (w) => writes.push(w),
+  })
+  // start(song, true) で INIT の書き込みも onWrite に流す（time 0 として記録される）
+  player.start(song, true)
+
+  const buf = {
+    pulse1: new Uint8Array(ANALYSIS_BUFFER_SIZE),
+    pulse2: new Uint8Array(ANALYSIS_BUFFER_SIZE),
+    triangle: new Uint8Array(ANALYSIS_BUFFER_SIZE),
+    noise: new Float64Array(ANALYSIS_BUFFER_SIZE),
+    dmc: new Uint8Array(ANALYSIS_BUFFER_SIZE),
+  }
+
+  const states = new Array(maxFrame + 1)
+  const framePeriod = player.framePeriod
+  for (let f = 0; f <= maxFrame; f++) {
+    // フレーム f の PLAY を起こし、その書き込みとフレームクロック（エンベロープ・長さ・スイープ）を
+    // 適用した後の状態を取る。次のフレーム（f+1）の PLAY を起こさないよう、その直前で止める。
+    const target = Math.ceil((f + 1) * framePeriod) - 1
+    const count = Math.max(1, target - player.now)
+    player.renderLevels(count, buf)
+
+    states[f] = readChannelStates(player.apu.snapshot(), channels)
+  }
+  return { writes, states }
+}
+
+/** 書き込みなしで音量だけで再アタックされたとみなす上昇幅（0..15 のレベル差。トレモロ程度の揺れは無視） */
+const LEVEL_JUMP = 6
+/** ノートオン直後のアタック音量を拾うフレーム数（エンベロープで数フレームかけて音量が上がる音の velocity 補正） */
+const VELOCITY_PEAK_FRAMES = 4
+
+/**
+ * チップ状態のフレーム系列から音符を検出する。
+ *   - 無音 → 発音: 新規ノート
+ *   - 発音中に音程が 0.5 半音以上変化: 新規ノート（前の音符はそのフレームで終了）
+ *   - トーン系チャンネルで同じ period のまま:
+ *       ・再トリガー書き込み（ch.retriggerAddrs）があった → 同じ高さの連打として新規ノート
+ *       ・実効レベルが +LEVEL_JUMP 以上上昇 → 音量だけの再アタックとして新規ノート
+ *     （周波数が毎回変わるビブラートはここに該当しないので分割されない）
+ *   - 無音化: そのフレームで音符終了
+ */
+function detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels) {
+  const writesByFrame = new Map()
+  for (const w of writes) {
+    const f = Math.round(w.time * playHz)
+    if (f < 0 || f > maxFrame) continue
+    let set = writesByFrame.get(f)
+    if (!set) writesByFrame.set(f, (set = new Set()))
+    set.add(w.address)
+  }
+
+  const silent = { audible: false, period: 0, freq: 0, level: 0 }
+
+  const notes = []
+  const open = new Map()
+  const close = (ch, frame) => {
+    const o = open.get(ch.id)
+    if (!o) return
+    open.delete(ch.id)
+    const end = Math.min(frame, maxFrame)
+    if (end - o.startFrame < 1) {
+      dropped.tooShort++
+      return
+    }
+    notes.push({
+      ch: ch.id,
+      hand: ch.hand,
+      midi: o.midi,
+      pitch: o.midi,
+      name: midiToName(o.midi),
+      startFrame: o.startFrame,
+      endFrame: end,
+      velocity: Math.round(o.velocity * 100) / 100,
+    })
+  }
+
+  for (let f = 0; f <= maxFrame; f++) {
+    const curSt = states[f]
+    const prevSt = f > 0 ? states[f - 1] : null
+    const written = writesByFrame.get(f)
+    for (const ch of channels) {
+      const cur = curSt[ch.id]
+      const prev = prevSt ? prevSt[ch.id] : silent
+      const curAudible = !!cur.audible
+      const prevAudible = !!prev.audible
+
+      const curMidiF = curAudible ? frequencyToMidi(cur.freq) : null
+      const prevMidiF = prevAudible ? frequencyToMidi(prev.freq) : null
+
+      let start = false
+      if (!prevAudible && curAudible) {
+        start = true
+      } else if (prevAudible && curAudible) {
+        if (Math.abs(curMidiF - prevMidiF) >= 0.5) {
+          start = true
+        } else if (ch.kind === 'pulse' && cur.period === prev.period) {
+          // 同じ周波数への再トリガー書き込み（同じ高さの連打）
+          // または同じ周波数のままの大きな音量上昇（書き込みなしのレベル再アタック）
+          const retrigger =
+            ch.retriggerAddrs.length > 0 && ch.retriggerAddrs.some((a) => written?.has(a))
+          if (retrigger || cur.level - prev.level >= LEVEL_JUMP) {
+            start = true
+          }
+        }
+      }
+
+      if (!curAudible && prevAudible) close(ch, f)
+      if (!curAudible) continue
+
+      if (start) {
+        close(ch, f)
+        const midi = Math.round(curMidiF)
+        if (midi < MIN_MIDI || midi > MAX_MIDI) {
+          dropped.pitchOutOfRange++
+          continue
+        }
+        // 音量はノートオン時の実効レベル（0..15）から算出する。三角波など音量一定の
+        // チャンネルは ch.fixedVelocity（0.75）を使う。
+        const velocity = ch.fixedVelocity ?? 0.25 + 0.6 * (cur.level / 15)
+        open.set(ch.id, { startFrame: f, midi, velocity, peakUntil: f + VELOCITY_PEAK_FRAMES })
+      } else if (ch.fixedVelocity == null) {
+        // ノートオン直後の数フレームは、エンベロープで音量が立ち上がる途中の値を含めて
+        // ピーク音量を拾い velocity を更新する（例: MMC5 パルスの 3→8→10 のようなアタック）
+        const o = open.get(ch.id)
+        if (o && f <= o.peakUntil) {
+          o.velocity = Math.max(o.velocity, 0.25 + 0.6 * (cur.level / 15))
+        }
+      }
+    }
+  }
+  // 曲末尾まで開いている音符を閉じる
+  for (const ch of channels) close(ch, maxFrame)
+  notes.sort((a, b) => a.startFrame - b.startFrame)
+  return notes
+}
+
+/**
+ * NSF ファイルから指定曲の音符を抽出する。
+ * 対象は矩形波1・2・三角波に加え、NSF ヘッダの expansion に応じて
+ * VRC6 / FDS / N163 / MMC5 のチャンネル（channelsFor を参照）。
+ * 音符はチップの実際の状態（NsfPlayer で 1 フレームずつ進めたフレーム末の状態）から検出する。
  *
  * @param {Uint8Array} file NSF ファイルのバイト列
  * @param {{ song?: number, seconds?: number }} [options] song は 1 始まり
+ *   （旧 options.writes は後方互換のため受け付けるが、チップ状態が必要なため使わない）
  * @returns {{
  *   info: import('@xromdev/nsf').NsfInfo,
  *   song: number,
  *   seconds: number,
  *   playHz: number,
- *   notes: Array<{ ch: string, hand: string, midi: number, pitch: number, name: string, startFrame: number, endFrame: number, velocity: number }>,
+ *   notes: Array<{ ch: string, hand: string, midi: number, pitch: number, name: string, startFrame: number, endFrame: number, velocity: number, bass: boolean }>,
  *   stats: Record<string, unknown>,
+ *   bass: Record<string, unknown>,
+ *   tempo: Record<string, unknown>,
  * }}
  */
 export function extractNsfNotes(file, options = {}) {
@@ -80,202 +408,32 @@ export function extractNsfNotes(file, options = {}) {
   if (!Number.isInteger(song) || song < 1 || song > 255) {
     throw new Error(`曲番号は 1〜255 の整数で指定してください（指定値: ${song}）`)
   }
-  // options.writes を渡すと、既にエミュレーション済みの書き込みを再利用できる（ループ検出と共用）
-  const writes = options.writes ?? renderNsf(file, song, seconds).writes
   const playHz = info.playHz
   const maxFrame = Math.ceil(seconds * playHz)
+  const channels = channelsFor(info)
 
-  // 書き込みをフレーム単位にまとめる（フレーム内の順序は保持）
-  const writesByFrame = new Map()
-  let writesInRange = 0
-  for (const w of writes) {
-    const f = Math.round(w.time * playHz)
-    if (f < 0 || f > maxFrame) continue
-    writesInRange++
-    let list = writesByFrame.get(f)
-    if (!list) writesByFrame.set(f, (list = []))
-    list.push(w)
-  }
-
-  // チャンネルごとの状態
-  const states = new Map()
-  for (const ch of CHANNELS) {
-    states.set(ch.id, {
-      ch,
-      enabled: true,
-      timerLow: 0,
-      timerHigh: 0,
-      open: null, // 現在鳴っている（開いている）音符
-      // pulse
-      duty: 0,
-      halt: false,
-      constVol: false,
-      volParam: 0,
-      // triangle
-      control: false,
-      linearReload: 0,
-    })
-  }
-
-  const notes = []
+  const { states, writes } = traceApuFrames(file, song, maxFrame, channels)
   const dropped = { pitchOutOfRange: 0, tooShort: 0 }
-
-  const finish = (state, endFrame) => {
-    const open = state.open
-    if (!open) return
-    state.open = null
-    const end = Math.min(endFrame, open.maxEndFrame)
-    if (end - open.startFrame < 1) {
-      dropped.tooShort++
-      return
-    }
-    notes.push({
-      ch: state.ch.id,
-      hand: state.ch.hand,
-      midi: open.midi,
-      pitch: open.midi,
-      name: midiToName(open.midi),
-      startFrame: open.startFrame,
-      endFrame: end,
-      velocity: Math.round(open.velocity * 100) / 100,
-    })
-  }
-
-  const openPulseNote = (state, frame, value) => {
-    finish(state, frame) // 同じフレームで前の音符が残っていれば閉じる
-    const timer = (state.timerHigh << 8) | state.timerLow
-    if (timer <= 0) return
-    const freq = pulseFrequency(timer)
-    const midi = Math.round(frequencyToMidi(freq))
-    if (midi < MIN_MIDI || midi > MAX_MIDI) {
-      dropped.pitchOutOfRange++
-      return
-    }
-    // 発音できる音量か
-    const initialVolume = state.constVol ? state.volParam : 15
-    if (initialVolume <= 0) return
-
-    // 持続フレーム数の上限
-    const lengthIdx = (value >> 3) & 0x1f
-    const lengthFrames = state.halt ? Infinity : LENGTH_TABLE[lengthIdx]
-    // エンベロープの減衰間隔: (period + 1) クォーターフレーム。240Hz = 1フレームあたり4クォーター
-    const decayFrames = state.constVol
-      ? Infinity
-      : Math.max(1, Math.ceil((15 * (state.volParam + 1)) / 4))
-    const sustain = Math.max(1, Math.min(lengthFrames, decayFrames))
-
-    state.open = {
-      startFrame: frame,
-      maxEndFrame: frame + sustain,
-      midi,
-      velocity: pulseVelocity(state),
-    }
-  }
-
-  const openTriangleNote = (state, frame, value) => {
-    finish(state, frame)
-    const timer = (state.timerHigh << 8) | state.timerLow
-    if (timer <= 0) return
-    if (state.linearReload <= 0) return // linear counter が 0 のままなら無音
-    const freq = triangleFrequency(timer)
-    const midi = Math.round(frequencyToMidi(freq))
-    if (midi < MIN_MIDI || midi > MAX_MIDI) {
-      dropped.pitchOutOfRange++
-      return
-    }
-    // control=1: 長さカウンタで持続。control=0: linear counter の残量（reload 値）フレームで減衰
-    const lengthIdx = (value >> 3) & 0x1f
-    const lengthFrames = state.control ? LENGTH_TABLE[lengthIdx] : state.linearReload
-    const sustain = Math.max(1, lengthFrames)
-    state.open = {
-      startFrame: frame,
-      maxEndFrame: frame + sustain,
-      midi,
-      velocity: 0.75,
-    }
-  }
-
-  for (let frame = 0; frame <= maxFrame; frame++) {
-    // フレーム経過による自動終了（持続上限に達した音符を閉じる）
-    for (const state of states.values()) {
-      if (state.open && frame >= state.open.maxEndFrame) finish(state, state.open.maxEndFrame)
-    }
-
-    const list = writesByFrame.get(frame)
-    if (!list) continue
-
-    for (const w of list) {
-      const addr = w.address
-      const value = w.value
-
-      if (addr === 0x4015) {
-        for (const state of states.values()) {
-          const on = (value & state.ch.enableBit) !== 0
-          if (!on && state.open) finish(state, frame)
-          state.enabled = on
-        }
-        continue
-      }
-
-      // 対象は $4000-$400B のみ（ノイズ $400C-$400F、DPCM $4010-$4013 は無視）
-      const state = [...states.values()].find(
-        (s) => addr >= s.ch.base && addr <= s.ch.base + 3,
-      )
-      if (!state) continue
-      const offset = addr - state.ch.base
-
-      if (state.ch.kind === 'pulse') {
-        if (offset === 0) {
-          // $4000/$4004: duty, length halt, constant volume / envelope period, volume
-          state.duty = (value >> 6) & 3
-          state.halt = (value & 0x20) !== 0
-          state.constVol = (value & 0x10) !== 0
-          state.volParam = value & 0x0f
-          if (state.constVol && state.volParam === 0 && state.open) {
-            // 定音量 0 は即無音（ドライバが $4000=$30 などでゲートを閉じる）
-            finish(state, frame)
-          }
-        } else if (offset === 1) {
-          // sweep は未使用（初期化で 0x08 が書かれるのみ）。将来のため保持だけする
-        } else if (offset === 2) {
-          state.timerLow = value
-        } else if (offset === 3) {
-          state.timerHigh = value & 0x07
-          if (state.enabled) openPulseNote(state, frame, value)
-        }
-      } else {
-        // triangle ($4008-$400B)
-        if (offset === 0) {
-          state.control = (value & 0x80) !== 0
-          state.linearReload = value & 0x7f
-          if (state.linearReload === 0 && state.open) finish(state, frame)
-        } else if (offset === 2) {
-          state.timerLow = value
-        } else if (offset === 3) {
-          state.timerHigh = value & 0x07
-          if (state.enabled) openTriangleNote(state, frame, value)
-        }
-      }
-    }
-  }
-
-  // 曲末尾まで開いている音符を閉じる
-  for (const state of states.values()) {
-    if (state.open) finish(state, maxFrame)
-  }
-
-  // 時系列順に整列
-  notes.sort((a, b) => a.startFrame - b.startFrame)
+  const notes = detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels)
 
   // ベースパート（低音域担当チャンネル）を判定し、各音符に bass フラグを付ける
-  const bass = detectBassPart(notes)
+  const bass = detectBassPart(notes, channels)
+  // 拡張音源のチャンネルは、ベースに判定されたものを左手、それ以外を右手にする
+  // （内蔵 APU の 矩形波=右 / 三角波=左 は従来どおり）
+  const expansionIds = new Set(channels.filter((ch) => ch.expansion).map((ch) => ch.id))
+  for (const n of notes) {
+    if (expansionIds.has(n.ch)) n.hand = n.bass ? 'left' : 'right'
+  }
   // テンポ（4分音符の長さ）を推定
   const tempo = estimateTempo(notes, playHz)
 
-  const stats = buildStats(notes, playHz, dropped, {
-    totalWrites: writesInRange,
-    frames: maxFrame,
-  })
+  const stats = buildStats(
+    notes,
+    playHz,
+    dropped,
+    { totalWrites: writes.length, frames: maxFrame },
+    channels,
+  )
 
   return { info, song, seconds, playHz, notes, stats, bass, tempo }
 }
@@ -290,13 +448,13 @@ const BASS_MIN_LOW_RATIO = 0.15
 
 /**
  * ベースパートを特定し、notes の各要素に bass（boolean）を付ける。
- *   - 各チャンネルの G3（MIDI 55）以下の音符の割合を比べる
+ *   - 各チャンネル（拡張音源を含む）の G3（MIDI 55）以下の音符の割合を比べる
  *   - 最も割合が高いチャンネルをベースとする。同率なら三角波を優先
  *   - 最大割合が 15% 未満ならベースなし
  */
-export function detectBassPart(notes) {
+export function detectBassPart(notes, channels = CHANNELS) {
   const perChannel = {}
-  for (const ch of CHANNELS) {
+  for (const ch of channels) {
     const list = notes.filter((n) => n.ch === ch.id)
     if (!list.length) continue
     const low = list.filter((n) => n.midi <= BASS_MAX_MIDI).length
@@ -310,7 +468,7 @@ export function detectBassPart(notes) {
   }
 
   let best = null
-  for (const ch of CHANNELS) {
+  for (const ch of channels) {
     const s = perChannel[ch.id]
     if (!s) continue
     if (
@@ -398,10 +556,12 @@ export function estimateTempo(notes, playHz) {
   }
 }
 
-function buildStats(notes, playHz, dropped, extra = {}) {
+function buildStats(notes, playHz, dropped, extra = {}, channels = CHANNELS) {
   const perChannel = {}
-  for (const ch of CHANNELS) {
+  for (const ch of channels) {
     const list = notes.filter((n) => n.ch === ch.id)
+    // 拡張音源のチャンネルは、音符が 1 つもなければ stats に載せない（N163 の未使用スロット対策）
+    if (ch.expansion && list.length === 0) continue
     const midis = list.map((n) => n.midi)
     perChannel[ch.id] = {
       label: ch.label,
@@ -424,14 +584,53 @@ function buildStats(notes, playHz, dropped, extra = {}) {
 }
 
 /**
+ * 音符配列を別のものに差し替えた後（ループ連結など）の統計を作り直す。
+ * 音数・音域・先頭/末尾時刻は notes から再計算し、dropped / totalWrites / frames などは
+ * baseStats から引き継ぐ。perChannel は baseStats.perChannel のチャンネル構成を維持する。
+ */
+export function recalculateStats(notes, baseStats, playHz) {
+  const perChannel = {}
+  for (const [id, s] of Object.entries(baseStats.perChannel ?? {})) {
+    const list = notes.filter((n) => n.ch === id)
+    if (!list.length) {
+      perChannel[id] = { ...s, notes: 0, minMidi: null, maxMidi: null, minMidiName: null, maxMidiName: null }
+      continue
+    }
+    const midis = list.map((n) => n.midi)
+    const minMidi = Math.min(...midis)
+    const maxMidi = Math.max(...midis)
+    perChannel[id] = {
+      ...s,
+      notes: list.length,
+      minMidi,
+      maxMidi,
+      minMidiName: midiToName(minMidi),
+      maxMidiName: midiToName(maxMidi),
+    }
+  }
+  const lastEnd = notes.reduce((m, n) => Math.max(m, n.endFrame), 0)
+  return {
+    ...baseStats,
+    totalNotes: notes.length,
+    perChannel,
+    firstNoteSeconds: notes.length ? Math.round((notes[0].startFrame / playHz) * 1000) / 1000 : null,
+    musicEndSeconds: Math.round((lastEnd / playHz) * 1000) / 1000,
+  }
+}
+
+/**
  * OpenPiano の play_music(notes) に渡せる形へ変換する。
  * 先頭音符の開始時刻を 0 秒に正規化する。
  *   options.bassVolume    … ベース音符（n.bass）の velocity に掛ける倍率（0..1）
  *   options.otherVolume   … ベース以外の velocity に掛ける倍率（0..1）
+ *   options.masterVolume  … マスター音量（0..1、既定 1）。bassVolume / otherVolume のバランスを保ったまま
+ *                           全体の velocity に掛ける
  *   options.volume        … 旧来の一括倍率（bassVolume / otherVolume 未指定時の既定）
- *   options.durationScale … duration に掛ける倍率（例: 0.95 = 抽出時の長さの 95%）
- *   options.beatSeconds   … 4分音符の秒数。指定時、2分音符以上（4分音符2個分以上）の
- *                           長い音には durationScale を掛けない（レガートカット対象外）
+ *   options.durationScale … duration に掛ける倍率（0.1〜2。例: 0.65 = 抽出時の長さの 65%）
+ *   options.beatSeconds   … 4分音符の秒数
+ *   options.lengthThreshold … レガートカット対象外にする長さのしきい値。
+ *                           4分音符 = 1 とした拍の値（0.5 = 八分音符、2 = 2分音符、4 = 全音符。既定 0.75）。
+ *                           抽出時の長さがしきい値以上（1 フレーム許容）の音には durationScale を掛けない
  */
 export function toOpenPianoNotes(notes, playHz, options = {}) {
   if (!notes.length) return []
@@ -439,25 +638,29 @@ export function toOpenPianoNotes(notes, playHz, options = {}) {
   const fallbackVolume = Number.isFinite(options.volume) ? clamp01(options.volume) : 1
   const bassVolume = Number.isFinite(options.bassVolume) ? clamp01(options.bassVolume) : fallbackVolume
   const otherVolume = Number.isFinite(options.otherVolume) ? clamp01(options.otherVolume) : fallbackVolume
+  const masterVolume = Number.isFinite(options.masterVolume) ? clamp01(options.masterVolume) : 1
   const lengthScale = Number.isFinite(options.durationScale)
-    ? Math.min(3, Math.max(0.1, options.durationScale))
+    ? Math.min(2, Math.max(0.1, options.durationScale))
     : 1
   const beatSeconds =
     Number.isFinite(options.beatSeconds) && options.beatSeconds > 0 ? options.beatSeconds : 0
+  const lengthThreshold = Number.isFinite(options.lengthThreshold)
+    ? Math.min(4, Math.max(0.5, options.lengthThreshold))
+    : 0.75
   const offset = notes[0].startFrame
   // 下限は 1 フレーム（以前は秒の 1 を下限にしていたため 1 秒未満の音が 1 秒に伸びていた）
   const minDuration = Math.round((1 / playHz) * 10000) / 10000
   return notes.map((n) => {
     const rawSeconds = (n.endFrame - n.startFrame) / playHz
-    // 2分音符相当（4分音符 2 個分）以上か。1 フレームの丸め誤差を許容する
-    const isLong = beatSeconds > 0 && rawSeconds + 1 / playHz >= 2 * beatSeconds
+    // しきい値（拍）以上ならレガートカット対象外。1 フレームの丸め誤差を許容する
+    const isLong = beatSeconds > 0 && rawSeconds + 1 / playHz >= lengthThreshold * beatSeconds
     const seconds = rawSeconds * (isLong ? 1 : lengthScale)
     const volume = n.bass ? bassVolume : otherVolume
     return {
       pitch: n.midi,
       time: Math.round(((n.startFrame - offset) / playHz) * 10000) / 10000,
       duration: Math.max(minDuration, Math.round(seconds * 10000) / 10000),
-      velocity: Math.round(Math.min(1, Math.max(0.01, n.velocity * volume)) * 100) / 100,
+      velocity: Math.round(Math.min(1, Math.max(0.01, n.velocity * volume * masterVolume)) * 100) / 100,
       hand: n.hand,
     }
   })

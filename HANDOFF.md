@@ -4,71 +4,160 @@
 NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を抽出し、MCP で接続した OpenPiano に送って再生する中間アプリを動かす。ループ曲は自動検出して流しっぱなし再生できるようにする。NSF 一覧→NSF 選択→曲選択→再生を行う GUI アプリを提供する。
 
 ## 【完了したこと】
-- `openpiano/` に qiao/openpiano を配置・セットアップ済み（Node v24.14.0 / pnpm 10.8.0）
-- `nfs2midi/` に **NSF → OpenPiano 中間アプリ（CLI）** を作成
+- `openpiano/` に qiao/openpiano を配置・セットアップ済み
+- `nfs2midi/` に **NSF → OpenPiano 中間アプリ（CLI + GUI）** を作成済み
   - `nsf2openpiano.mjs` … メイン CLI（抽出 → MCP 接続 → `play_music`、`--loop` 常駐ウォッチャー）
-  - `src/extract.mjs` … APU 書き込み → 矩形波1・2・三角波の音符抽出
-  - `src/loop-detect.mjs` … フレームシグネチャ（±1 フレーム許容・一致率 99.5%）からループ周期・イントロ終端を検出
-  - `src/openpiano-mcp.mjs` … OpenPiano MCP クライアント（stdio 子プロセス起動 / `--http`）
+  - `gui-server.mjs` … HTTP サーバー（既定 http://127.0.0.1:5180/）＋ API（`/api/state`, `/api/nsf`, `/api/play`, `/api/control`, `/api/dir`, `/api/favorites`, `/api/volumes`, `/api/threshold`, `/api/duration-scale`, `/api/reapply`）。MCP クライアント（stdio 子プロセス）常駐、ループウォッチャー内蔵
+  - `public/` … ダークテーマ UI（NSF 一覧 → 曲選択 → 再生、シークバー、お気に入り、各スライダー）
+  - `src/extract.mjs` … **チップ状態（APU＋拡張音源）ベースの音符抽出**
+  - `src/loop-detect.mjs` … APU 書き込みのフレームシグネチャ（±1 フレーム許容・一致率 99.5%）からループ検出
+  - `src/openpiano-mcp.mjs` … OpenPiano MCP クライアント（stdio / `--http`）
   - `src/extract-notes.mjs`, `src/dump-writes.mjs`, `src/inspect-nsf.mjs`, `src/lib/args.mjs`
-- `nfs2midi/` に **GUI アプリ** を作成
-  - `gui-server.mjs` … HTTP サーバー（既定 http://127.0.0.1:5180/）＋ API（`/api/state`, `/api/nsf`, `/api/play`, `/api/control`, `/api/dir`）。MCP クライアント（stdio 子プロセス）常駐、ループウォッチャー内蔵
-  - `public/index.html`, `public/style.css`, `public/app.js` … ダークテーマ UI（NSF 一覧 → 曲選択 → 再生 / ループ設定 / ディレクトリ変更 / 一時停止・再開・先頭へ・停止 / **シークバー** / 接続・再生状態表示）
-  - `/api/control` は `pause` / `play` / `restart` / `stop` に加えて **`seek`（`seconds` 指定）** に対応。シークバー操作はこの API を呼ぶ
-  - お気に入り機能: `favorites.json`（nfs2midi 直下、.gitignore 済み）に `{ version, favorites: [{ path, song, nsfTitle, artist, addedAt }] }` を保存。API は `POST /api/favorites` `{ path, song, favorite }`（追加/解除）→ `{ ok, favorites }`、`/api/state` の `favorites` に `name` と `available`（現在のディレクトリに存在するか）を付けて返す
-  - 曲パネルにタブ「すべての曲」/「★ お気に入り <件数>」、曲タイルに ☆/★ トグル（`.song-cell` 内の `.fav-btn`、クリック委譲で処理）、お気に入りリスト（`.fav-row`）を追加
-  - 曲リストは**シングルクリックで選択＋再生**（`song-list` へのイベント委譲。ダブルクリックの2回目のクリックは 450ms ガードで二重送信を防止）
-  - ユーザーが途中で追加した「ローカル／オンライン接続先切替（`/api/target`・`--target`・`.target-switch`/`.seg-btn`・`applyTargetUi`/`setTarget`）」は「戻したつもりだったので消してよい」との指示で全削除済み。`/api/state` は `openpianoUrl` のみ（既定 http://127.0.0.1:5173/、`--openpiano-url` で変更可）
-  - エクスポート音量: 旧来の単一 `volume` を廃止し、**ベース音量 `bassVolume` とその他の音量 `otherVolume`** に分離（各 0..1、既定 0.5）。`toOpenPianoNotes(notes, playHz, { bassVolume, otherVolume, durationScale, beatSeconds })` が `n.bass` に応じて velocity に倍率を掛ける。旧 `volume` は両方の初期値として移行。GUI は 2 本のスライダー（`#bass-volume-slider` / `#other-volume-slider`、0〜100%）で設定し、`POST /api/volumes` `{ bassVolume?, otherVolume? }` → `settings.json` に保存。旧 `POST /api/volume { volume }` は両方に適用の互換 API として存続。`/api/state` の `settings` は `{ bassVolume, otherVolume, durationScale }`
-  - ベースパート特定 (`detectBassPart` in `src/extract.mjs`): 各チャンネルの G3（MIDI 55）以下の音符の割合を比較し最大のチャンネルをベースとする（同率なら三角波優先、最大割合 15% 未満ならベースなし＝`channel:null`）。各音符に `bass` フラグを付与。抽出結果に `bass: { channel, label, lowRatio, lowNotes, notes, perChannel }` を追加
-  - テンポ推定 (`estimateTempo` in `src/extract.mjs`): 全チャンネルのユニークな音符開始フレームから 4分音符 Q フレームを 19〜55.5（BPM 約 65〜190、0.1 刻み）走査。16分グリッド（Q/4、8 通りの位相オフセット、±1.2f ガウス）への当てはまり `fit` と、Q フレーム後の開始一致率 `beatStrength` を `fit × (0.55 + 0.45 × beat) × prior` で合算。prior は 70〜150 BPM を 1.0 として外側で減点（2倍・半分テンポ対策）。抽出結果に `tempo: { bpm, beatSeconds, quarterFrames, confidence }` を追加
-  - レガートカット例外: `toOpenPianoNotes` で、抽出時の長さ `rawSeconds + 1/playHz >= 2 × beatSeconds`（2分音符相当以上）の音符は `durationScale` を掛けず元の長さのままにする
-  - GUI の状態カードに「テンポ」「ベース」行を追加（`playback.tempo` / `playback.bass` を `/api/state` が返す）。再生結果メッセージにもテンポ・ベースを表示
-  - CLI `nsf2openpiano.mjs`: `--bass-volume` / `--other-volume`（既定 0.5）、旧 `--volume` は両方に適用。出力にテンポ・ベース・音量を表示。GUI サーバーも `--bass-volume` / `--other-volume` 対応
-  - テスト結果（Dragon Quest、40秒抽出）: song 1 120BPM/三角波、2 125.9/三角波、3 125/三角波、4 115/三角波、5 112.5/ベースなし、6 105/ベースなし、7 100/ベースなし、10 84.9/矩形波1、13 140.1/矩形波1、14 120/三角波、15 80/三角波、24 120/三角波。曲1 の 1.6s 音は 0.95 倍でも 1.600 のまま、0.383s 音は 0.364 に短縮。GUI でスライダー 3 本（ベース 50%、その他 50%、長さ 95%）と状態表示（120 BPM・三角波 95%）を確認
-  - GUI の再生操作を整理: 大きなトグルボタン 1 つ（`#play-button`、再生中は「⏸ 一時停止」/停止中は「▶ 再生」）＋「⏹ 停止」ボタン（`#stop-button`）のみに変更。「⏸ 一時停止」「▶ 再開」「⏮ 先頭へ」の小ボタンは削除。`togglePlayback()` がプレイヤー状態を見て、再生中→`pause`、停止中→選択中の曲がロード済みなら `play`（曲末なら `restart`）、違う曲なら `playSelected()` を実行
-  - サーバーの `handleControl stop` を「`pause` → `seek(0)`」に変更（停止で先頭へ戻る。以前は pause のみで位置を保持していた）
-  - 設定の即時適用: `POST /api/reapply` → `handleReapply()` が `get_player_state` で現在曲・位置・再生状態を確認し、ロード中の曲が `playback.title` と一致すれば `handlePlay({ reapply: true, position, wasPlaying })` を実行。`handlePlay` は reapply 時に `play_music autoplay:false` → `control_playback seek(position)` → wasPlaying なら `control_playback play`。ループ時はウォッチャーも再開。フロントはスライダーの `change` 後に `reapplySettings()` を呼ぶ。実測: 再生中の曲へ再適用して約 1 秒（981ms）で現在位置付近から再生継続
-  - テスト: GUI ボタンが `play-button` と `stop-button` の 2 つだけであることを確認。曲クリック→「⏸ 一時停止」表示、再生ボタンで一時停止→「▶ 再生」表示、停止で `pause`+`seek(0)`、停止後の再生で先頭から（テスト中はユーザー操作と重なったため、最終確認はサーバー状態・API で実施）
-  - 注意: テンポ推定は抽出区間の音符から行うため、区間が短いと揺れる（曲1 は 10 秒抽出で 125 BPM、ループ再生時の約 42 秒抽出で 120 BPM）
-  - **バグ修正**: `toOpenPianoNotes` の duration 下限が `Math.max(1, 秒)` になっていて 1 秒未満の音符が全て 1 秒に伸びていた（「全部レガート/ペダル的」の直接原因）。下限を 1 フレーム（`1/playHz` ≈ 0.0167s）に修正。抽出時の長さ 0.383s/0.100s → 100% で 0.383/0.100、95% で 0.364/0.095、50% で 0.192/0.050 を確認
-  - ユーザーの設定（移行後）: `settings.json` は `{"bassVolume":0.5,"otherVolume":0.5,"durationScale":0.95}`（旧 `{"volume":0.5,"durationScale":0.95}` から移行）
-  - 停止後の「再開」「先頭へ」ではループ監視（`playback.loopMode`）を自動で再開する
-  - 起動: `cd nfs2midi; pnpm gui`（`node gui-server.mjs`）。既定 NSF ディレクトリは `nfs2midi/nsffile_sample`（`--dir` で変更可、UI からも変更可）
-  - ファイル一覧は 900ms ポーリングで自動更新（ディレクトリに NSF を追加すると自動で一覧に現れる）
-- 動作確認済み:
-  - CLI: 曲1・曲2 の再生、`--loop` で曲6 のループシーク 4 回確認
-  - GUI: ブラウザで NSF 選択（Dragon Quest 48曲 / Madoola 32曲）→ 曲選択 → 再生。Madoola Song 1（357 音 / 43.4 秒、ループ周期 37.32s・イントロ 3.75s）が再生開始し、GUI にループ情報・再生位置・接続状態が表示されることを確認
-  - GUI シーク: 停止中に 20s へシーク → position 20、再生 → 22.2s、再生中に 5s へシーク → 6.2s で再生継続、シークバー UI で 15s へ → 「シークしました: 0:15」表示・0:15 位置
-  - ループとシークの相互作用: ループ再生中にループ終端 1 秒前（40.1s）へシーク → 約 1 秒後にループ監視がループ先頭（3.75s）へ戻し、ループ回数 1 を確認
-  - 停止 → 再開でループ監視が再開されることを確認（watcherActive true）
-  - 曲のシングルクリック再生を確認（クリックした曲が再生開始する。ダブルクリックの2回目は 450ms ガードで無視）
-  - お気に入り機能を確認: 星クリックで追加（件数バッジ・★更新）、タブ切替で一覧表示、お気に入り行クリックで再生、★で解除、空表示メッセージ、`favorites.json` への永続化。ユーザー自身もお気に入りを多数登録して使用中（52 件）
-  - エクスポート音量を確認: velocity スケール（平均 0.828 → 50% で 0.419 → 30% で 0.249）。GUI スライダー初期値 50%、30% へ変更→メッセージ表示、50% に戻して `settings.json` に `{"volume":0.5}` 保存。ブラウザでスライダー表示・動作確認済み
-  - ユーザーにより `nsffile_sample` に NSF が追加され、現在 **326 件** が一覧に表示される
+- 既存の GUI 機能（過去の実装で検証済み）:
+  - 再生操作は「▶ 再生／⏸ 一時停止」トグル 1 つ＋「⏹ 停止」のみ。停止は pause+seek(0)。曲シングルクリックで選択＋再生（450ms ガード）
+  - シークバー（`/api/control` の `seek`）、ループ監視の再開、ループ終端でループ先頭へシーク
+  - お気に入り（`favorites.json`、現在 100 件超。タブ切替・☆/★トグル）
+  - 音量分離 `bassVolume` / `otherVolume`（0..1）、`durationScale`（0.1〜2）、`lengthThreshold`（0.5〜4 拍）。変更時は `/api/reapply` で再生中の曲へ即時適用
+  - ベースパート判定 `detectBassPart`、テンポ推定 `estimateTempo`、レガートカット `toOpenPianoNotes`（2分音符相当以上は長さ倍率を掛けない）
+  - ファイル一覧は 900ms ポーリングで自動更新
+- **前回の変更: 抽出方式を「書き込み列の解釈」から「APU の実際の状態の観測」に刷新**
+  - 原因: 旧実装は `$4003/$4007/$400B` 書き込みをフレーム単位で解釈していたため、Dragon Warrior II〜IV のドライバで誤変換が多発
+    - 同じフレーム内の `$4003` → `$4000` の順序が反映されず、アタック音量を前フレームの低い音量（0x32 など）で評価 → velocity 0.33 の極小音符が大量発生、0.067 秒で切れる
+    - ソフトウェアエンベロープの毎フレーム `$4000` 書き換え、同じ高さの再トリガー、`$4003` なしの音量再アタック、スイープ、`$4015` 多用を扱えない
+  - 新方式（`src/extract.mjs`）:
+    - `NsfPlayer`（@xromdev/nsf）を **8000Hz・oversample 1** で 1 フレームずつ進め（`target = Math.ceil((f+1)*framePeriod) - 1` で PLAY f を起こし次の PLAY を起こさない）、**フレーム末の APU 状態**を `player.apu.snapshot()` で取得
+    - audible 判定: pulse は `enabled && !muted && length>0 && level>0`、triangle は `enabled && length>0 && linear>0 && period>=2`
+    - ノートオン: ①無音→発音 ②音程が 0.5 半音以上変化 ③矩形波で同じ period への `$4003/$4007` 再書き込み（同じ音の連打） ④矩形波で同じ period のまま実効レベルが +6 以上上昇（`$4003` なしの音量再アタック。`nsf2midi` のレベル変化検出に相当。上げ幅 3 程度のトレモロは拾わない）
+    - ノートオフ: APU が無音化したフレーム（長さカウンタ・リニアカウンタ・スイープミュート・`$4015` 無効化・レベル 0 など）または次のノートオン
+    - velocity: ノートオン時の実効レベル 0..15 から `0.25 + 0.6 * level / 15`（ハードウェアエンベロープ減衰値・定音量の両方に同じ式）。三角波は 0.75 固定
+    - 半音未満の変化はピッチベンド相当として音符を分割しない（OpenPiano はピッチベンド非対応）
+    - `options.writes` は後方互換のため受け付けるが使わない（gui-server.mjs / nsf2openpiano.mjs からは削除）
+  - 検証:
+    - DQ2 song 1: 0.000s 0.400s A4/F4 → 0.400s 0.033s A4/F4 → 0.433s 0.233s A4/F4 → 0.667s G4/C4…、vel 0.85/0.77。三角波ベースは 30 秒抽出で 37 音、テンポ 125 BPM
+    - DQ2 song 2: 三角波 23 音を含む 56 音/5s（旧実装は 66 音/10s で三角波 10 音・vel 不足）
+    - DQ3 song 3: A4/F4 0.667s…（旧は vel 0.65 のまま。曲データのレベルを反映）
+    - DQ3 song 13: p1 トレモロを分割せず、p2 と三角波の交互フレーズを 0.1 秒単位で検出
+    - DQ4 song 2: 冒頭 1.567 秒のフェードイン音符が欠落せず、再トリガーも検出
+    - DQ4 song 13: 0.083〜0.1 秒の細かいアルペジオ 64 音/3s
+    - 全 326 NSF × 開始曲 × 3 秒スキャン: エラー 0、0 音は 3 件（Duck Hunt / Hototogisu / TMNT）で、いずれも APU 検証で対象 3ch が実際に無音（ノイズ・DPCM のみ／$4017 のみ）
+    - DQ2 全 50 曲・DQ3 全 39 曲・DQ4 全 108 曲 × 3 秒: エラー 0、0 音は効果音系のみ（DQ2: 26-29,32,33,35,42,45,47,48 / DQ3: 33-38 / DQ4: 36,91,103）
+    - ループ統合（CLI スクリプトで確認）: Dragon Quest song1 = 周期 31.982s / イントロ 10.133s / 243 音 / テンポ 120 BPM / ベース三角波、Madoola song1 = 周期 37.315s / イントロ 3.750s / 377 音 / テンポ 128.6 BPM。抽出は 33〜46ms
+    - GUI サーバーを新コードで再起動（PID 55820、MCP 子プロセス 4177）。`/api/play` で DQ2 song1 を送信し 181 音 / 31.5 秒 / 125 BPM を確認（1.1 秒）。その後ユーザー操作で別曲に戻った模様
+  - README.md を新方式に合わせて更新（抽出の仕組み、制限・注意点）
+- **今回の変更: 拡張音源（VRC6 / FDS / N163 / MMC5）に対応**（`src/extract.mjs`）
+  - NSF ヘッダの `info.expansion` に応じてチャンネルを自動追加（`channelsFor(info)`）:
+    - VRC6: `vrc6_pulse1`, `vrc6_pulse2`, `vrc6_saw` / MMC5: `mmc5_pulse1`, `mmc5_pulse2` / FDS: `fds` / N163: `n163_1`〜`n163_8`（slot 0..7、音符のないスロットは stats.perChannel に載せない）
+    - チャンネル順は 基本3ch → VRC6 → MMC5 → FDS → N163
+  - `readChannelStates(snapshot, channels)` でフレーム末状態を `{ audible, period, freq, level }` に正規化し、全チャンネル共通の音符検出ロジックを使う
+    - VRC6 pulse: `enabled && volume>0 && !halted`、freq=`vrc6PulseFrequency(period, shift)`、level=volume(0..15)
+    - VRC6 saw: `saw.enabled && saw.rate>0 && !halted`、freq=`vrc6SawFrequency(period, shift)`、level=round(rate/63*15)
+    - FDS: `!halted && frequency>0 && gain>0`、freq=`fdsFrequency(frequency)=CPU*frequency/4194304`、level=round(gain/32*15)。master は 0 が最大音量なので velocity には使わない
+    - N163: active の各スロット、`volume>0 && frequency>0`、freq=`CPU*frequency/(15*65536*channels*length)`、level=volume
+    - MMC5 pulse: `enabled && length>0 && volume>0`、freq=pulseFrequency(period)、level=volume
+  - 再トリガー書き込みはチャンネル定義の `retriggerAddrs` に移動: pulse1 `0x4003` / pulse2 `0x4007` / mmc5_pulse1 `0x5003` / mmc5_pulse2 `0x5007` / fds `0x4083` / VRC6・N163 は空（レベル上昇 +6 と音程変化・無音化だけで検出）
+  - ハンド: 拡張音源はベース判定（`detectBassPart`）で bass になったチャンネルを left、それ以外を right に設定（notes 作成後）。基本 3ch は従来どおり（三角波=left、矩形波=right）
+  - `detectBassPart(notes, channels)`・`buildStats(..., channels)` にチャンネル一覧を渡すように変更（ベース判定は拡張チャンネルも対象）
+  - velocity ピーク補正 `VELOCITY_PEAK_FRAMES = 4`: ノートオン直後 4 フレーム以内の実効レベル最大値で velocity を更新（MMC5 パルスの 3→8→10 の立ち上がり対策）。副作用として DQ2 song1 の p2 が 0.77→0.85 に（frame 1 で vol 15 になる実音に一致）
+  - CLI 表示: `nsf2openpiano.mjs` のチャンネル内訳を perChannel 全件表示に変更。`extract-notes.mjs` の「最大同時発音数（全チャンネル合計）」
+  - 検証:
+    - Castlevania 3 JP (VRC6) song1 10s: pulse1 78 / pulse2 80 / vrc6_pulse1 81 / vrc6_pulse2 98 / vrc6_saw 58（bass=vrc6_saw→left）。saw の rate 41→25→22→19→14→9→5 の 7 フレーム周期を 0.116s のベース刻みとして検出
+    - Ai Senshi Nicol (FDS) song1 10s: pulse1 70 / triangle 53 / fds 40（F3/F4 交互 7 フレーム周期、vel 0.77）
+    - Namco Classic II (N163) song1 10s: n163_5 17 / n163_6 17（E4/C4 等）、Final Lap (N163) 5s: n163_5..8 が 12/12/12/6 音、pitchOutOfRange 88（超低周波のドラム用スロット 4）
+    - Yakuman Tengoku (MMC5) song1 5s: mmc5_pulse1 10 / mmc5_pulse2 10、ピーク補正後 vel 0.65（補正前 0.37）
+    - 拡張音源 33 ファイル・全 656 曲 × 3 秒: エラー 0。22 ファイルで拡張音符あり（FDS 10/22、VRC6 3/3、N163 3/5、MMC5 1/2）。Family Circuit '91・Dokuganryuu・Nobunaga's Ambition II は N163/MMC5 のデータ書き込みが 0 で拡張音符なし（ヘッダに音源名はあるが曲では未使用）
+    - 全 326 NSF × 開始曲 × 3 秒: エラー 0、0 音は前回と同じ 3 件（Duck Hunt / Hototogisu / TMNT）
+    - 回帰: DQ1 song1 20s = 123 音 (54/52/17)、Madoola song1 20s = 169 音 (19/85/65)、DQ2 song1 5s = 46 音（前回と一致）
+    - 拡張音源のループ統合: MADARA (VRC6) 周期 53.315s / 1154 音 / bass=vrc6_saw、Ai Senshi Nicol (FDS) 27.982s / 1728 音、Megami Tensei II (N163) 6.383s、Tobidase Daisakusen (FDS) 42.648s / 3513 音 でループ検出・抽出 OK
+    - Castlevania 3 JP song1・Namco Classic II song1・Yakuman Tengoku song1 は 120 秒プローブでループ未検出（30 秒ぶつ切り）
+    - GUI サーバーを新コードで再起動（PID 56252、MCP 42776）。再起動前にユーザーは DQ2 Song 2 を再生中だった（再起動で中断）
+  - README.md 更新（対応音源の表、検出条件、制限）
+- **今回の変更: マスター音量・ループ検出の刷新（音符イベント列ベース）・10 周連結ループ**
+  1. マスター音量（ベース／その他のバランスを保ったまま全体の velocity に掛ける）
+     - `extract.mjs` の `toOpenPianoNotes` に `options.masterVolume`（0..1、既定 1）を追加。velocity = 元の velocity × bassVolume/otherVolume × masterVolume
+     - GUI: 「マスター音量」スライダー（`#master-volume-slider` / `#master-volume-value`、0〜100%、既定 100%）を追加。`POST /api/volumes { masterVolume }`、`settings.json` の `masterVolume`、`/api/state.settings.masterVolume`、`/api/play` の `body.masterVolume`、GUI サーバー `--master-volume` に対応
+     - CLI: `--master-volume V`（既定 1）を追加し、表示にもマスター音量を追加
+     - 検証: API で master=0.5 / 0.25 / 1 を設定 → bass/other は不変、settings.json に保存、1.5 はエラー。velocity は master 0.5 で平均 0.504 倍（丸め誤差 ±0.022）
+  2. ループ検出を刷新（`src/loop-detect.mjs` を全面的に書き換え）
+     - 背景: 旧実装は 60Hz フレームごとの書き込み列シグネチャの一致（検証区間は末尾 40%・最大 60 秒、一致率 99.5%）で、DQ3 song13・DQ4 song13・Castlevania 3 JP などが未検出だった
+     - 原因: (a) DQ3 はループ周期が 4058〜4064f と揺れ、固定フレーム長の書き込み比較では一致率 41% しか出ない（音符イベント列なら 100% 一致）。(b) 検証区間 60 秒では周期 49.85 秒の Castlevania 3 を 120 秒プローブで検出できない
+     - 新方式（NSFPlay の AUTO_DETECT / DETECT_TIME=30 秒 / チャンネル別検出の考え方を音符イベント向けに調整。NSFPlay 本体のソースは `tool_sample/nsfplay/xgm/devices/Misc/detect.cpp`・`nes_detect.cpp`・`nsf.cpp`）:
+       - フレームごとのオンセットグループ（そのフレームに鳴り始めた「チャンネル:音程」のソート済み文字列）の列を作る
+       - 末尾 30 秒（`checkSeconds`）の検証区間の N グループが M グループ前と `minMatchRate`（既定 0.98）以上一致する最小の M を、M=4..T0 の全走査で探す
+       - M はイベント数。周期フレームは複数周の平均（`cycles`）から算出
+       - 1 グループずつ過去に遡り（`K[i-1] === K[i-1+M]`）、周期性が成り立つ限界をループ開始とする
+       - ループなし曲（曲末で無音になるワンショット）は末尾 30 秒に音符がなく未検出になる
+     - `detectNsfLoop` は `extractNsfNotes` を 1 回呼ぶだけで済むように（旧 `writes` ベースのエミュレーションは廃止）。戻り値から `writes` が消え、`periodEvents` / `tailGroups` / `misses` / `cycles` が増えた
+     - 旧 `buildFrameSignatures` / `detectLoopFromSignatures` は削除
+     - 検証（120 秒プローブ）: DQ1 song1 = 周期 31.999s / イントロ 9.633s / 100%、DQ3 song13 = 67.714s / 5.200s / 98.1%、DQ4 song13 = 53.898s / 3.067s / 100%、Castlevania 3 JP song1 = 49.853s / 0.815s / 100%、Madoola = 37.332s / 3.617s、MADARA = 53.331s / 0.266s、Ai Senshi Nicol = 27.999s / 0.000s、Gyruss = 46.665s / 12.200s、Tobidase Daisakusen = 42.665s / 2.733s、Megami Tensei II = 6.400s
+  3. ループは送信前に 10 周連結（シークによるつなぎ目の切れを解消）
+     - `buildLoopedNotes(notes, { loopStartFrame, periodFrames }, { repeats: 10, maxNotes: 20000 })` を追加: イントロ音符 + ループ本体（startFrame < loopStartFrame + periodFrames）を 10 周分シフトして連結。同じチャンネルの次のノートオンで endFrame をクリップ（周回・イントロ境界の重なり防止）。20,000 音を超えないよう周回数を自動調整（最低 1 周）
+     - `extract.mjs` に `recalculateStats(notes, baseStats, playHz)` を追加し、連結後の音数・音域・長さを再計算（gui-server / CLI で使用）
+     - GUI `buildScore` / CLI `--loop`: 連結後の譜面を送信。`loop` 情報に `repeats` / `introNotes` / `loopNotes` を追加
+     - watcher を restart-on-end に統一: これまでの `seek`（ループ終端でループ先頭へ戻す）を廃止し、連結後の曲末で停止したら `control_playback(restart)` で先頭から再生し直す（10 周ごとに 1 回リピート）。GUI の `startWatcher({ title })` は常に `mode: 'restart-on-end'`、`LOOP_MARGIN` は削除。CLI の `runLoopWatcher` も restart-on-end 専用に
+     - UI: 再生メッセージ「ループ検出: 周期 Xs（イントロ Ys）を N 周連結」、状態表示「周期 Xs（イントロ Ys）・N 周連結・リピート K 回」
+     - 検証（CLI dry-run / スクリプト）: DQ1 song1 = イントロ 63 音 + ループ 178 音 × 10 = 1843 音 / 長さ 329.6s / 重なり 0 / 周回間隔均一。DQ3 song13 = 4587 音 / 682.3s。DQ4 song13 = 9874 音 / 542.0s。Castlevania 3 JP = 16480 音 / 498.5s（上限 20,000 内）。周回境界をまたぐ音符（DQ1 の 2 音）は次周先頭でクリップされることを確認
+     - GUI 再起動後の API 確認: `POST /api/play { loop: true }`（DQ1 song1）→ ok, notes=1843, durationSeconds=331.1, loop.repeats=10, watcher={active:true, mode:'restart-on-end'}。OpenPiano 警告「The hands do not play 18 notes that share a key, are out of reach, or come too fast. The audio includes them.」（音は鳴る。連結で音数が増えたため）
+     - 全 326 NSF × 開始曲 × 120 秒プローブ: 検出 209 / 未検出 117 / エラー 0。未検出のうち 93 件は曲が途中で終わって無音になるワンショット（Castlevania song1 は 6.4s でドライバ停止、Adventure Island は 24.4s、Tetris は 24.4s 以降無音、MMC5 Yakuman は 57.6s で停止、Namco Classic II は 11.6s で終了など）。残り 24 件は末尾に音符がある検出漏れ候補
+     - 24 件の分析で 10 件（19 Neunzehn 68.3s、Maten Douji 102.7s、Daisenryaku 102.4s、Desert Commander 153.6s、Royal Blood 104.0s、Magic of Scheherazade 92.5s、Obocchama Kun 169.8s、Super Star Force 76.8s、Top Rider 46.8s、Ultraman Club 2 146.3s）は周期が長く 120 秒プローブでは届かないだけだった
+     - 検出時の末尾を「プローブ末尾」から「最後の音符のフレーム」に変更（プローブ長より前に終わって無音になる曲でも、鳴っている末尾 30 秒を検証区間に使える）。これで Ys II が検出（周期 63.997s / 98.5% / miss 7/453）
+     - 240 秒単独の全 326 曲スキャン: 検出 216 / 未検出 110 / エラー 0。ただし 120 秒では検出できていた Mad City・Ai Sensei no Oshiete-WNH・Shadow Gate が 240 秒では未検出になった（曲が 240 秒までに終わる/末尾の位相が変わるため）→ **未指定時は 120 秒 → 見つからなければ 240 秒の段階試行**に変更（`detectNsfLoop` の `probeLengths` 既定 `[120, 240]`、GUI `PROBE_LENGTHS`、CLI `probeLengths`。`--probe S` 指定時はその長さのみ）
+     - 段階試行後の確認: Mad City（8.483s / intro 81.263s / 99.1%）、Ai Sensei no Oshiete-WNH（20.299s / 66.264s / 99.2%）、Shadow Gate（23.632s / 59.681s / 99.5%）は 120 秒で found。19 Neunzehn（68.264s / 34.682s / 100%）、Maten Douji（102.663s / 7.483s / 100%）は 240 秒で found。Ys II（63.997s / 0.450s / 98.5%）、DQ2 song1（30.774s / 9.450s / 100%）、DQ4 song13（53.898s / 3.067s / 100%）、Castlevania 3 JP（49.853s / 0.815s / 100%）は 120 秒で found。DQ1 song1（240 秒時 31.996s / 9.633s / 100%）。Marble Madness（最高一致率 95%）・Backgammon は未検出のまま
+     - GUI 再起動（最終版）後、`POST /api/play { loop: true }` で 19 Neunzehn を再生確認: 約 2 秒で ok、notes=4405、durationSeconds=718.8、loop={periodSeconds:68.264, loopStartSeconds:34.665, repeats:10, introNotes:285, loopNotes:412}、watcher={active:true, mode:'restart-on-end'}
+  - README 更新（マスター音量、ループ検出の仕組み、10 周連結、つなぎ目の制限、オプション表）
 
 ## 【未完了のタスク（次に実行するステップ）】
-- ユーザーの次の指示待ち
-- 拡張候補:
+- **ユーザーに今回の 3 点（マスター音量・ループ検出の改善・10 周連結ループ）を確認してもらう**（GUI タブをリロード。マスター音量スライダー、DQ3 song13・DQ4 song13・悪魔城伝説 JP などのループ検出、ループ曲のつなぎ目）
+- ループ検出が未検出のままの曲が一部ある（段階試行後の全曲スキャンは未実施だが、240 秒スキャンで未検出 110 件の多くは曲末無音のワンショット）。一致率が 98% に届かず未検出の曲: Marble Madness（最高 95%）、Mendel Palace（92.7%）、Napoleon Senki（89%）、Silva Saga（89.7%）、Backgammon、Deep Dungeon III、Hiryuu no Ken 2、Startropics など
+  - 原因は未調査。音符抽出の周回ごとの揺れ（欠落・余分）か、ドライバの装飾音・テンポ変化の可能性。必要なら一致率の閾値調整（95% など）や、ミスの多いイベントを無視する比較（音程だけ／チャンネル別）を検討
+- ワンショット曲の抽出は `--seconds`（既定 30 秒）ぶん取るため、曲が 6〜25 秒で終わる曲（Castlevania song1・Adventure Island・Tetris など）は後半が無音のまま送信され、restart までの待ちが長い。必要なら「最後の音符から一定時間（例: 2 秒）無音が続いたら抽出を打ち切る」改善を検討
+- ループ検出の周期上限はプローブ秒 − 30 秒（最大 240 秒なら約 210 秒）。それを超える曲は `--probe` を増やす
+- テストで 19 Neunzehn song1（4405 音・718.8 秒・10 周連結・120→240 秒の段階試行）を OpenPiano に送信済み。ユーザーが GUI で操作すると切り替わる
+- 拡張音源の未対応チップ: VRC7（FM 6ch。snapshot に fnum/block/key/sounding/volume はあるがエンベロープ減衰値がなく、サンプル NSF も 0 本）、Sunsoft 5B（Gimmick の 1 本。@xromdev/apu 未対応で別エミュレーションが必要）
+- 拡張音源の注意点: 同時発音数が増えるので音数が多くなる（悪魔城伝説 song1 は 10 秒で約 400 音、Tobidase Daisakusen loop は 3513 音）。OpenPiano の上限 20,000 音に注意
+- 拡張候補（従来どおり）:
   - OpenPiano 本体にループ再生機能を追加して完全シームレスなループにする
-  - 各 NSF の曲数・曲名情報の表示（NSF には曲名がないため現状は曲番号のみ）
-  - GUI からのカメラ・音量・速度変更、設定の永続化
+  - 各 NSF の曲名情報の表示（NSF には曲名がないため現在は曲番号のみ）
+  - 抽出で音量エンベロープの減衰を MIDI/OpenPiano の表現にどこまで反映するか（現状はノートオン時の実効レベル 1 点）
 
 ## 【重要な決定事項・ハマりポイント・制約】
-- サンプル NSF ディレクトリは `nfs2midi/nsffile_sample/`。現在 **322 ファイル**がユーザーによって配置されている（例: Dragon Warrior [Dragon Quest]、Madoola no Tsubasa、'89 Dennou Kyuusei Uranai など）
-- 現在起動中のプロセス（ユーザーがそのまま使える）:
-  - dev サーバー: http://127.0.0.1:5173/（OpenPiano）
-  - GUI サーバー: http://127.0.0.1:5180/（`node gui-server.mjs`、バックグラウンド）
-  - GUI サーバーが起動した OpenPiano MCP サーバー（stdio 子プロセス、WS ブリッジ 4177）
-  - ブラウザに GUI タブと OpenPiano タブが開いて接続済み（GUI はユーザー操作で一時停止状態のことがある）
-- OpenPiano の MCP 接続仕様: GUI サーバー起動時に `connectOpenPiano()` で MCP サーバー子プロセスを起動。OpenPiano タブ（5173 など）は ws://127.0.0.1:4177/ws に自動接続。タブ未接続時は `/api/play` がエラーを返し UI に案内を表示
-- OpenPiano はループ再生機能なし（曲末で停止）。現状は MCP `control_playback(seek)` を 50ms ポーリングで送る方式（800ms トランジション + 25ms 発音開始遅延で完全ギャップレスではない）
-- ループ検出は APU 書き込みの完全一致ではなく **±1 フレーム許容・一致率 99.5% 以上**（フレーム呼び出しの揺らぎ対策）。`--probe` 秒（既定 120、8000Hz で高速エミュレーション）で検出し、見つからなければ曲末リピート（restart）にフォールバック
-- NSF 抽出の制約: スイープ未追跡（今回の Dragon Quest はスイープ無効）、ノイズ・DPCM 無視、DPCM 以外は汎用抽出
+- サンプル NSF ディレクトリは `nfs2midi/nsffile_sample/`（326 ファイル）
+- **起動中のプロセス**:
+  - OpenPiano dev サーバー: http://127.0.0.1:5173/（PID 36336、vite）
+  - GUI サーバー: http://127.0.0.1:5180/（PID 17940、`node gui-server.mjs`、stdout/stderr は `%TEMP%\gui-server.out.log` / `.err.log`）
+  - GUI サーバーが起動した OpenPiano MCP サーバー（stdio 子プロセス、PID 73808、WS ブリッジ 4177）
+  - ブラウザに GUI タブと OpenPiano タブが開いている（MCP 再起動後は GUI タブのリロードが必要な場合がある）
+- **ユーザー設定**: `settings.json` は現在 `{"masterVolume":1,"bassVolume":0.55,"otherVolume":0.55,"durationScale":0.65,"lengthThreshold":0.75}`（ユーザーが GUI で変更した値。触らないこと）
+- ループ検出・連結の実装メモ:
+  - `detectLoopFromNotes(notes, playHz, maxFrame, options)`: 既定 `checkSeconds=30`、`minMatchRate=0.98`、`minTailGroups=16`、`minPeriodSeconds=1`、`minPeriodEvents=4`
+  - 検証区間の末尾は `min(最後の音符のフレーム, maxFrame)` を基準にする（プローブ末尾の無音を無視。曲がプローブ長より前に終わる場合も、鳴っている末尾 30 秒を使う）
+  - `T0` は末尾 30 秒の最初のグループのインデックス、`N = G - T0`、`allowedMiss = floor(N*(1-minMatchRate))`。M=4..T0 を全走査し、最初に合格した最小 M を採用（一致率の高さより最小周期を優先）
+  - ループ開始は `iStart = T0 - M` から 1 グループずつ遡る（`K[i-1] === K[i-1+M]` の限り）。周期は `cycles = max(1, floor((T0-iStart)/M))`、`periodFrames = (F[iStart+cycles*M]-F[iStart])/cycles`
+  - `detectNsfLoop(file, { song, probeLengths: [120, 240] })` は各プローブ長で `extractNsfNotes` → `detectLoopFromNotes` を試し、最初に found した結果を返す（`options.seconds` 指定時は 1 回だけ）。返り値の `seconds` は実際に使ったプローブ長。旧 writes プローブは廃止し、`probe.writes` は返さない
+  - `buildLoopedNotes`: `repeats = min(10, floor((20000 - intro.length)/body.length))`、`startFrame` が `loopEndFrame = loopStartFrame + round(periodFrames)` 未満の音符がループ本体。同じチャンネルの次音符 startFrame で endFrame をクリップし、`endFrame > startFrame` の音符だけ残す
+  - GUI/CLI の watcher はすべて restart-on-end。ループのシークは行わない。`watcher.seeks` はリピート回数として流用
+  - 既知の注意: 連結後に `recalculateStats` を忘れると stats が 1 周分のままになる（今回修正済み）
+- 抽出方式の実装メモ:
+  - NsfPlayer はコンストラクタで自動 start するので、`player.start(song, true)` で目的の曲を開始し直す（`onWrite` は options で渡す。`report=true` で INIT 書き込みも time 0 で流れる）
+  - フレーム進行は `target = Math.ceil((f+1)*player.framePeriod) - 1`。`Math.ceil(nextPlay)+1` 方式だと PLAY が 1 フレーム遅れる／交互に空回りするので注意
+  - 8000Hz で 1 フレーム ≒ 133 サンプル、`renderLevels(count, buf)` の buf は pulse1/pulse2/triangle (Uint8Array)、noise (Float64Array)、dmc (Uint8Array) が必要。フレーム末時点の状態なので、フレーム内の瞬間的な 1 フレーム未満の音は取りこぼす
+  - `apu.snapshot()` の pulse は `level`（constant ? volume : env.decay）、`muted`（スイープ）、`length`、`enabled`。triangle は `linear` も見る
+  - 再トリガー判定の書き込みは `onWrite` の time を `Math.round(time * playHz)` でフレームに丸めて使う。書き込みの `$4003/$4007` は同じフレームのスナップショットに反映される（フレーム末まで進めるため）
+- 拡張音源の実装メモ（@xromdev/apu の snapshot。フィールド名は `expansion.js` / `vrc7.js` を参照）:
+  - `s.vrc6`: `{ pulse: [{period, volume, duty, constant, enabled}], saw: {period, rate, enabled}, halted, shift }`。周波数式は `expansion.js` の export と同じ（`CPU/(16*((period>>shift)+1))`、saw は `/14`）
+  - `s.fds`: `{ frequency, gain(0..32), master(0..3、0が最大音量), wave, halted, modGain, modFrequency }`。周波数は `CPU*frequency/4194304`。$4023（出力ゲート）は @xromdev/apu が処理しない（NsfMachine.write が $4023 を捨てる）が、サンプル 22 本に $4023 を書く NSF は無かった
+  - `s.n163`: `{ channels(1..8), active: [{slot, frequency, length, waveAddress, volume, wave}] }`。周波数は `CPU*frequency/(15*65536*channels*length)`。active はスロット 8-n..7 のみ。disabled なら active 空
+  - `s.mmc5`: `{ pulse: [{period, volume, duty, constant, halt, length, enabled}], pcm }`。snapshot.volume は既に無音時 0。周波数は 2A03 パルスと同じ
+  - `s.vrc7`: `{ channels: [{fnum, block, key, sustain, instrument, volume, sounding}], custom, silenced }`。今回は未使用
+  - `info.expansion` に入る名前: `'VRC6'`, `'FDS'`, `'N163'`, `'MMC5'`, `'VRC7'`, `'Sunsoft 5B'`。@xromdev/apu 0.6.1 は Sunsoft 5B 未対応（NsfPlayer の newApu も filter で除外している）
+- NSF 抽出の制約:
+  - スイープは APU エミュレーション側で適用される（スイープ後の period とミュートを使用）。ただし半音未満の滑らかなピッチ変化はピッチベンドとして再現しない
+  - ノイズ・DPCM・MMC5 PCM は無視（従来どおり）
+  - 対応拡張音源は VRC6 / FDS / N163 / MMC5。VRC7 と Sunsoft 5B は対象外
 - GUI API 概要:
-  - GET `/api/state` → baseDir, files, mcp, player, playback, watcher
+  - GET `/api/state` → baseDir, files, mcp, player, playback, watcher, settings（favorites も含むので CLI 確認時は必要フィールドだけ抜く）
   - GET `/api/nsf?path=...` → NSF ヘッダ情報（path は baseDir 内のみ）
   - POST `/api/play` `{ path, song, loop, seconds }`
-  - POST `/api/control` `{ action: pause|play|restart|stop }`
-  - POST `/api/dir` `{ dir }`
-- 注意: PowerShell で日本語出力がパイプ・Get-Content 経由だと文字化けするが、アプリ動作には無関係（UTF-8 出力）
+  - POST `/api/control` `{ action: pause|play|restart|stop|seek, seconds? }`
+  - POST `/api/dir` `{ dir }`、`POST /api/favorites` `{ path, song, favorite }`、`POST /api/reapply`
+- 参考資材: `nfs2midi/tool_sample/nsfplay`（NSFPlay C++ ソース。APU エミュレーションの挙動確認用）、`nfs2midi/tool_sample/n2m`（nsf2midi.exe Ver0.14 と readme。ノートオン検出は「周波数変化検出」「レベル変化時検出（相対閾値付き）」、ピッチベンド、ベロシティ制御という方針）、`tool_sample/piano-velocity`。ツール自体は実行しておらず、readme とソースの方式を参考にした
+- 注意: PowerShell で日本語出力がパイプ・Get-Content 経由だと文字化けするが、アプリ動作には無関係（UTF-8 出力）。`Invoke-RestMethod /api/state` は favorites が多く出力が巨大になるので必要な項目だけ表示すること

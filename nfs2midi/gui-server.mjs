@@ -10,8 +10,8 @@ import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from '
 import { extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { parseNsf } from '@xromdev/nsf'
 import { parseCliArgs, ROOT_DIR } from './src/lib/args.mjs'
-import { extractNsfNotes, toOpenPianoNotes } from './src/extract.mjs'
-import { detectNsfLoop } from './src/loop-detect.mjs'
+import { extractNsfNotes, toOpenPianoNotes, recalculateStats } from './src/extract.mjs'
+import { detectNsfLoop, buildLoopedNotes, LOOP_REPEATS } from './src/loop-detect.mjs'
 import { connectOpenPiano, DEFAULT_OPENPIANO_DIR } from './src/openpiano-mcp.mjs'
 
 const PUBLIC_DIR = join(ROOT_DIR, 'public')
@@ -28,8 +28,10 @@ const OPENPIANO_DIR = typeof opts.openpiano === 'string' ? resolve(String(opts.o
 const OPENPIANO_URL =
   typeof opts['openpiano-url'] === 'string' ? String(opts['openpiano-url']) : 'http://127.0.0.1:5173/'
 const DEFAULT_SECONDS = opts.seconds != null ? Number(opts.seconds) : 30
-const PROBE_SECONDS = opts.probe != null ? Number(opts.probe) : 120
-const LOOP_MARGIN = 0.05
+// ループ検出に使うプローブ長。--probe 指定時はその長さのみ、未指定時は 120 秒 → 240 秒の順に試す
+// （短い周期は 120 秒で速く、長いループ（周期 100 秒超）は 240 秒で拾う）
+const PROBE_LENGTHS = opts.probe != null ? [Number(opts.probe)] : [120, 240]
+const PROBE_SECONDS = Math.max(...PROBE_LENGTHS)
 const MAX_NOTES = 20000
 
 /** NSF を探すディレクトリ（--dir で変更可能。既定は nfs2midi/nsffile_sample） */
@@ -43,8 +45,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const SETTINGS_FILE = join(ROOT_DIR, 'settings.json')
 /** エクスポート音量の既定値（velocity に掛ける倍率。音割れ対策で 50%） */
 const DEFAULT_VOLUME = 0.5
-/** 音の長さ倍率の既定値（duration に掛ける倍率。95% = わずかに短くして音の区切りを付ける） */
-const DEFAULT_DURATION_SCALE = 0.95
+/** マスター音量の既定値（ベース音量・その他の音量のバランスを保ったまま全体に掛ける倍率） */
+const DEFAULT_MASTER_VOLUME = 1
+/** 音の長さ倍率の既定値（duration に掛ける倍率。65% = 音の区切りを付ける） */
+const DEFAULT_DURATION_SCALE = 0.65
+/** レガートカット対象外にする長さのしきい値の既定値（4分音符 = 1 とした拍。0.75 = 付点八分音符相当） */
+const DEFAULT_LENGTH_THRESHOLD = 0.75
 
 function clampVolume(v, fallback = DEFAULT_VOLUME) {
   const n = Number(v)
@@ -52,10 +58,16 @@ function clampVolume(v, fallback = DEFAULT_VOLUME) {
   return Math.min(1, Math.max(0, n))
 }
 
+function clampLengthThreshold(v, fallback = DEFAULT_LENGTH_THRESHOLD) {
+  const n = Number(v)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(4, Math.max(0.5, Math.round(n * 100) / 100))
+}
+
 function clampDurationScale(v, fallback = DEFAULT_DURATION_SCALE) {
   const n = Number(v)
   if (!Number.isFinite(n)) return fallback
-  return Math.min(3, Math.max(0.1, Math.round(n * 1000) / 1000))
+  return Math.min(2, Math.max(0.1, Math.round(n * 1000) / 1000))
 }
 
 function loadSettings() {
@@ -65,10 +77,14 @@ function loadSettings() {
     const out = {}
     // 旧形式（volume 1 本）は bassVolume / otherVolume の初期値として移行
     if (raw && Number.isFinite(raw.volume)) out.legacyVolume = clampVolume(raw.volume)
+    if (raw && Number.isFinite(raw.masterVolume)) out.masterVolume = clampVolume(raw.masterVolume)
     if (raw && Number.isFinite(raw.bassVolume)) out.bassVolume = clampVolume(raw.bassVolume)
     if (raw && Number.isFinite(raw.otherVolume)) out.otherVolume = clampVolume(raw.otherVolume)
     if (raw && Number.isFinite(raw.durationScale)) {
       out.durationScale = clampDurationScale(raw.durationScale)
+    }
+    if (raw && Number.isFinite(raw.lengthThreshold)) {
+      out.lengthThreshold = clampLengthThreshold(raw.lengthThreshold)
     }
     return out
   } catch {
@@ -79,6 +95,12 @@ function loadSettings() {
 const savedSettings = loadSettings()
 const optVolume =
   opts.volume != null && Number.isFinite(Number(opts.volume)) ? clampVolume(opts.volume) : null
+
+/** マスター音量。`--master-volume` → settings.json → 既定 100% */
+let exportMasterVolume =
+  opts['master-volume'] != null && Number.isFinite(Number(opts['master-volume']))
+    ? clampVolume(opts['master-volume'])
+    : (savedSettings.masterVolume ?? DEFAULT_MASTER_VOLUME)
 
 /** ベース音符のエクスポート音量。`--bass-volume`（旧 `--volume`）→ settings.json → 既定 50% */
 let exportBassVolume =
@@ -92,17 +114,25 @@ let exportOtherVolume =
     ? clampVolume(opts['other-volume'])
     : (savedSettings.otherVolume ?? optVolume ?? savedSettings.legacyVolume ?? DEFAULT_VOLUME)
 
-/** 音の長さ倍率。`--duration-scale` 指定があればそれを優先し、なければ settings.json → 既定 95% */
+/** 音の長さ倍率。`--duration-scale` 指定があればそれを優先し、なければ settings.json → 既定 65% */
 let exportDurationScale =
   opts['duration-scale'] != null && Number.isFinite(Number(opts['duration-scale']))
     ? clampDurationScale(opts['duration-scale'])
     : (savedSettings.durationScale ?? DEFAULT_DURATION_SCALE)
 
+/** レガートカット対象外のしきい値（拍。4分音符 = 1）。`--length-threshold` → settings.json → 既定 0.75 */
+let exportLengthThreshold =
+  opts['length-threshold'] != null && Number.isFinite(Number(opts['length-threshold']))
+    ? clampLengthThreshold(opts['length-threshold'])
+    : (savedSettings.lengthThreshold ?? DEFAULT_LENGTH_THRESHOLD)
+
 function settingsPayload() {
   return {
+    masterVolume: exportMasterVolume,
     bassVolume: exportBassVolume,
     otherVolume: exportOtherVolume,
     durationScale: exportDurationScale,
+    lengthThreshold: exportLengthThreshold,
   }
 }
 
@@ -187,12 +217,17 @@ function stopWatcher() {
   watcher.mode = null
 }
 
-/** ループ再生を維持するウォッチャーを開始する */
-function startWatcher({ title, loop }) {
+/**
+ * ロードした譜面を最後まで弾いたら先頭からリピートするウォッチャーを開始する。
+ * ループ曲はイントロ + ループ本体 × LOOP_REPEATS 周を送信前に連結してあるので、
+ * シークは使わず（seek の 800ms トランジションでつなぎ目が切れるのを避ける）、
+ * 曲末で停止したのを検知したら先頭から再生し直す。
+ */
+function startWatcher({ title }) {
   const token = ++watcher.token
   watcher.active = true
   watcher.seeks = 0
-  watcher.mode = loop ? 'seek' : 'restart-on-end'
+  watcher.mode = 'restart-on-end'
 
   ;(async () => {
     while (token === watcher.token) {
@@ -210,32 +245,16 @@ function startWatcher({ title, loop }) {
       }
       if (state.title !== title) break // 別の曲がロードされた
 
-      if (loop) {
-        if (state.playing && state.position_seconds >= loop.loopEndSeconds - LOOP_MARGIN) {
-          try {
-            const res = await callTool('control_playback', {
-              action: 'seek',
-              seconds: loop.loopStartSeconds,
-            })
-            if (res.ok) watcher.seeks++
-          } catch {
-            // 次のポーリングで再試行
-          }
-          await sleep(100)
-          continue
+      const atEnd = state.position_seconds >= state.duration_seconds - 0.5
+      if (!state.playing && atEnd) {
+        try {
+          const res = await callTool('control_playback', { action: 'restart' })
+          if (res.ok) watcher.seeks++
+        } catch {
+          // 次のポーリングで再試行
         }
-      } else {
-        const atEnd = state.position_seconds >= state.duration_seconds - 0.5
-        if (!state.playing && atEnd) {
-          try {
-            const res = await callTool('control_playback', { action: 'restart' })
-            if (res.ok) watcher.seeks++
-          } catch {
-            // 次のポーリングで再試行
-          }
-          await sleep(500)
-          continue
-        }
+        await sleep(500)
+        continue
       }
       await sleep(50)
     }
@@ -451,10 +470,18 @@ async function collectState() {
   }
 }
 
-/** ベース／その他のエクスポート音量（0..1）を変更して保存する */
+/** マスター音量・ベース／その他のエクスポート音量（0..1）を変更して保存する */
 function handleVolumes(body) {
+  let masterVolume = null
   let bassVolume = null
   let otherVolume = null
+  if (body.masterVolume != null) {
+    const v = Number(body.masterVolume)
+    if (!Number.isFinite(v) || v < 0 || v > 1) {
+      return { ok: false, error: 'マスター音量は 0〜1 の数値で指定してください。' }
+    }
+    masterVolume = Math.round(v * 1000) / 1000
+  }
   if (body.bassVolume != null) {
     const v = Number(body.bassVolume)
     if (!Number.isFinite(v) || v < 0 || v > 1) {
@@ -477,22 +504,34 @@ function handleVolumes(body) {
     }
     bassVolume = otherVolume = Math.round(v * 1000) / 1000
   }
-  if (bassVolume == null && otherVolume == null) {
-    return { ok: false, error: 'bassVolume または otherVolume を指定してください。' }
+  if (masterVolume == null && bassVolume == null && otherVolume == null) {
+    return { ok: false, error: 'masterVolume・bassVolume・otherVolume のいずれかを指定してください。' }
   }
+  if (masterVolume != null) exportMasterVolume = masterVolume
   if (bassVolume != null) exportBassVolume = bassVolume
   if (otherVolume != null) exportOtherVolume = otherVolume
   saveSettings()
   return { ok: true, settings: settingsPayload() }
 }
 
-/** 音の長さ倍率（0.1〜3）を変更して保存する */
+/** 音の長さ倍率（0.1〜2）を変更して保存する */
 function handleDuration(body) {
   const v = Number(body.durationScale ?? body.scale)
-  if (!Number.isFinite(v) || v < 0.1 || v > 3) {
-    return { ok: false, error: '音の長さ倍率は 0.1〜3 の数値で指定してください。' }
+  if (!Number.isFinite(v) || v < 0.1 || v > 2) {
+    return { ok: false, error: '音の長さ倍率は 0.1〜2 の数値で指定してください。' }
   }
   exportDurationScale = clampDurationScale(v)
+  saveSettings()
+  return { ok: true, settings: settingsPayload() }
+}
+
+/** レガートカット対象外のしきい値（0.5〜4 拍。4分音符 = 1）を変更して保存する */
+function handleThreshold(body) {
+  const v = Number(body.lengthThreshold ?? body.threshold)
+  if (!Number.isFinite(v) || v < 0.5 || v > 4) {
+    return { ok: false, error: 'しきい値は 0.5〜4 の数値で指定してください（4分音符 = 1）。' }
+  }
+  exportLengthThreshold = clampLengthThreshold(v)
   saveSettings()
   return { ok: true, settings: settingsPayload() }
 }
@@ -534,30 +573,50 @@ function handleDir(body) {
 }
 
 /** ループ検出＋抽出を行い、OpenPiano に送る譜面を作る */
-function buildScore(file, info, songNo, { loopMode, seconds, bassVolume, otherVolume, durationScale }) {
+function buildScore(
+  file,
+  info,
+  songNo,
+  { loopMode, seconds, masterVolume, bassVolume, otherVolume, durationScale, lengthThreshold },
+) {
   const result = { extracted: null, opNotes: null, loop: null, tempo: null, bass: null }
   if (loopMode) {
-    const probe = detectNsfLoop(file, { song: songNo, seconds: PROBE_SECONDS })
+    const probe = detectNsfLoop(file, { song: songNo, probeLengths: PROBE_LENGTHS })
     if (probe.found) {
       const loopStartFrame = probe.loopStartFrame
       const loopEndFrame = loopStartFrame + probe.periodFrames
-      const endSeconds = Math.min(PROBE_SECONDS, (loopEndFrame + 1) / probe.playHz)
-      const raw = extractNsfNotes(file, { song: probe.song, seconds: endSeconds, writes: probe.writes })
-      const trimmed = raw.notes.filter((n) => n.startFrame < loopEndFrame)
-      const firstFrame = trimmed.length ? trimmed[0].startFrame : 0
+      const endSeconds = Math.min(probe.seconds, (loopEndFrame + 1) / probe.playHz)
+      const raw = extractNsfNotes(file, { song: probe.song, seconds: endSeconds })
+      // 送信前に「イントロ + ループ本体 × LOOP_REPEATS 周」を連結しておく
+      // （OpenPiano 側ではシークなしで、つなぎ目もそのまま弾ける）
+      const looped = buildLoopedNotes(
+        raw.notes,
+        { loopStartFrame, periodFrames: probe.periodFrames },
+        { repeats: LOOP_REPEATS, maxNotes: MAX_NOTES },
+      )
+      const firstFrame = raw.notes.length ? raw.notes[0].startFrame : 0
       result.loop = {
         periodSeconds: probe.periodFrames / probe.playHz,
         loopStartSeconds: Math.max(0, (loopStartFrame - firstFrame) / probe.playHz),
         loopEndSeconds: (loopEndFrame - firstFrame) / probe.playHz,
         matchRate: probe.matchRate,
+        repeats: looped.repeats,
+        introNotes: looped.introCount,
+        loopNotes: looped.loopCount,
       }
-      result.extracted = { ...raw, notes: trimmed }
+      result.extracted = {
+        ...raw,
+        notes: looped.notes,
+        stats: recalculateStats(looped.notes, raw.stats, raw.playHz),
+      }
       result.tempo = raw.tempo
       result.bass = raw.bass
-      result.opNotes = toOpenPianoNotes(trimmed, raw.playHz, {
+      result.opNotes = toOpenPianoNotes(looped.notes, raw.playHz, {
+        masterVolume,
         bassVolume,
         otherVolume,
         durationScale,
+        lengthThreshold,
         beatSeconds: raw.tempo?.beatSeconds,
       })
       return result
@@ -569,9 +628,11 @@ function buildScore(file, info, songNo, { loopMode, seconds, bassVolume, otherVo
   result.tempo = extracted.tempo
   result.bass = extracted.bass
   result.opNotes = toOpenPianoNotes(extracted.notes, extracted.playHz, {
+    masterVolume,
     bassVolume,
     otherVolume,
     durationScale,
+    lengthThreshold,
     beatSeconds: extracted.tempo?.beatSeconds,
   })
   return result
@@ -610,6 +671,17 @@ async function handlePlay(body) {
       : Number(body.seconds ?? DEFAULT_SECONDS)
     if (!Number.isFinite(seconds)) seconds = DEFAULT_SECONDS
     seconds = Math.min(600, Math.max(1, seconds))
+
+    // マスター音量（0..1）。body にあれば設定を更新して使う
+    let masterVolume = exportMasterVolume
+    if (body.masterVolume != null && Number.isFinite(Number(body.masterVolume))) {
+      const v = clampVolume(body.masterVolume)
+      if (v !== exportMasterVolume) {
+        exportMasterVolume = v
+        saveSettings()
+      }
+      masterVolume = v
+    }
 
     // ベース／その他のエクスポート音量（0..1）。body にあれば設定を更新して使う
     let bassVolume = exportBassVolume
@@ -653,12 +725,25 @@ async function handlePlay(body) {
       durationScale = v
     }
 
+    // レガートカット対象外のしきい値（0.5〜4 拍）。body.lengthThreshold があれば設定を更新して使う
+    let lengthThreshold = exportLengthThreshold
+    if (body.lengthThreshold != null && Number.isFinite(Number(body.lengthThreshold))) {
+      const v = clampLengthThreshold(body.lengthThreshold)
+      if (v !== exportLengthThreshold) {
+        exportLengthThreshold = v
+        saveSettings()
+      }
+      lengthThreshold = v
+    }
+
     const built = buildScore(file, info, songNo, {
       loopMode,
       seconds,
+      masterVolume,
       bassVolume,
       otherVolume,
       durationScale,
+      lengthThreshold,
     })
     const opNotes = built.opNotes
     if (!opNotes || !opNotes.length) {
@@ -724,7 +809,7 @@ async function handlePlay(body) {
     playback.error = null
     playback.lastAction = 'play'
 
-    if (loopMode) startWatcher({ title, loop: built.loop })
+    if (loopMode) startWatcher({ title })
 
     return {
       ok: true,
@@ -802,7 +887,7 @@ async function handleControl(body) {
       playback.title &&
       !watcher.active
     ) {
-      startWatcher({ title: playback.title, loop: playback.loop })
+      startWatcher({ title: playback.title })
     }
     return { ok: res.ok !== false, ...res }
   } catch (err) {
@@ -913,6 +998,9 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/duration') {
       return sendJson(res, handleDuration(await readBody(req)))
     }
+    if (req.method === 'POST' && pathname === '/api/threshold') {
+      return sendJson(res, handleThreshold(await readBody(req)))
+    }
     if (req.method === 'GET') {
       return serveStatic(res, pathname)
     }
@@ -932,9 +1020,11 @@ server.listen(GUI_PORT, GUI_HOST, () => {
   console.log(`NSF ディレクトリ     :  ${BASE_DIR}`)
   console.log(`OpenPiano URL        :  ${OPENPIANO_URL}`)
   console.log(`OpenPiano MCP (stdio):  ${OPENPIANO_DIR}`)
+  console.log(`マスター音量         :  ${Math.round(exportMasterVolume * 100)}%`)
   console.log(`ベース音量           :  ${Math.round(exportBassVolume * 100)}%`)
   console.log(`その他の音量         :  ${Math.round(exportOtherVolume * 100)}%`)
   console.log(`音の長さ倍率         :  ${Math.round(exportDurationScale * 100)}%`)
+  console.log(`カット対象外しきい値 :  ${exportLengthThreshold} 拍（4分音符 = 1）`)
   // 起動時に MCP サーバー（と WS ブリッジ 4177）を立ち上げておく
   ensureMcp()
     .then(() => console.log(`MCP サーバー起動済み（モード: ${mcp?.mode}）`))
@@ -967,7 +1057,8 @@ function printHelp() {
   --bass-volume V     ベース音量 0〜1（既定: 0.5 = 50%。settings.json があればそちらを優先）
   --other-volume V    ベース以外の音量 0〜1（既定: 0.5 = 50%。settings.json があればそちらを優先）
   --volume V          旧オプション: ベース・その他の両方に同じ音量を設定
-  --duration-scale V  音の長さ倍率 0.1〜3（既定: 0.95 = 95%。settings.json があればそちらを優先）
+  --duration-scale V  音の長さ倍率 0.1〜2（既定: 0.65 = 65%。settings.json があればそちらを優先）
+  --length-threshold V  レガートカット対象外のしきい値 0.5〜4 拍（4分音符 = 1。既定: 0.75 = 付点八分音符相当）
   --seconds S         ループ OFF 時に抽出する長さ（秒。既定: 30）
   --probe S           ループ検出に使うエミュレーション長（秒。既定: 120）
   -h, --help          このヘルプを表示

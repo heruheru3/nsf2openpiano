@@ -44,7 +44,7 @@ for (let i = 0; i < notes.length; i++) {
   const active = notes.filter((n) => n.startFrame <= t && n.endFrame > t).length
   if (active > maxPolyphony) maxPolyphony = active
 }
-console.log(`\n最大同時発音数（3ch 合計）: ${maxPolyphony}`)
+console.log(`\n最大同時発音数（全チャンネル合計）: ${maxPolyphony}`)
 
 if (opts.json) {
   const outPath = resolve(String(opts.json))

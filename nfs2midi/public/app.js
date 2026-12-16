@@ -14,16 +14,46 @@ const ui = {
   busy: false,
   playing: false,
   seeking: false,
+  masterVolume: 1,
+  masterVolumeDragging: false,
   bassVolume: 0.5,
   bassVolumeDragging: false,
   otherVolume: 0.5,
   otherVolumeDragging: false,
-  durationScale: 0.95,
+  durationScale: 0.65,
   durationDragging: false,
+  lengthThreshold: 0.75,
+  thresholdDragging: false,
   lastPlayKey: null,
   lastPlayAt: 0,
   defaults: { seconds: 30, probeSeconds: 120 },
   openpianoUrl: 'http://127.0.0.1:5173/',
+}
+
+// レガートカット対象外のしきい値の候補（4分音符 = 1 とした拍。八分 0.5〜全 4）
+const THRESHOLDS = [0.5, 0.75, 1, 1.5, 2, 3, 4]
+const THRESHOLD_NAMES = ['八分音符', '付点八分音符', '4分音符', '付点4分音符', '2分音符', '付点2分音符', '全音符']
+
+function thresholdIndex(value) {
+  let best = 0
+  let bestDiff = Infinity
+  THRESHOLDS.forEach((v, i) => {
+    const d = Math.abs(v - value)
+    if (d < bestDiff) {
+      bestDiff = d
+      best = i
+    }
+  })
+  return best
+}
+
+function renderThresholdControl(value) {
+  const i = thresholdIndex(Number(value))
+  ui.lengthThreshold = THRESHOLDS[i]
+  const slider = $('threshold-slider')
+  if (Number(slider.value) !== i) slider.value = String(i)
+  $('threshold-value').textContent = `${THRESHOLDS[i]}拍`
+  slider.title = `${THRESHOLDS[i]}拍（${THRESHOLD_NAMES[i]}）以上はレガートカットしません`
 }
 
 function fmtBytes(n) {
@@ -428,6 +458,7 @@ async function playSelected() {
       bassVolume: ui.bassVolume,
       otherVolume: ui.otherVolume,
       durationScale: ui.durationScale,
+      lengthThreshold: ui.lengthThreshold,
     }),
   })
 
@@ -445,7 +476,8 @@ async function playSelected() {
     msg += `\nテンポ: ${res.tempo.bpm} BPM / ベース: ${bassLabel}`
   }
   if (res.loop) {
-    msg += `\nループ検出: 周期 ${res.loop.periodSeconds.toFixed(2)}s（イントロ ${res.loop.loopStartSeconds.toFixed(2)}s）`
+    const reps = res.loop.repeats ?? 1
+    msg += `\nループ検出: 周期 ${res.loop.periodSeconds.toFixed(2)}s（イントロ ${res.loop.loopStartSeconds.toFixed(2)}s）を ${reps} 周連結`
   } else if (res.loopFallback) {
     msg += '\nループ未検出のため、曲末で先頭から繰り返します。'
   }
@@ -470,18 +502,41 @@ async function setVolumes(patch) {
     showMessage(res.error || '音量を設定できませんでした。', true)
     return
   }
+  ui.masterVolume = res.settings.masterVolume
   ui.bassVolume = res.settings.bassVolume
   ui.otherVolume = res.settings.otherVolume
+  const masterPct = Math.round(ui.masterVolume * 100)
   const bassPct = Math.round(ui.bassVolume * 100)
   const otherPct = Math.round(ui.otherVolume * 100)
+  $('master-volume-slider').value = String(masterPct)
+  $('master-volume-value').textContent = `${masterPct}%`
   $('bass-volume-slider').value = String(bassPct)
   $('bass-volume-value').textContent = `${bassPct}%`
   $('other-volume-slider').value = String(otherPct)
   $('other-volume-value').textContent = `${otherPct}%`
-  await reapplySettings(`音量を設定しました（ベース ${bassPct}% / その他 ${otherPct}%）。`)
+  await reapplySettings(
+    `音量を設定しました（マスター ${masterPct}% / ベース ${bassPct}% / その他 ${otherPct}%）。`,
+  )
 }
 
 /** 設定変更を再生中の曲へ即時適用する（同じ曲を新しい設定で送り直して現在位置から再開） */
+async function setThreshold(value) {
+  const res = await api('/api/threshold', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ lengthThreshold: value }),
+  })
+  if (!res.ok) {
+    showMessage(res.error || 'しきい値を設定できませんでした。', true)
+    return
+  }
+  renderThresholdControl(res.settings.lengthThreshold)
+  const i = thresholdIndex(ui.lengthThreshold)
+  await reapplySettings(
+    `しきい値を ${THRESHOLDS[i]}拍（${THRESHOLD_NAMES[i]}）に設定しました。`,
+  )
+}
+
 async function reapplySettings(prefixMessage) {
   let r
   try {
@@ -576,7 +631,8 @@ function renderStatus(data) {
 
   let loopText = '—'
   if (pb.loop) {
-    loopText = `周期 ${pb.loop.periodSeconds.toFixed(2)}s（イントロ ${pb.loop.loopStartSeconds.toFixed(2)}s）・${w.active ? `ループ ${w.seeks} 回` : '終了'}`
+    const reps = pb.loop.repeats ?? 1
+    loopText = `周期 ${pb.loop.periodSeconds.toFixed(2)}s（イントロ ${pb.loop.loopStartSeconds.toFixed(2)}s）・${reps} 周連結・${w.active ? `リピート ${w.seeks} 回` : '終了'}`
   } else if (w.active) {
     loopText = `曲末リピート・${w.seeks} 回`
   } else if (pb.loopFallback) {
@@ -661,8 +717,17 @@ async function applyState(data) {
   const favSig = favSignature(favList)
   if (favSig !== ui.favSig) applyFavorites(favList)
 
-  // ベース音量・その他の音量スライダーの同期（ドラッグ中は上書きしない）
+  // マスター音量・ベース音量・その他の音量スライダーの同期（ドラッグ中は上書きしない）
   const settings = data.settings || {}
+  const serverMaster =
+    Number.isFinite(settings.masterVolume) ? settings.masterVolume : ui.masterVolume
+  ui.masterVolume = serverMaster
+  if (!ui.masterVolumeDragging) {
+    const pct = Math.round(serverMaster * 100)
+    const slider = $('master-volume-slider')
+    if (Number(slider.value) !== pct) slider.value = String(pct)
+    $('master-volume-value').textContent = `${pct}%`
+  }
   const serverBass =
     Number.isFinite(settings.bassVolume) ? settings.bassVolume : ui.bassVolume
   const serverOther =
@@ -694,6 +759,12 @@ async function applyState(data) {
     if (Number(slider.value) !== pct) slider.value = String(pct)
     $('duration-value').textContent = `${pct}%`
   }
+
+  // しきい値スライダーの同期（ドラッグ中は上書きしない）
+  const serverThreshold = Number.isFinite(settings.lengthThreshold)
+    ? settings.lengthThreshold
+    : ui.lengthThreshold
+  if (!ui.thresholdDragging) renderThresholdControl(serverThreshold)
 
   renderStatus(data)
 }
@@ -744,6 +815,20 @@ function bindEvents() {
     await control('seek', seconds)
   })
 
+  // マスター音量スライダー
+  const masterSlider = $('master-volume-slider')
+  masterSlider.addEventListener('input', () => {
+    ui.masterVolumeDragging = true
+    const pct = Number(masterSlider.value)
+    ui.masterVolume = pct / 100
+    $('master-volume-value').textContent = `${pct}%`
+  })
+  masterSlider.addEventListener('change', () => {
+    const pct = Number(masterSlider.value)
+    ui.masterVolumeDragging = false
+    setVolumes({ masterVolume: pct / 100 })
+  })
+
   // ベース音量スライダー
   const bassSlider = $('bass-volume-slider')
   bassSlider.addEventListener('input', () => {
@@ -784,6 +869,20 @@ function bindEvents() {
     const pct = Number(durationSlider.value)
     ui.durationDragging = false
     setDurationScale(pct / 100)
+  })
+
+  // レガートカット対象外のしきい値スライダー
+  const thresholdSlider = $('threshold-slider')
+  thresholdSlider.addEventListener('input', () => {
+    ui.thresholdDragging = true
+    const i = Number(thresholdSlider.value)
+    ui.lengthThreshold = THRESHOLDS[i]
+    $('threshold-value').textContent = `${THRESHOLDS[i]}拍`
+  })
+  thresholdSlider.addEventListener('change', () => {
+    ui.thresholdDragging = false
+    const i = Number(thresholdSlider.value)
+    setThreshold(THRESHOLDS[i])
   })
 }
 
