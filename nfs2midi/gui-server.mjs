@@ -63,7 +63,10 @@ function loadSettings() {
     if (!existsSync(SETTINGS_FILE)) return {}
     const raw = JSON.parse(readFileSync(SETTINGS_FILE, 'utf8'))
     const out = {}
-    if (raw && Number.isFinite(raw.volume)) out.volume = clampVolume(raw.volume)
+    // 旧形式（volume 1 本）は bassVolume / otherVolume の初期値として移行
+    if (raw && Number.isFinite(raw.volume)) out.legacyVolume = clampVolume(raw.volume)
+    if (raw && Number.isFinite(raw.bassVolume)) out.bassVolume = clampVolume(raw.bassVolume)
+    if (raw && Number.isFinite(raw.otherVolume)) out.otherVolume = clampVolume(raw.otherVolume)
     if (raw && Number.isFinite(raw.durationScale)) {
       out.durationScale = clampDurationScale(raw.durationScale)
     }
@@ -74,12 +77,20 @@ function loadSettings() {
 }
 
 const savedSettings = loadSettings()
+const optVolume =
+  opts.volume != null && Number.isFinite(Number(opts.volume)) ? clampVolume(opts.volume) : null
 
-/** エクスポート音量（0..1）。`--volume` 指定があればそれを優先し、なければ settings.json → 既定 50% */
-let exportVolume =
-  opts.volume != null && Number.isFinite(Number(opts.volume))
-    ? clampVolume(opts.volume)
-    : (savedSettings.volume ?? DEFAULT_VOLUME)
+/** ベース音符のエクスポート音量。`--bass-volume`（旧 `--volume`）→ settings.json → 既定 50% */
+let exportBassVolume =
+  opts['bass-volume'] != null && Number.isFinite(Number(opts['bass-volume']))
+    ? clampVolume(opts['bass-volume'])
+    : (savedSettings.bassVolume ?? optVolume ?? savedSettings.legacyVolume ?? DEFAULT_VOLUME)
+
+/** ベース以外の音符のエクスポート音量。`--other-volume`（旧 `--volume`）→ settings.json → 既定 50% */
+let exportOtherVolume =
+  opts['other-volume'] != null && Number.isFinite(Number(opts['other-volume']))
+    ? clampVolume(opts['other-volume'])
+    : (savedSettings.otherVolume ?? optVolume ?? savedSettings.legacyVolume ?? DEFAULT_VOLUME)
 
 /** 音の長さ倍率。`--duration-scale` 指定があればそれを優先し、なければ settings.json → 既定 95% */
 let exportDurationScale =
@@ -87,12 +98,17 @@ let exportDurationScale =
     ? clampDurationScale(opts['duration-scale'])
     : (savedSettings.durationScale ?? DEFAULT_DURATION_SCALE)
 
+function settingsPayload() {
+  return {
+    bassVolume: exportBassVolume,
+    otherVolume: exportOtherVolume,
+    durationScale: exportDurationScale,
+  }
+}
+
 function saveSettings() {
   try {
-    writeFileSync(
-      SETTINGS_FILE,
-      JSON.stringify({ volume: exportVolume, durationScale: exportDurationScale }, null, 2),
-    )
+    writeFileSync(SETTINGS_FILE, JSON.stringify(settingsPayload(), null, 2))
   } catch (err) {
     console.error('設定の保存に失敗しました:', err instanceof Error ? err.message : err)
   }
@@ -156,6 +172,8 @@ const playback = {
   loop: null,
   loopMode: false,
   loopFallback: false,
+  tempo: null,
+  bass: null,
   seconds: null,
   sending: false,
   error: null,
@@ -420,29 +438,52 @@ async function collectState() {
       song: playback.song,
       loop: playback.loop,
       loopFallback: playback.loopFallback,
+      tempo: playback.tempo,
+      bass: playback.bass,
       sending: playback.sending,
       error: playback.error,
       lastAction: playback.lastAction,
     },
     watcher: { active: watcher.active, seeks: watcher.seeks, mode: watcher.mode },
     openpianoUrl: OPENPIANO_URL,
-    settings: { volume: exportVolume, durationScale: exportDurationScale },
+    settings: settingsPayload(),
     defaults: { seconds: DEFAULT_SECONDS, probeSeconds: PROBE_SECONDS },
   }
 }
 
-/** エクスポート音量（0..1）を変更して保存する */
-function handleVolume(body) {
-  const v = Number(body.volume)
-  if (!Number.isFinite(v) || v < 0 || v > 1) {
-    return { ok: false, error: '音量は 0〜1 の数値で指定してください。' }
+/** ベース／その他のエクスポート音量（0..1）を変更して保存する */
+function handleVolumes(body) {
+  let bassVolume = null
+  let otherVolume = null
+  if (body.bassVolume != null) {
+    const v = Number(body.bassVolume)
+    if (!Number.isFinite(v) || v < 0 || v > 1) {
+      return { ok: false, error: 'ベース音量は 0〜1 の数値で指定してください。' }
+    }
+    bassVolume = Math.round(v * 1000) / 1000
   }
-  exportVolume = Math.round(v * 1000) / 1000
+  if (body.otherVolume != null) {
+    const v = Number(body.otherVolume)
+    if (!Number.isFinite(v) || v < 0 || v > 1) {
+      return { ok: false, error: 'その他の音量は 0〜1 の数値で指定してください。' }
+    }
+    otherVolume = Math.round(v * 1000) / 1000
+  }
+  if (body.volume != null) {
+    // 旧 API 互換: 全体音量としてベース・その他の両方に設定
+    const v = Number(body.volume)
+    if (!Number.isFinite(v) || v < 0 || v > 1) {
+      return { ok: false, error: '音量は 0〜1 の数値で指定してください。' }
+    }
+    bassVolume = otherVolume = Math.round(v * 1000) / 1000
+  }
+  if (bassVolume == null && otherVolume == null) {
+    return { ok: false, error: 'bassVolume または otherVolume を指定してください。' }
+  }
+  if (bassVolume != null) exportBassVolume = bassVolume
+  if (otherVolume != null) exportOtherVolume = otherVolume
   saveSettings()
-  return {
-    ok: true,
-    settings: { volume: exportVolume, durationScale: exportDurationScale },
-  }
+  return { ok: true, settings: settingsPayload() }
 }
 
 /** 音の長さ倍率（0.1〜3）を変更して保存する */
@@ -453,10 +494,7 @@ function handleDuration(body) {
   }
   exportDurationScale = clampDurationScale(v)
   saveSettings()
-  return {
-    ok: true,
-    settings: { volume: exportVolume, durationScale: exportDurationScale },
-  }
+  return { ok: true, settings: settingsPayload() }
 }
 
 function handleNsfInfo(query) {
@@ -496,8 +534,8 @@ function handleDir(body) {
 }
 
 /** ループ検出＋抽出を行い、OpenPiano に送る譜面を作る */
-function buildScore(file, info, songNo, { loopMode, seconds, volume, durationScale }) {
-  const result = { extracted: null, opNotes: null, loop: null }
+function buildScore(file, info, songNo, { loopMode, seconds, bassVolume, otherVolume, durationScale }) {
+  const result = { extracted: null, opNotes: null, loop: null, tempo: null, bass: null }
   if (loopMode) {
     const probe = detectNsfLoop(file, { song: songNo, seconds: PROBE_SECONDS })
     if (probe.found) {
@@ -514,24 +552,47 @@ function buildScore(file, info, songNo, { loopMode, seconds, volume, durationSca
         matchRate: probe.matchRate,
       }
       result.extracted = { ...raw, notes: trimmed }
-      result.opNotes = toOpenPianoNotes(trimmed, raw.playHz, { volume, durationScale })
+      result.tempo = raw.tempo
+      result.bass = raw.bass
+      result.opNotes = toOpenPianoNotes(trimmed, raw.playHz, {
+        bassVolume,
+        otherVolume,
+        durationScale,
+        beatSeconds: raw.tempo?.beatSeconds,
+      })
       return result
     }
   }
   // ループなし、または検出できなかった場合: 指定秒数をそのまま抽出
   const extracted = extractNsfNotes(file, { song: songNo, seconds })
   result.extracted = extracted
-  result.opNotes = toOpenPianoNotes(extracted.notes, extracted.playHz, { volume, durationScale })
+  result.tempo = extracted.tempo
+  result.bass = extracted.bass
+  result.opNotes = toOpenPianoNotes(extracted.notes, extracted.playHz, {
+    bassVolume,
+    otherVolume,
+    durationScale,
+    beatSeconds: extracted.tempo?.beatSeconds,
+  })
   return result
 }
 
 async function handlePlay(body) {
   if (playback.sending) return { ok: false, error: '別の曲を送信中です。少し待ってください。' }
+  // reapply: 設定変更を再生中の曲へ即時適用する（同じ曲を現在の設定で送り直す）
+  const reapply = body.reapply === true
   let abs
-  try {
-    abs = resolveNsfFile(body.path)
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  if (reapply) {
+    if (!playback.nsf || playback.song == null) {
+      return { ok: false, error: '再適用できる曲がありません。' }
+    }
+    abs = playback.nsf
+  } else {
+    try {
+      abs = resolveNsfFile(body.path)
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
   }
 
   stopWatcher()
@@ -539,24 +600,46 @@ async function handlePlay(body) {
   playback.error = null
   try {
     const { file, info } = readNsfInfo(abs)
-    const songNo = Number(body.song ?? info.startSong)
+    const songNo = reapply ? playback.song : Number(body.song ?? info.startSong)
     if (!Number.isInteger(songNo) || songNo < 1 || songNo > 255) {
       throw new Error('曲番号が不正です。')
     }
-    const loopMode = body.loop !== false
-    let seconds = Number(body.seconds ?? DEFAULT_SECONDS)
+    const loopMode = reapply ? playback.loopMode : body.loop !== false
+    let seconds = reapply
+      ? (playback.seconds ?? DEFAULT_SECONDS)
+      : Number(body.seconds ?? DEFAULT_SECONDS)
     if (!Number.isFinite(seconds)) seconds = DEFAULT_SECONDS
     seconds = Math.min(600, Math.max(1, seconds))
 
-    // エクスポート音量（0..1）。body.volume があれば設定を更新して使う
-    let volume = exportVolume
-    if (body.volume != null && Number.isFinite(Number(body.volume))) {
-      const v = clampVolume(body.volume)
-      if (v !== exportVolume) {
-        exportVolume = v
+    // ベース／その他のエクスポート音量（0..1）。body にあれば設定を更新して使う
+    let bassVolume = exportBassVolume
+    let otherVolume = exportOtherVolume
+    if (body.bassVolume != null && Number.isFinite(Number(body.bassVolume))) {
+      const v = clampVolume(body.bassVolume)
+      if (v !== exportBassVolume) {
+        exportBassVolume = v
         saveSettings()
       }
-      volume = v
+      bassVolume = v
+    }
+    if (body.otherVolume != null && Number.isFinite(Number(body.otherVolume))) {
+      const v = clampVolume(body.otherVolume)
+      if (v !== exportOtherVolume) {
+        exportOtherVolume = v
+        saveSettings()
+      }
+      otherVolume = v
+    }
+    if (body.volume != null && Number.isFinite(Number(body.volume))) {
+      // 旧 API 互換: 全体音量として両方に適用
+      const v = clampVolume(body.volume)
+      if (v !== exportBassVolume || v !== exportOtherVolume) {
+        exportBassVolume = v
+        exportOtherVolume = v
+        saveSettings()
+      }
+      bassVolume = v
+      otherVolume = v
     }
 
     // 音の長さ倍率（0.1〜3）。body.durationScale があれば設定を更新して使う
@@ -570,7 +653,13 @@ async function handlePlay(body) {
       durationScale = v
     }
 
-    const built = buildScore(file, info, songNo, { loopMode, seconds, volume, durationScale })
+    const built = buildScore(file, info, songNo, {
+      loopMode,
+      seconds,
+      bassVolume,
+      otherVolume,
+      durationScale,
+    })
     const opNotes = built.opNotes
     if (!opNotes || !opNotes.length) {
       throw new Error('この曲には矩形波1・矩形波2・三角波の音符がありません（効果音トラックの可能性があります）。')
@@ -595,8 +684,25 @@ async function handlePlay(body) {
     }
 
     const title = `${info.title} - Song ${songNo}`
-    const res = await callTool('play_music', { title, notes: opNotes, autoplay: true }, 30000)
+    const res = await callTool(
+      'play_music',
+      { title, notes: opNotes, autoplay: !reapply },
+      30000,
+    )
     if (!res.ok) throw new Error(res.error ?? 'play_music に失敗しました。')
+
+    // 再適用時は、ロード後に元の位置へシークし、再生中だったら再開する
+    let resumed = false
+    if (reapply) {
+      const pos = Math.max(0, Number(body.position) || 0)
+      if (pos > 0.02) {
+        await callTool('control_playback', { action: 'seek', seconds: pos }, 5000)
+      }
+      if (body.wasPlaying) {
+        const playRes = await callTool('control_playback', { action: 'play' }, 8000)
+        resumed = playRes.ok !== false
+      }
+    }
 
     playback.title = title
     playback.nsf = abs
@@ -604,6 +710,16 @@ async function handlePlay(body) {
     playback.loop = built.loop
     playback.loopMode = loopMode
     playback.loopFallback = loopMode && !built.loop
+    playback.tempo = built.tempo
+    playback.bass = built.bass
+      ? {
+          channel: built.bass.channel,
+          label: built.bass.label,
+          lowRatio: built.bass.lowRatio,
+          notes: built.bass.notes,
+          totalNotes: built.extracted?.notes?.length ?? null,
+        }
+      : null
     playback.seconds = built.loop ? null : seconds
     playback.error = null
     playback.lastAction = 'play'
@@ -615,11 +731,14 @@ async function handlePlay(body) {
       title,
       notes: res.notes,
       durationSeconds: res.duration_seconds,
-      playing: res.playing,
+      playing: reapply ? resumed : res.playing,
+      reapplied: reapply,
       loop: built.loop,
       loopFallback: loopMode && !built.loop,
+      tempo: built.tempo,
+      bass: playback.bass,
       warnings: Array.isArray(res.warnings) ? res.warnings : [],
-      sound: res.sound ?? null,
+      sound: reapply ? null : (res.sound ?? null),
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
@@ -630,6 +749,27 @@ async function handlePlay(body) {
   }
 }
 
+/** 設定変更を再生中の曲へ即時適用する（同じ曲を新しい設定で送り直し、現在位置から再開） */
+async function handleReapply() {
+  if (playback.sending) return { ok: false, error: '別の曲を送信中です。少し待ってください。' }
+  if (!playback.nsf || playback.song == null || !playback.title) {
+    return { ok: true, skipped: true, reason: '再生中の曲がありません。' }
+  }
+  let st
+  try {
+    st = await callTool('get_player_state', {}, 3000)
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+  if (!st || st.connected === false) {
+    return { ok: true, skipped: true, reason: 'OpenPiano のブラウザタブが接続されていません。' }
+  }
+  if (st.title !== playback.title) {
+    return { ok: true, skipped: true, reason: '別の曲がロードされています。' }
+  }
+  return handlePlay({ reapply: true, position: st.position_seconds, wasPlaying: !!st.playing })
+}
+
 async function handleControl(body) {
   const action = String(body.action ?? '')
   if (!['pause', 'play', 'restart', 'stop', 'seek'].includes(action)) {
@@ -638,7 +778,9 @@ async function handleControl(body) {
   try {
     if (action === 'stop') {
       stopWatcher()
-      const res = await callTool('control_playback', { action: 'pause' }, 4000)
+      await callTool('control_playback', { action: 'pause' }, 4000)
+      // 停止したら先頭へ戻す（pause の後に seek しないと再生が続いてしまう）
+      const res = await callTool('control_playback', { action: 'seek', seconds: 0 }, 5000)
       playback.lastAction = 'stop'
       return { ok: res.ok !== false, ...res }
     }
@@ -748,6 +890,10 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/play') {
       return sendJson(res, await handlePlay(await readBody(req)))
     }
+    if (req.method === 'POST' && pathname === '/api/reapply') {
+      await readBody(req)
+      return sendJson(res, await handleReapply())
+    }
     if (req.method === 'POST' && pathname === '/api/control') {
       return sendJson(res, await handleControl(await readBody(req)))
     }
@@ -757,8 +903,12 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/favorites') {
       return sendJson(res, handleFavorite(await readBody(req)))
     }
+    if (req.method === 'POST' && pathname === '/api/volumes') {
+      return sendJson(res, handleVolumes(await readBody(req)))
+    }
     if (req.method === 'POST' && pathname === '/api/volume') {
-      return sendJson(res, handleVolume(await readBody(req)))
+      // 旧 API 互換（{ volume } で両方に設定）
+      return sendJson(res, handleVolumes(await readBody(req)))
     }
     if (req.method === 'POST' && pathname === '/api/duration') {
       return sendJson(res, handleDuration(await readBody(req)))
@@ -782,7 +932,8 @@ server.listen(GUI_PORT, GUI_HOST, () => {
   console.log(`NSF ディレクトリ     :  ${BASE_DIR}`)
   console.log(`OpenPiano URL        :  ${OPENPIANO_URL}`)
   console.log(`OpenPiano MCP (stdio):  ${OPENPIANO_DIR}`)
-  console.log(`エクスポート音量     :  ${Math.round(exportVolume * 100)}%`)
+  console.log(`ベース音量           :  ${Math.round(exportBassVolume * 100)}%`)
+  console.log(`その他の音量         :  ${Math.round(exportOtherVolume * 100)}%`)
   console.log(`音の長さ倍率         :  ${Math.round(exportDurationScale * 100)}%`)
   // 起動時に MCP サーバー（と WS ブリッジ 4177）を立ち上げておく
   ensureMcp()
@@ -813,7 +964,9 @@ function printHelp() {
   --port N            GUI サーバーのポート（既定: 5180）
   --openpiano DIR     OpenPiano リポジトリのパス（既定: ${DEFAULT_OPENPIANO_DIR}）
   --openpiano-url U   「OpenPiano を開く」の URL（既定: http://127.0.0.1:5173/）
-  --volume V          エクスポート音量 0〜1（既定: 0.5 = 50%。settings.json があればそちらを優先）
+  --bass-volume V     ベース音量 0〜1（既定: 0.5 = 50%。settings.json があればそちらを優先）
+  --other-volume V    ベース以外の音量 0〜1（既定: 0.5 = 50%。settings.json があればそちらを優先）
+  --volume V          旧オプション: ベース・その他の両方に同じ音量を設定
   --duration-scale V  音の長さ倍率 0.1〜3（既定: 0.95 = 95%。settings.json があればそちらを優先）
   --seconds S         ループ OFF 時に抽出する長さ（秒。既定: 30）
   --probe S           ループ検出に使うエミュレーション長（秒。既定: 120）

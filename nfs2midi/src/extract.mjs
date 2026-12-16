@@ -267,12 +267,135 @@ export function extractNsfNotes(file, options = {}) {
   // 時系列順に整列
   notes.sort((a, b) => a.startFrame - b.startFrame)
 
+  // ベースパート（低音域担当チャンネル）を判定し、各音符に bass フラグを付ける
+  const bass = detectBassPart(notes)
+  // テンポ（4分音符の長さ）を推定
+  const tempo = estimateTempo(notes, playHz)
+
   const stats = buildStats(notes, playHz, dropped, {
     totalWrites: writesInRange,
     frames: maxFrame,
   })
 
-  return { info, song, seconds, playHz, notes, stats }
+  return { info, song, seconds, playHz, notes, stats, bass, tempo }
+}
+
+// ---------------------------------------------------------------------------
+// ベースパートの判定
+// ---------------------------------------------------------------------------
+/** ベースとみなす上限の MIDI ノート番号（G3 = 55） */
+export const BASS_MAX_MIDI = 55
+/** ベース判定に必要な低音域の割合 */
+const BASS_MIN_LOW_RATIO = 0.15
+
+/**
+ * ベースパートを特定し、notes の各要素に bass（boolean）を付ける。
+ *   - 各チャンネルの G3（MIDI 55）以下の音符の割合を比べる
+ *   - 最も割合が高いチャンネルをベースとする。同率なら三角波を優先
+ *   - 最大割合が 15% 未満ならベースなし
+ */
+export function detectBassPart(notes) {
+  const perChannel = {}
+  for (const ch of CHANNELS) {
+    const list = notes.filter((n) => n.ch === ch.id)
+    if (!list.length) continue
+    const low = list.filter((n) => n.midi <= BASS_MAX_MIDI).length
+    perChannel[ch.id] = {
+      channel: ch.id,
+      label: ch.label,
+      notes: list.length,
+      lowNotes: low,
+      lowRatio: low / list.length,
+    }
+  }
+
+  let best = null
+  for (const ch of CHANNELS) {
+    const s = perChannel[ch.id]
+    if (!s) continue
+    if (
+      !best ||
+      s.lowRatio > best.lowRatio + 1e-9 ||
+      (Math.abs(s.lowRatio - best.lowRatio) <= 1e-9 && ch.id === 'triangle')
+    ) {
+      best = s
+    }
+  }
+
+  const chosen = best && best.lowRatio >= BASS_MIN_LOW_RATIO ? best : null
+  for (const n of notes) {
+    n.bass = !!chosen && n.ch === chosen.channel
+  }
+  return {
+    channel: chosen ? chosen.channel : null,
+    label: chosen ? chosen.label : null,
+    lowRatio: best ? Math.round(best.lowRatio * 100) / 100 : 0,
+    lowNotes: chosen ? chosen.lowNotes : 0,
+    notes: chosen ? chosen.notes : 0,
+    perChannel,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// テンポ推定
+// ---------------------------------------------------------------------------
+/** 開始時刻の列 starts が Q フレーム後にどれだけ繰り返すか（±1.2 フレーム許容） */
+function beatStrength(starts, Q) {
+  let hit = 0
+  let total = 0
+  let j = 0
+  for (const t of starts) {
+    const target = t + Q
+    if (t + Q > starts[starts.length - 1] + 2) break
+    total++
+    while (j < starts.length && starts[j] < target - 1.2) j++
+    if (j < starts.length && starts[j] <= target + 1.2) hit++
+  }
+  return total ? hit / total : 0
+}
+
+/**
+ * 音符の開始時刻からテンポ（4分音符の長さ = BPM）を推定する。
+ *   - 4分音符 Q フレームを 19〜55.5（BPM 約 65〜190）で走査し、
+ *     16分音符グリッド（Q/4）への当てはまり具合と、拍の自己相関（Q 後の開始一致率）を合算する
+ *   - 70〜150 BPM を中心とする事前分布で、2倍・半分テンポの曖昧さを抑える
+ */
+export function estimateTempo(notes, playHz) {
+  const starts = [...new Set(notes.map((n) => n.startFrame))].sort((a, b) => a - b)
+  if (starts.length < 8) {
+    return { bpm: null, beatSeconds: null, quarterFrames: null, confidence: 0 }
+  }
+
+  let best = null
+  for (let Q = 19; Q <= 55.5001; Q += 0.1) {
+    const g = Q / 4
+    let fit = 0
+    for (let oi = 0; oi < 8; oi++) {
+      const off = (g * oi) / 8
+      let s = 0
+      for (const t of starts) {
+        const m = (((t - off) % g) + g) % g
+        const r = Math.min(m, g - m)
+        s += Math.exp(-((r / 1.2) ** 2))
+      }
+      s /= starts.length
+      if (s > fit) fit = s
+    }
+    const beat = beatStrength(starts, Q)
+    const bpmRaw = (60 * playHz) / Q
+    let prior = 1
+    if (bpmRaw < 70) prior = Math.max(0.35, 1 - (70 - bpmRaw) / 45)
+    if (bpmRaw > 150) prior = Math.max(0.35, 1 - (bpmRaw - 150) / 45)
+    const score = fit * (0.55 + 0.45 * beat) * prior
+    if (!best || score > best.score) best = { Q, bpmRaw, fit, beat, score }
+  }
+
+  return {
+    bpm: Math.round(best.bpmRaw * 10) / 10,
+    beatSeconds: Math.round((best.Q / playHz) * 10000) / 10000,
+    quarterFrames: Math.round(best.Q * 10) / 10,
+    confidence: Math.round(best.score * 100) / 100,
+  }
 }
 
 function buildStats(notes, playHz, dropped, extra = {}) {
@@ -303,20 +426,33 @@ function buildStats(notes, playHz, dropped, extra = {}) {
 /**
  * OpenPiano の play_music(notes) に渡せる形へ変換する。
  * 先頭音符の開始時刻を 0 秒に正規化する。
- *   options.volume        … velocity に掛ける倍率（0..1。音割れ対策のエクスポート音量）
+ *   options.bassVolume    … ベース音符（n.bass）の velocity に掛ける倍率（0..1）
+ *   options.otherVolume   … ベース以外の velocity に掛ける倍率（0..1）
+ *   options.volume        … 旧来の一括倍率（bassVolume / otherVolume 未指定時の既定）
  *   options.durationScale … duration に掛ける倍率（例: 0.95 = 抽出時の長さの 95%）
+ *   options.beatSeconds   … 4分音符の秒数。指定時、2分音符以上（4分音符2個分以上）の
+ *                           長い音には durationScale を掛けない（レガートカット対象外）
  */
 export function toOpenPianoNotes(notes, playHz, options = {}) {
   if (!notes.length) return []
-  const volume = Number.isFinite(options.volume) ? Math.min(1, Math.max(0, options.volume)) : 1
+  const clamp01 = (v) => Math.min(1, Math.max(0, v))
+  const fallbackVolume = Number.isFinite(options.volume) ? clamp01(options.volume) : 1
+  const bassVolume = Number.isFinite(options.bassVolume) ? clamp01(options.bassVolume) : fallbackVolume
+  const otherVolume = Number.isFinite(options.otherVolume) ? clamp01(options.otherVolume) : fallbackVolume
   const lengthScale = Number.isFinite(options.durationScale)
     ? Math.min(3, Math.max(0.1, options.durationScale))
     : 1
+  const beatSeconds =
+    Number.isFinite(options.beatSeconds) && options.beatSeconds > 0 ? options.beatSeconds : 0
   const offset = notes[0].startFrame
   // 下限は 1 フレーム（以前は秒の 1 を下限にしていたため 1 秒未満の音が 1 秒に伸びていた）
   const minDuration = Math.round((1 / playHz) * 10000) / 10000
   return notes.map((n) => {
-    const seconds = ((n.endFrame - n.startFrame) / playHz) * lengthScale
+    const rawSeconds = (n.endFrame - n.startFrame) / playHz
+    // 2分音符相当（4分音符 2 個分）以上か。1 フレームの丸め誤差を許容する
+    const isLong = beatSeconds > 0 && rawSeconds + 1 / playHz >= 2 * beatSeconds
+    const seconds = rawSeconds * (isLong ? 1 : lengthScale)
+    const volume = n.bass ? bassVolume : otherVolume
     return {
       pitch: n.midi,
       time: Math.round(((n.startFrame - offset) / playHz) * 10000) / 10000,

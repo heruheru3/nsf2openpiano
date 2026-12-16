@@ -43,9 +43,14 @@ const song = opts.song != null ? Number(opts.song) : undefined
 const seconds = opts.seconds != null ? Number(opts.seconds) : 30
 const loopMode = Boolean(opts.loop)
 const probeSeconds = opts.probe != null ? Number(opts.probe) : 120
-// エクスポート音量（velocity に掛ける倍率）。既定は 50%（音割れ対策）
-const rawVolume = opts.volume != null ? Number(opts.volume) : 0.5
-const volume = Number.isFinite(rawVolume) ? Math.min(1, Math.max(0, rawVolume)) : 0.5
+// エクスポート音量（velocity に掛ける倍率）。既定はベース・その他とも 50%（音割れ対策）
+const clamp01 = (v, fallback = 0.5) =>
+  Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : fallback
+const legacyVolume = opts.volume != null ? clamp01(Number(opts.volume)) : null
+const bassVolume =
+  opts['bass-volume'] != null ? clamp01(Number(opts['bass-volume'])) : (legacyVolume ?? 0.5)
+const otherVolume =
+  opts['other-volume'] != null ? clamp01(Number(opts['other-volume'])) : (legacyVolume ?? 0.5)
 // 音の長さ倍率（duration に掛ける倍率）。既定は 95%
 const rawDurationScale = opts['duration-scale'] != null ? Number(opts['duration-scale']) : 0.95
 const durationScale = Number.isFinite(rawDurationScale)
@@ -91,11 +96,21 @@ if (loopMode) {
       matchRate: probe.matchRate,
     }
     extracted = { ...raw, notes: trimmed }
-    opNotes = toOpenPianoNotes(trimmed, raw.playHz, { volume, durationScale })
+    opNotes = toOpenPianoNotes(trimmed, raw.playHz, {
+      bassVolume,
+      otherVolume,
+      durationScale,
+      beatSeconds: raw.tempo?.beatSeconds,
+    })
   } else {
     console.log('ループを検出できませんでした。先頭から曲末まで再生し、終わったら最初から繰り返します。')
     extracted = extractNsfNotes(file, { song, seconds })
-    opNotes = toOpenPianoNotes(extracted.notes, extracted.playHz, { volume, durationScale })
+    opNotes = toOpenPianoNotes(extracted.notes, extracted.playHz, {
+      bassVolume,
+      otherVolume,
+      durationScale,
+      beatSeconds: extracted.tempo?.beatSeconds,
+    })
   }
 } else {
   try {
@@ -104,14 +119,25 @@ if (loopMode) {
     console.error('NSF の抽出に失敗しました:', err instanceof Error ? err.message : err)
     process.exit(1)
   }
-  opNotes = toOpenPianoNotes(extracted.notes, extracted.playHz, { volume, durationScale })
+  opNotes = toOpenPianoNotes(extracted.notes, extracted.playHz, {
+    bassVolume,
+    otherVolume,
+    durationScale,
+    beatSeconds: extracted.tempo?.beatSeconds,
+  })
 }
 
 const { info, playHz, stats } = extracted
 
 console.log(`NSF: ${nsfPath}`)
 console.log(`曲: ${info.title} / ${info.artist} / song ${extracted.song}（全 ${info.songs} 曲）`)
-console.log(`エクスポート音量: ${Math.round(volume * 100)}%  /  音の長さ倍率: ${Math.round(durationScale * 100)}%`)
+console.log(
+  `テンポ: ${extracted.tempo?.bpm != null ? `${extracted.tempo.bpm} BPM（4分音符 ${extracted.tempo.beatSeconds}s）` : '不明'}` +
+    ` / ベース: ${extracted.bass?.channel ? `${extracted.bass.label}（G3 以下の音 ${Math.round((extracted.bass.lowRatio ?? 0) * 100)}%）` : 'なし'}`,
+)
+console.log(
+  `音量: ベース ${Math.round(bassVolume * 100)}% / その他 ${Math.round(otherVolume * 100)}%  /  音の長さ倍率: ${Math.round(durationScale * 100)}%（2分音符以上は対象外）`,
+)
 if (loop) {
   console.log(
     `ループ: 周期 ${loop.periodSeconds.toFixed(3)}s / イントロ ${loop.loopStartSeconds.toFixed(3)}s` +
@@ -366,8 +392,10 @@ function printHelp() {
 オプション:
   --song N         曲番号（1 始まり。既定: NSF ヘッダの開始曲）
   --seconds S      抽出する長さ（秒。既定: 30。--loop 時は未使用）
-  --volume V       エクスポート音量 0〜1（velocity に掛ける倍率。既定: 0.5 = 50%）
-  --duration-scale V  音の長さ倍率 0.1〜3（duration に掛ける倍率。既定: 0.95 = 95%）
+  --bass-volume V  ベース音量 0〜1（velocity に掛ける倍率。既定: 0.5 = 50%）
+  --other-volume V ベース以外の音量 0〜1（velocity に掛ける倍率。既定: 0.5 = 50%）
+  --volume V       旧オプション: ベース・その他の両方に同じ音量を設定
+  --duration-scale V  音の長さ倍率 0.1〜3（duration に掛ける倍率。既定: 0.95 = 95%。2分音符以上の音は対象外）
   --loop           NSF のループを自動検出して流しっぱなし再生（MCP 接続を維持）
   --probe S        --loop のループ検出に使うエミュレーション長（秒。既定: 120）
   --title T        OpenPiano に表示するタイトル（既定: "<NSFタイトル> - Song N"）

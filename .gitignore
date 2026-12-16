@@ -4,6 +4,9 @@ openpiano/
 # NSF サンプル集は含めない
 nfs2midi/nsffile_sample/
 
+# サードパーティ製ツールのサンプル（実行ファイルを含む）は含めない
+nfs2midi/tool_sample/
+
 # 依存関係・ローカル設定・出力
 nfs2midi/node_modules/
 nfs2midi/favorites.json

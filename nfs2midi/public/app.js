@@ -12,9 +12,12 @@ const ui = {
   favSig: '',
   tab: 'all',
   busy: false,
+  playing: false,
   seeking: false,
-  volume: 0.5,
-  volumeDragging: false,
+  bassVolume: 0.5,
+  bassVolumeDragging: false,
+  otherVolume: 0.5,
+  otherVolumeDragging: false,
   durationScale: 0.95,
   durationDragging: false,
   lastPlayKey: null,
@@ -372,9 +375,38 @@ async function changeDir() {
 // ---------------------------------------------------------------------------
 function updatePlayButton() {
   const btn = $('play-button')
-  const canPlay = !ui.busy && !!ui.selectedPath && ui.selectedSong != null
-  btn.disabled = !canPlay
-  btn.textContent = ui.busy ? '送信中...' : '▶ 再生'
+  if (ui.busy) {
+    btn.disabled = true
+    btn.textContent = '送信中...'
+    return
+  }
+  // 再生中は「一時停止」、停止中は「再生」に切り替わる 1 つのボタン
+  btn.textContent = ui.playing ? '⏸ 一時停止' : '▶ 再生'
+  btn.disabled = !(ui.playing || (!!ui.selectedPath && ui.selectedSong != null))
+}
+
+/** 再生ボタン: 再生中なら一時停止、停止中なら再開または選択中の曲を再生する */
+async function togglePlayback() {
+  if (ui.busy) return
+  const s = await fetchState()
+  if (s) await applyState(s)
+  const player = s && s.player
+  if (player && player.playing) {
+    await control('pause')
+    return
+  }
+  const selectedTitle =
+    ui.nsf && ui.selectedSong != null ? `${ui.nsf.title} - Song ${ui.selectedSong}` : null
+  if (selectedTitle && player && player.title === selectedTitle) {
+    // 同じ曲がロード済み: 曲末まで再生済みなら先頭から、それ以外はその位置から再開
+    const atEnd =
+      player.duration_seconds > 0 &&
+      player.position_seconds >= player.duration_seconds - 0.05
+    if (atEnd) await control('restart')
+    else await control('play')
+  } else {
+    await playSelected()
+  }
 }
 
 async function playSelected() {
@@ -393,7 +425,8 @@ async function playSelected() {
       song: ui.selectedSong,
       loop,
       seconds,
-      volume: ui.volume,
+      bassVolume: ui.bassVolume,
+      otherVolume: ui.otherVolume,
       durationScale: ui.durationScale,
     }),
   })
@@ -407,6 +440,10 @@ async function playSelected() {
   }
 
   let msg = `再生開始: 「${res.title}」 ${res.notes} 音 / ${res.durationSeconds} 秒`
+  if (res.tempo && Number.isFinite(res.tempo.bpm)) {
+    const bassLabel = res.bass && res.bass.channel ? res.bass.label : 'なし'
+    msg += `\nテンポ: ${res.tempo.bpm} BPM / ベース: ${bassLabel}`
+  }
   if (res.loop) {
     msg += `\nループ検出: 周期 ${res.loop.periodSeconds.toFixed(2)}s（イントロ ${res.loop.loopStartSeconds.toFixed(2)}s）`
   } else if (res.loopFallback) {
@@ -423,24 +460,50 @@ async function playSelected() {
   if (s) await applyState(s)
 }
 
-async function setVolume(volume) {
-  const res = await api('/api/volume', {
+async function setVolumes(patch) {
+  const res = await api('/api/volumes', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ volume }),
+    body: JSON.stringify(patch),
   })
   if (!res.ok) {
     showMessage(res.error || '音量を設定できませんでした。', true)
     return
   }
-  ui.volume = res.settings.volume
-  const pct = Math.round(ui.volume * 100)
-  $('volume-slider').value = String(pct)
-  $('volume-value').textContent = `${pct}%`
-  showMessage(
-    `エクスポート音量を ${pct}% に設定しました（次に再生する曲から反映されます）。`,
-    false,
-  )
+  ui.bassVolume = res.settings.bassVolume
+  ui.otherVolume = res.settings.otherVolume
+  const bassPct = Math.round(ui.bassVolume * 100)
+  const otherPct = Math.round(ui.otherVolume * 100)
+  $('bass-volume-slider').value = String(bassPct)
+  $('bass-volume-value').textContent = `${bassPct}%`
+  $('other-volume-slider').value = String(otherPct)
+  $('other-volume-value').textContent = `${otherPct}%`
+  await reapplySettings(`音量を設定しました（ベース ${bassPct}% / その他 ${otherPct}%）。`)
+}
+
+/** 設定変更を再生中の曲へ即時適用する（同じ曲を新しい設定で送り直して現在位置から再開） */
+async function reapplySettings(prefixMessage) {
+  let r
+  try {
+    r = await api('/api/reapply', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    })
+  } catch (err) {
+    r = { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+  if (r && r.ok && r.reapplied) {
+    showMessage(`${prefixMessage} 再生中の曲に適用しました。`, false)
+    const s = await fetchState()
+    if (s) await applyState(s)
+  } else if (r && r.ok && r.skipped) {
+    showMessage(`${prefixMessage} ${r.reason ?? ''} 次に再生する曲から反映されます。`, false)
+  } else if (r && r.ok === false) {
+    showMessage(`${prefixMessage} ただし再生中の曲への適用に失敗しました: ${r.error}`, true)
+  } else {
+    showMessage(`${prefixMessage} 次に再生する曲から反映されます。`, false)
+  }
 }
 
 async function setDurationScale(durationScale) {
@@ -457,10 +520,7 @@ async function setDurationScale(durationScale) {
   const pct = Math.round(ui.durationScale * 100)
   $('duration-slider').value = String(pct)
   $('duration-value').textContent = `${pct}%`
-  showMessage(
-    `音の長さ倍率を ${pct}% に設定しました（次に再生する曲から反映されます）。`,
-    false,
-  )
+  await reapplySettings(`音の長さ倍率を ${pct}% に設定しました。`)
 }
 
 async function control(action, seconds) {
@@ -477,9 +537,9 @@ async function control(action, seconds) {
   }
   const labels = {
     pause: '一時停止しました。',
-    play: '再開しました。',
+    play: '再生しました。',
     restart: '先頭から再生します。',
-    stop: '停止しました。',
+    stop: '停止しました（先頭へ戻りました）。',
   }
   showMessage(action === 'seek' ? `シークしました: ${fmtTime(seconds)}` : labels[action] || '操作しました。', false)
   const s = await fetchState()
@@ -525,6 +585,24 @@ function renderStatus(data) {
   $('st-loop').textContent = loopText
   $('st-loop').title = loopText
 
+  // テンポ・ベース
+  if (pb.tempo && Number.isFinite(pb.tempo.bpm)) {
+    const tempoText = `${pb.tempo.bpm} BPM（4分音符 ${pb.tempo.beatSeconds.toFixed(2)}s）`
+    $('st-tempo').textContent = tempoText
+    $('st-tempo').title = tempoText
+  } else {
+    $('st-tempo').textContent = '—'
+    $('st-tempo').title = ''
+  }
+  let bassText = '—'
+  if (pb.title) {
+    bassText = pb.bass && pb.bass.channel
+      ? `${pb.bass.label}（G3 以下の音 ${Math.round((pb.bass.lowRatio ?? 0) * 100)}%）`
+      : 'なし（低音域のパートなし）'
+  }
+  $('st-bass').textContent = bassText
+  $('st-bass').title = bassText
+
   // シークバー
   const seekBar = $('seek-bar')
   if (player && player.duration_seconds > 0) {
@@ -543,10 +621,9 @@ function renderStatus(data) {
   }
 
   const hasScore = !!(player && player.title)
-  $('pause-button').disabled = !hasScore || !player.playing
-  $('resume-button').disabled = !hasScore || (player && player.playing)
-  $('restart-button').disabled = !hasScore
+  ui.playing = !!(player && player.playing)
   $('stop-button').disabled = !hasScore
+  updatePlayButton()
 
   document.title = player && player.playing && hasScore ? `▶ ${player.title} · NSF → OpenPiano` : 'NSF → OpenPiano'
 }
@@ -584,15 +661,25 @@ async function applyState(data) {
   const favSig = favSignature(favList)
   if (favSig !== ui.favSig) applyFavorites(favList)
 
-  // エクスポート音量スライダーの同期（ドラッグ中は上書きしない）
-  const serverVolume =
-    data.settings && Number.isFinite(data.settings.volume) ? data.settings.volume : ui.volume
-  ui.volume = serverVolume
-  if (!ui.volumeDragging) {
-    const pct = Math.round(serverVolume * 100)
-    const slider = $('volume-slider')
+  // ベース音量・その他の音量スライダーの同期（ドラッグ中は上書きしない）
+  const settings = data.settings || {}
+  const serverBass =
+    Number.isFinite(settings.bassVolume) ? settings.bassVolume : ui.bassVolume
+  const serverOther =
+    Number.isFinite(settings.otherVolume) ? settings.otherVolume : ui.otherVolume
+  ui.bassVolume = serverBass
+  ui.otherVolume = serverOther
+  if (!ui.bassVolumeDragging) {
+    const pct = Math.round(serverBass * 100)
+    const slider = $('bass-volume-slider')
     if (Number(slider.value) !== pct) slider.value = String(pct)
-    $('volume-value').textContent = `${pct}%`
+    $('bass-volume-value').textContent = `${pct}%`
+  }
+  if (!ui.otherVolumeDragging) {
+    const pct = Math.round(serverOther * 100)
+    const slider = $('other-volume-slider')
+    if (Number(slider.value) !== pct) slider.value = String(pct)
+    $('other-volume-value').textContent = `${pct}%`
   }
 
   // 音の長さ倍率スライダーの同期（ドラッグ中は上書きしない）
@@ -619,10 +706,7 @@ function bindEvents() {
   $('dir-input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') changeDir()
   })
-  $('play-button').addEventListener('click', playSelected)
-  $('pause-button').addEventListener('click', () => control('pause'))
-  $('resume-button').addEventListener('click', () => control('play'))
-  $('restart-button').addEventListener('click', () => control('restart'))
+  $('play-button').addEventListener('click', togglePlayback)
   $('stop-button').addEventListener('click', () => control('stop'))
 
   // 曲リストのタブ切り替え（すべての曲 / お気に入り）
@@ -660,18 +744,32 @@ function bindEvents() {
     await control('seek', seconds)
   })
 
-  // エクスポート音量スライダー
-  const volumeSlider = $('volume-slider')
-  volumeSlider.addEventListener('input', () => {
-    ui.volumeDragging = true
-    const pct = Number(volumeSlider.value)
-    ui.volume = pct / 100
-    $('volume-value').textContent = `${pct}%`
+  // ベース音量スライダー
+  const bassSlider = $('bass-volume-slider')
+  bassSlider.addEventListener('input', () => {
+    ui.bassVolumeDragging = true
+    const pct = Number(bassSlider.value)
+    ui.bassVolume = pct / 100
+    $('bass-volume-value').textContent = `${pct}%`
   })
-  volumeSlider.addEventListener('change', () => {
-    const pct = Number(volumeSlider.value)
-    ui.volumeDragging = false
-    setVolume(pct / 100)
+  bassSlider.addEventListener('change', () => {
+    const pct = Number(bassSlider.value)
+    ui.bassVolumeDragging = false
+    setVolumes({ bassVolume: pct / 100 })
+  })
+
+  // その他の音量スライダー
+  const otherSlider = $('other-volume-slider')
+  otherSlider.addEventListener('input', () => {
+    ui.otherVolumeDragging = true
+    const pct = Number(otherSlider.value)
+    ui.otherVolume = pct / 100
+    $('other-volume-value').textContent = `${pct}%`
+  })
+  otherSlider.addEventListener('change', () => {
+    const pct = Number(otherSlider.value)
+    ui.otherVolumeDragging = false
+    setVolumes({ otherVolume: pct / 100 })
   })
 
   // 音の長さ倍率スライダー
