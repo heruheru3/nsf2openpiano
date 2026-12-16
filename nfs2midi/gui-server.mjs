@@ -23,7 +23,7 @@ import { detectNsfLoop, buildLoopedNotes, LOOP_REPEATS } from './src/loop-detect
 import { connectOpenPiano, DEFAULT_OPENPIANO_DIR } from './src/openpiano-mcp.mjs'
 
 const PUBLIC_DIR = join(ROOT_DIR, 'public')
-const opts = parseCliArgs(process.argv.slice(2), ['help', 'no-remove-delay'])
+const opts = parseCliArgs(process.argv.slice(2), ['help', 'no-remove-delay', 'no-fade-out'])
 
 if (opts.help) {
   printHelp()
@@ -64,6 +64,16 @@ const DEFAULT_PIANO_EXPRESSION = true
 const DEFAULT_SUSTAIN_PEDAL = true
 /** 矩形波 2ch のディレイ（エコー）音符を自動除去するかどうかの既定値 */
 const DEFAULT_REMOVE_DELAY = true
+/** 曲の切り替え・停止時にフェードアウトするかどうかと、その長さ（ms）の既定値 */
+const DEFAULT_FADE_OUT = true
+const DEFAULT_FADE_OUT_MS = 300
+const MAX_FADE_OUT_MS = 2000
+
+function clampFadeOutMs(v, fallback = DEFAULT_FADE_OUT_MS) {
+  const n = Number(v)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(MAX_FADE_OUT_MS, Math.max(0, Math.round(n)))
+}
 
 function clampVolume(v, fallback = DEFAULT_VOLUME) {
   const n = Number(v)
@@ -104,6 +114,8 @@ function loadSettings() {
     if (raw && typeof raw.sustainPedal === 'boolean') out.sustainPedal = raw.sustainPedal
     if (raw && PEDAL_STYLES.includes(raw.pedalStyle)) out.pedalStyle = raw.pedalStyle
     if (raw && typeof raw.removeDelay === 'boolean') out.removeDelay = raw.removeDelay
+    if (raw && typeof raw.fadeOut === 'boolean') out.fadeOut = raw.fadeOut
+    if (raw && Number.isFinite(raw.fadeOutMs)) out.fadeOutMs = clampFadeOutMs(raw.fadeOutMs)
     return out
   } catch {
     return {}
@@ -152,6 +164,12 @@ let exportPedalStyle = savedSettings.pedalStyle ?? DEFAULT_PEDAL_STYLE
 /** ディレイ（エコー）音符の自動除去。`--no-remove-delay` → settings.json → 既定 有効 */
 let exportRemoveDelay =
   opts['no-remove-delay'] === true ? false : (savedSettings.removeDelay ?? DEFAULT_REMOVE_DELAY)
+/** 曲の切り替え・停止時のフェードアウト。`--no-fade-out` / `--fade-out-ms` → settings.json → 既定 有効 / 300ms */
+let exportFadeOut = opts['no-fade-out'] === true ? false : (savedSettings.fadeOut ?? DEFAULT_FADE_OUT)
+let exportFadeOutMs =
+  opts['fade-out-ms'] != null && Number.isFinite(Number(opts['fade-out-ms']))
+    ? clampFadeOutMs(opts['fade-out-ms'])
+    : (savedSettings.fadeOutMs ?? DEFAULT_FADE_OUT_MS)
 
 function settingsPayload() {
   return {
@@ -165,6 +183,8 @@ function settingsPayload() {
     sustainPedal: exportSustainPedal,
     pedalStyle: exportPedalStyle,
     removeDelay: exportRemoveDelay,
+    fadeOut: exportFadeOut,
+    fadeOutMs: exportFadeOutMs,
   }
 }
 
@@ -225,6 +245,75 @@ async function callTool(name, input = {}, timeoutMs = 5000) {
 }
 
 // ---------------------------------------------------------------------------
+// フェードアウト（曲の切り替え・停止時）
+// ---------------------------------------------------------------------------
+/** フェードアウトのステップ数 */
+const FADE_OUT_STEPS = 8
+/** フェードの世代トークン（新しいフェードが始まったら古いループを止める） */
+let fadeOutToken = 0
+
+/**
+ * OpenPiano の出力音量を現在値から 0 まで段階的に下げる。
+ * MCP の configure_player({ volume }) で OpenPiano 側の出力 GainNode を直接操作する
+ * （instrument.setVolume は setTargetAtTime の時定数 9ms なので、細かく設定すると滑らかに消える）。
+ * @returns {Promise<number|null>} 元の音量（復帰用）。フェードアウトしなかった場合は null
+ */
+async function fadeOutPlayerVolume() {
+  if (!exportFadeOut) return null
+  let volume = null
+  try {
+    const st = await callTool('get_player_state', {}, 1500)
+    if (st && st.ok !== false && Number.isFinite(st.volume)) {
+      volume = Math.min(1, Math.max(0, st.volume))
+    }
+  } catch {
+    return null
+  }
+  if (volume == null || volume <= 0) return null
+  const token = ++fadeOutToken
+  const duration = exportFadeOutMs
+  // 0ms なら即座に 0 にする
+  if (duration <= 0) {
+    try {
+      await callTool('configure_player', { volume: 0 }, 1500)
+    } catch {
+      // 失敗しても曲の切り替え・停止は続行する
+    }
+    return volume
+  }
+  const interval = duration / FADE_OUT_STEPS
+  const startAt = Date.now()
+  for (let i = 1; i <= FADE_OUT_STEPS; i++) {
+    const wait = startAt + i * interval - Date.now()
+    if (wait > 0) await sleep(wait)
+    if (token !== fadeOutToken) return volume // 新しいフェード・復帰に任せる
+    const t = i / FADE_OUT_STEPS
+    // 二乗カーブで自然に消す（最後のステップは 0）
+    const target = i === FADE_OUT_STEPS ? 0 : volume * (1 - t) * (1 - t)
+    try {
+      await callTool('configure_player', { volume: Math.round(target * 1000) / 1000 }, 1500)
+    } catch {
+      // 1 ステップ失敗しても続行（最後に 0 を目指す）
+    }
+  }
+  return volume
+}
+
+/** フェードアウト前の音量に戻す（進行中のフェードがあれば止める） */
+async function restorePlayerVolume(volume) {
+  if (volume == null) return
+  ++fadeOutToken
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await callTool('configure_player', { volume: Math.round(volume * 1000) / 1000 }, 1500)
+      return
+    } catch {
+      // 1 回だけ再試行する（音量 0 のままにならないように）
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 再生状態・ループウォッチャー
 // ---------------------------------------------------------------------------
 const playback = {
@@ -244,6 +333,9 @@ const playback = {
   lastAction: null,
 }
 const watcher = { active: false, token: 0, seeks: 0, mode: null }
+/** 直近に取得できたプレイヤー状態（送信中で MCP を呼べないときに使う） */
+let lastPlayer = null
+let lastPlayerTabs = 1
 
 function stopWatcher() {
   watcher.token++
@@ -515,32 +607,46 @@ async function collectState() {
   let connected = false
   let tabs = 0
   let error = mcpLastError
-  try {
-    const st = await callTool('get_player_state', {}, 1500)
-    if (st && st.connected === false) {
-      connected = false
-      tabs = 0
-    } else if (st && st.ok !== false) {
-      connected = true
-      tabs = st.connected_tabs ?? 1
-      player = {
-        title: st.title,
-        composer: st.composer,
-        notes: st.notes,
-        duration_seconds: st.duration_seconds,
-        position_seconds: st.position_seconds,
-        playing: st.playing,
-        camera: st.camera,
-        speed: st.speed,
-        volume: st.volume,
-        hands: st.hands,
-        cinema: st.cinema,
+  if (playback.sending) {
+    // 送信中（play_music の応答待ち）は MCP に get_player_state を投げない。
+    // MCP サーバーはリクエストを直列に処理するため、送信中の割り込みはタイムアウト → dropMcp() を招き、
+    // 進行中の play_music を壊す（大きな曲で「No OpenPiano browser tab is connected」になる）。
+    // 前回取得したプレイヤー状態を返す。
+    connected = !!mcp
+    tabs = connected ? lastPlayerTabs : 0
+    player = lastPlayer
+  } else {
+    try {
+      const st = await callTool('get_player_state', {}, 1500)
+      if (st && st.connected === false) {
+        connected = false
+        tabs = 0
+        lastPlayer = null
+        lastPlayerTabs = 0
+      } else if (st && st.ok !== false) {
+        connected = true
+        tabs = st.connected_tabs ?? 1
+        player = {
+          title: st.title,
+          composer: st.composer,
+          notes: st.notes,
+          duration_seconds: st.duration_seconds,
+          position_seconds: st.position_seconds,
+          playing: st.playing,
+          camera: st.camera,
+          speed: st.speed,
+          volume: st.volume,
+          hands: st.hands,
+          cinema: st.cinema,
+        }
+        lastPlayer = player
+        lastPlayerTabs = tabs
+        error = null
       }
-      error = null
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err)
+      if (mcpLastError) error = mcpLastError
     }
-  } catch (err) {
-    error = err instanceof Error ? err.message : String(err)
-    if (mcpLastError) error = mcpLastError
   }
 
   const files = scanDir(BASE_DIR)
@@ -692,6 +798,28 @@ function handleExpression(body) {
       }
     }
     exportPedalStyle = v
+  }
+  saveSettings()
+  return { ok: true, settings: settingsPayload() }
+}
+
+/** 曲の切り替え・停止時のフェードアウト設定を変更して保存する（次の切り替え・停止から反映） */
+function handleFade(body) {
+  if (body.fadeOut == null && body.fadeOutMs == null) {
+    return { ok: false, error: 'fadeOut または fadeOutMs を指定してください。' }
+  }
+  if (body.fadeOut != null) {
+    if (typeof body.fadeOut !== 'boolean') {
+      return { ok: false, error: 'fadeOut は true または false で指定してください。' }
+    }
+    exportFadeOut = body.fadeOut
+  }
+  if (body.fadeOutMs != null) {
+    const v = Number(body.fadeOutMs)
+    if (!Number.isFinite(v) || v < 0 || v > MAX_FADE_OUT_MS) {
+      return { ok: false, error: `fadeOutMs は 0〜${MAX_FADE_OUT_MS} の数値で指定してください。` }
+    }
+    exportFadeOutMs = clampFadeOutMs(v)
   }
   saveSettings()
   return { ok: true, settings: settingsPayload() }
@@ -1098,7 +1226,15 @@ async function handlePlay(body) {
     const playInput = { title, notes: opNotes, autoplay: !reapply }
     // サスティンペダル（piano-velocity が生成した区間）は OpenPiano の pedals として渡す
     if (built.pedals.length) playInput.pedals = built.pedals
-    const res = await callTool('play_music', playInput, 30000)
+    // 曲の切り替え時は、前の曲の音量をフェードアウトしてから新しい譜面を送る（再適用時は除く）
+    const fadedVolume = reapply ? null : await fadeOutPlayerVolume()
+    let res
+    try {
+      res = await callTool('play_music', playInput, 30000)
+    } finally {
+      // 成功・失敗にかかわらず OpenPiano の音量を元に戻す
+      await restorePlayerVolume(fadedVolume)
+    }
     if (!res.ok) throw new Error(res.error ?? 'play_music に失敗しました。')
 
     // 再適用時は、ロード後に元の位置へシークし、再生中だったら再開する
@@ -1221,11 +1357,17 @@ async function handleControl(body) {
   try {
     if (action === 'stop') {
       stopWatcher()
-      await callTool('control_playback', { action: 'pause' }, 4000)
-      // 停止したら先頭へ戻す（pause の後に seek しないと再生が続いてしまう）
-      const res = await callTool('control_playback', { action: 'seek', seconds: 0 }, 5000)
-      playback.lastAction = 'stop'
-      return { ok: res.ok !== false, ...res }
+      // 停止時は音量をフェードアウトしてから一時停止し、音量を元に戻す（次回の再生に備える）
+      const fadedVolume = await fadeOutPlayerVolume()
+      try {
+        await callTool('control_playback', { action: 'pause' }, 4000)
+        // 停止したら先頭へ戻す（pause の後に seek しないと再生が続いてしまう）
+        const res = await callTool('control_playback', { action: 'seek', seconds: 0 }, 5000)
+        playback.lastAction = 'stop'
+        return { ok: res.ok !== false, ...res }
+      } finally {
+        await restorePlayerVolume(fadedVolume)
+      }
     }
     if (action === 'seek') {
       const seconds = Number(body.seconds)
@@ -1369,6 +1511,9 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/delay') {
       return sendJson(res, handleDelay(await readBody(req)))
     }
+    if (req.method === 'POST' && pathname === '/api/fade') {
+      return sendJson(res, handleFade(await readBody(req)))
+    }
     if (req.method === 'GET') {
       return serveStatic(res, pathname)
     }
@@ -1397,6 +1542,7 @@ server.listen(GUI_PORT, GUI_HOST, () => {
     `ピアノ表現           :  ${exportPianoExpression ? `有効（強弱 ${exportPianoDynamic} / ペダル ${exportSustainPedal ? exportPedalStyle : 'なし'}）` : '無効'}`,
   )
   console.log(`ディレイ除去         :  ${exportRemoveDelay ? '有効（矩形波2chの遅延重複を除去）' : '無効'}`)
+  console.log(`フェードアウト       :  ${exportFadeOut ? `有効（曲の切り替え・停止時に ${exportFadeOutMs}ms）` : '無効'}`)
   // 起動時に MCP サーバー（と WS ブリッジ 4177）を立ち上げておく
   ensureMcp()
     .then(() => console.log(`MCP サーバー起動済み（モード: ${mcp?.mode}）`))
@@ -1435,6 +1581,8 @@ function printHelp() {
   --seconds S         ループ OFF 時に抽出する長さ（秒。既定: 30）
   --probe S           ループ検出に使うエミュレーション長（秒。既定: 120）
   --no-remove-delay   矩形波2chのディレイ（同じ旋律を遅らせて重ねるエコー）音符を除去しない（既定: 除去する）
+  --no-fade-out       曲の切り替え・停止時のフェードアウトを行わない（既定: 有効）
+  --fade-out-ms N     フェードアウトの長さ（ms、0〜2000。既定: 300。settings.json があればそちらを優先）
   -h, --help          このヘルプを表示
 `)
 }

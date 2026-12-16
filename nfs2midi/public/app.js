@@ -42,6 +42,8 @@ const ui = {
   sustainPedal: true,
   pedalStyle: 'classical',
   removeDelay: true,
+  fadeOut: true,
+  fadeOutMs: 300,
   lastPlayKey: null,
   lastPlayAt: 0,
   defaults: { seconds: 30, probeSeconds: 120 },
@@ -907,6 +909,41 @@ function applyExpressionControls() {
   }
 }
 
+/** 曲の切り替え・停止時のフェードアウトのコントロール表示を ui の状態に合わせる */
+function applyFadeControls() {
+  const on = !!ui.fadeOut
+  $('fade-out-check').checked = on
+  const input = $('fade-out-ms-input')
+  if (document.activeElement !== input) input.value = String(ui.fadeOutMs)
+  input.disabled = !on
+  const label = input.closest('label')
+  if (label) {
+    label.classList.toggle('disabled', !on)
+    label.title = on ? '' : 'フェードアウトが無効のため変更できません'
+  }
+}
+
+/** 曲の切り替え・停止時のフェードアウト設定を変更して保存する（次の切り替え・停止から反映） */
+async function setFadeOut(patch) {
+  const res = await api('/api/fade', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(patch),
+  })
+  if (!res.ok) {
+    showMessage(res.error || 'フェードアウトの設定を保存できませんでした。', true)
+    applyFadeControls()
+    return
+  }
+  ui.fadeOut = res.settings.fadeOut
+  ui.fadeOutMs = res.settings.fadeOutMs
+  applyFadeControls()
+  showMessage(
+    `フェードアウトを${ui.fadeOut ? `有効（${ui.fadeOutMs}ms）` : '無効'}に設定しました（次の曲の切り替え・停止から反映）。`,
+    false,
+  )
+}
+
 /** ディレイ（遅延重複）除去チェックの表示を ui の状態に合わせる */
 function applyDelayControls() {
   $('remove-delay-check').checked = !!ui.removeDelay
@@ -1229,6 +1266,11 @@ async function applyState(data) {
   if (typeof settings.removeDelay === 'boolean') ui.removeDelay = settings.removeDelay
   applyDelayControls()
 
+  // フェードアウトの同期
+  if (typeof settings.fadeOut === 'boolean') ui.fadeOut = settings.fadeOut
+  if (Number.isFinite(settings.fadeOutMs)) ui.fadeOutMs = settings.fadeOutMs
+  applyFadeControls()
+
   renderStatus(data)
 }
 
@@ -1290,6 +1332,15 @@ function bindEvents() {
   // ディレイ（遅延重複）除去
   $('remove-delay-check').addEventListener('change', (e) => {
     setRemoveDelay(e.target.checked)
+  })
+
+  // フェードアウト（曲の切り替え・停止時）
+  $('fade-out-check').addEventListener('change', (e) => {
+    setFadeOut({ fadeOut: e.target.checked })
+  })
+  $('fade-out-ms-input').addEventListener('change', (e) => {
+    const v = Number(e.target.value)
+    setFadeOut({ fadeOutMs: Number.isFinite(v) ? v : ui.fadeOutMs })
   })
 
   // 曲リスト: シングルクリックで選択＋再生（イベント委譲）。星ボタンはお気に入りのトグル
