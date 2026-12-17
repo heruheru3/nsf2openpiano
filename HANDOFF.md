@@ -270,8 +270,125 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
     - 注意: フェードアウト有効で再生中の 1943 → Ys II 曲1（14,480 音）の切り替えを 2 回試したところ、`play_music` の時点で「No OpenPiano browser tab is connected to the MCP bridge」になった（同じ切り替えをフェードアウト無効で試すと成功、3.7 秒）。フェードアウトの連続 `configure_player` と大きな譜面送信の組み合わせが原因の可能性があるが未調査。再現時は元の曲が再生されたままになる
   - ユーザーは動作確認済み（「もう出来てる。さっさと次行くぞ。厳密に作る必要はない」）
   - README 更新（フェードアウトの説明、オプション表、制限・注意点）
+- **今回の変更: 画面右上の設定ボタン＋設定ダイアログ（OpenPiano を開く URL・MCP 接続設定）**
+  - 背景: ユーザー質問「ローカルに立てずとも https://openpiano.net/ を開いた状態のブラウザでの演奏の接続は可能？」→ 調査結果:
+    - 公開サイトは `https://openpiano.net/?mcp=4177`（`?mcp=<ポート>`。`?mcp=1` は現行の公開サイトではポート 1 扱いで失敗）でローカル MCP ブリッジ `ws://127.0.0.1:4177/ws` に接続できる（`openpiano/packages/agent/src/bridge.ts` の `resolveBridgeUrl`、`bridge-hub.ts` の `DEFAULT_REMOTE_ORIGINS = ['https://openpiano.net', 'https://www.openpiano.net']` が既定で許可。`--local-only` で無効化）。`?mcp=` なしの素の URL では接続しない。Chrome 158 では公開サイト→ローカル接続に Local Network Access の許可が必要（下記の追加検証参照）
+    - MCP サーバー/ブリッジ自体はローカルに必要。`https://openpiano.net/mcp` は read-only のカタログ検索のみ（`find_pieces` / `get_piece` / `list_composers` / `list_player_tools`）で `play_music` 等は無い（`openpiano/api/mcp.js` の `REMOTE_TOOLS`）
+    - → ユーザー要望「利用のURLを変えられるように。画面右上に設定ボタンを置き、そこでMCP接続系の設定を行う」
+  - `gui-server.mjs`:
+    - `settings.json` に `openpianoUrl` / `mcpMode`（`stdio`|`http`）/ `openpianoDir` / `mcpPort`（数値 or null）/ `mcpHttpUrl` を追加（`loadSettings`・`settingsPayload`）。起動時の優先順: CLI（`--openpiano-url` / `--openpiano`）→ settings.json → 既定（`http://127.0.0.1:5173/` / `stdio` / `../openpiano` / `null`(4177) / `http://127.0.0.1:4177/mcp`）
+    - `ensureMcp` を可変化（`mcpConnectOptions()`: stdio は `{ openpianoDir, port? }`、http は `{ httpUrl }`）＋ `mcpGeneration` による世代管理（接続待ち中に設定が変わったら古い接続を閉じて破棄）。`restartMcp()` で旧接続を await で閉じて再接続
+    - `POST /api/mcp`（`handleMcpSettings`）: `openpianoUrl`（http/https のみ）/ `mcpMode` / `openpianoDir`（`packages/mcp/src/cli.ts` の存在確認・絶対パス化）/ `mcpPort`（1〜65535 の整数 or null）/ `mcpHttpUrl`（http/https のみ）、`reconnect: true`、`reset: true`。MCP 設定が変わった（または `reconnect: true`）ときだけ再接続し、失敗時は `reconnectError` を返す（設定自体は保存済み）。変更なしはエラー
+    - `/api/state` に `mcpConfig: { mode, openpianoDir, port, httpUrl }` と `defaults`（openpianoUrl / mcpMode / openpianoDir / mcpPort / mcpHttpUrl）を追加。起動ログ・`--help` 更新
+  - `src/openpiano-mcp.mjs`: HTTP 接続失敗メッセージに `npx -y openpiano mcp --http` を追記
+  - `public/index.html` / `app.js` / `style.css`:
+    - `top-actions` の一番右に **「⚙ 設定」** ボタン（`#settings-button`）を追加
+    - 設定 `<dialog id="settings-popup">`: OpenPiano を開く URL 入力＋プリセット（ローカル `http://127.0.0.1:5173/` / 公開サイト `https://openpiano.net/?mcp=4177`）、MCP 接続方式ラジオ（stdio / http）、stdio 用フィールド（リポジトリパス・ブリッジポート、空欄で 4177）、http 用フィールド（MCP HTTP URL）、モード別ヒント、現在の接続状態（`#settings-mcp-status`: 接続済み（モード・タブ数）/ タブ未接続 / 未接続）、メッセージ欄、`既定に戻す` / `保存して適用`
+    - `app.js`: `fillSettingsForm` / `updateSettingsModeFields` / `renderSettingsStatus` / `submitMcpSettings` / `saveMcpSettings` / `resetMcpSettings` を追加。`applyState` で `data.mcpConfig` を同期し `renderSettingsStatus(data)` を呼ぶ（900ms ポーリングで状態表示が更新される。入力欄はダイアログを開いたときだけ埋める）
+  - 検証:
+    - 構文チェック（gui-server.mjs / public/app.js / src/openpiano-mcp.mjs）OK
+    - API（別ポート 5199、settings.json をバックアップ後に実施）: 不正 URL / 不正 mode / 存在しない dir / 範囲外 port / 変更なし → すべて `ok:false`。URL 変更（`https://openpiano.net/?mcp=1`）→ `reconnect:false`・settings 保存・state 反映。mcpPort 4178 → `reconnect:true`、`http://127.0.0.1:4178/health` が `ws://127.0.0.1:4178/ws` を返す。http 到達不能 URL → `reconnectError` あり・設定は保存。stdio 4177 に戻す → `connected:true`。http `http://127.0.0.1:4177/mcp`（既存ハブ）→ `connected:true`。`reset:true` → 既定に復帰
+    - ブラウザ（Playwright + システム Chrome `C:\Program Files\Google\Chrome\Application\chrome.exe`、別ポート 5199）: 設定ボタンは右上（x=1297, right=1374、topbarRight=1400）。ダイアログ初期値・状態「接続済み（stdio・OpenPiano タブ 1）」、公開サイトプリセット → 保存で `#openpiano-link` の href が `https://openpiano.net/?mcp=1`、http ラジオで stdio 欄非表示・http 欄表示・ヒント切替、不正 URL で `.error` 表示（ダイアログは開いたまま・リンク不変）、既定に戻すで local 復帰、✕ で閉じる、コンソールエラー 0。スクリーンショットで見た目確認済み
+    - テスト後 `settings.json` を元の値＋新キー（既定値）に復元。本番 GUI サーバーを新コードで再起動（PID 74548、MCP 子 PID 79800、`--dir Z:\Music\nsf_all`）。`/api/state` で `connected:true`・`tabs:1`（ブラウザタブは自動再接続）、`openpianoUrl` = local、`mcpConfig` = stdio を確認
+    - テスト用の Playwright スクリプトは `%TEMP%\opencode\test-mcp-settings.mjs` / `test-settings-ui.mjs` / `test-settings-debug.mjs`（settings.json バックアップは `%TEMP%\opencode\settings.json.bak`）
+  - README 更新（設定ダイアログの説明、`--openpiano` / `--openpiano-url` の優先順、`POST /api/mcp`、公開サイト `?mcp=4177` の前提）
+- **追加修正: 公開サイトの `?mcp=1` が接続できない問題（プリセットを `?mcp=4177` に変更）**
+  - ユーザー報告「URL https://openpiano.net/?mcp=1、方式 stdio にしたが、ローカルの方のピアノが鳴る」
+  - 調査結果:
+    - ブリッジ `/health` の接続タブは `http://127.0.0.1:5173/`（ローカル）の 1 つだけだった → 公開サイトのタブが 4177 に接続できていなかった
+    - ヘッドレス Chrome 158 + Playwright で `https://openpiano.net/?mcp=1` を開くと、公開サイトの現行ビルドは `ws://127.0.0.1:1/ws` に接続しようとして `ERR_UNSAFE_PORT`（`?mcp=1` を true ではなくポート 1 として解釈）。ローカルリポジトリのソース（`resolveBridgeUrl`）は `1` を既定ポート扱いするが、公開サイトのデプロイは古い実装
+    - `https://openpiano.net/?mcp=4177` にすると `ws://127.0.0.1:4177/ws` に接続しようとするが、Chrome 158 の Local Network Access チェックで `ERR_BLOCKED_BY_LOCAL_NETWORK_ACCESS_CHECKS`。`--disable-features=LocalNetworkAccessChecks` で起動したヘッドレス Chrome では接続成功し、`/health` の tabs に `https://openpiano.net/?mcp=4177` が追加された（connectedTabs 2）
+    - 原因まとめ: (1) 公開サイトは `?mcp=1` では繋がらない → `?mcp=4177` を使う、(2) Chrome のローカルネットワークアクセス許可が必要な場合がある、(3) ローカルの 5173 タブと両方繋がっているとブリッジが focused / visible なタブを選ぶためローカルが鳴ることがある
+    - 途中、ユーザーが設定を http モードにしていたため 4177 ハブが止まり未接続になっていた → API で stdio に戻して復旧（http モードは `npx -y openpiano mcp --http` 等の別プロセスが必要）
+  - 修正:
+    - `public/app.js` の `PUBLIC_OPENPIANO_URL` と `public/index.html` の設定ダイアログのプリセット・プレースホルダー・ヒントを `https://openpiano.net/?mcp=4177` に変更（`?mcp=1` はポート 1 扱いになる旨と、Chrome のローカルネットワークアクセス許可の案内を追記）。stdio ヒントも `?mcp=${port}` に変更
+    - ユーザーの設定 `openpianoUrl` を `https://openpiano.net/?mcp=4177` に更新（mcpMode は stdio のまま。URL 変更のみなので再接続なし）
+    - README / HANDOFF の `?mcp=1` 記述を `?mcp=4177` に修正
+  - 検証: 構文チェック OK、設定 API で openpianoUrl 更新確認（reconnect false、stdio 継続）。公開サイトの接続は LNA チェック無効のヘッドレス Chrome で確認（2 タブ接続）。GUI サーバーは再起動不要（public はリクエストごとに読み込み）
+- **今回の変更: stdio に npx 起動モードを追加（OpenPiano リポジトリの clone 不要で nfs2midi 単体動作）**
+  - 背景: ユーザー質問「openpiano.net 利用時は nfs2midi 単体で動作する？ openpiano の clone パス以下のモノは無くても大丈夫？」→ 調査: 現状の stdio は `../openpiano/packages/mcp/src/cli.ts` 固定で clone が必須。公開サイト利用時も MCP サーバー/ブリッジはローカル必須だが、npm 公開の `openpiano@1.1.1`（bin: `dist/cli.js`、依存 `ws` と `@modelcontextprotocol/sdk`、Node >= 22.12）で代替できる（`npx -y openpiano mcp --http --port 4180` → `/health` が `openpiano-mcp 1.1.1` / `ws://127.0.0.1:4180/ws` を返すことを確認）→ ユーザー「2 かな。単体で完結させます」（npx 起動モードを追加）
+  - `src/openpiano-mcp.mjs`:
+    - `NPX_OPENPIANO_PACKAGE = 'openpiano'`、`buildNpxOpenPianoLaunch({ port })`: Windows は `cmd.exe /d /s /c "npx -y openpiano [--port N]"`（npx.cmd を直接 spawn できないため）、それ以外は `npx -y openpiano [--port N]` を直接起動
+    - `connectOpenPiano({ launch: 'repo' | 'npx', ... })` を追加（既定 `repo`）。npx の接続タイムアウト既定は 90 秒（`DEFAULT_NPX_CONNECT_TIMEOUT_MS`、初回ダウンロード用。`timeoutMs` で上書き可）。handle に `launch`（`'repo'` | `'npx'` | `'http'`）を追加。npx 起動失敗時のメッセージに Node.js 22.12+ / npx / 初回ダウンロードの案内を追加
+  - `gui-server.mjs`:
+    - 設定 `mcpLaunch`（`'npx'` | `'repo'`）を追加。既定は **npx**（`DEFAULT_MCP_LAUNCH = 'npx'`）。優先順: `--mcp-launch` → `--openpiano` 指定時は `repo` → settings.json → 既定 `npx`
+    - `mcpConnectOptions()`: http は `{ httpUrl }`、npx は `{ launch: 'npx', port? }`、repo は `{ openpianoDir, port? }`
+    - `handleMcpSettings`: `mcpLaunch` バリデーション。`openpianoDir` の検証は repo のときだけ（npx では空・存在しないパスでもエラーにしない。指定があれば絶対パス化して保持）。stdio + repo で保存するときは `packages/mcp/src/cli.ts` の存在を最終確認。`mcpChanged` に `mcpLaunch` を含める
+    - `collectState`: `mcp` に `launch`・`connecting` を追加。`mcpConnecting && !mcp` の間（npx 初回ダウンロードなど）は `/api/state` を待たせず未接続（`connecting: true`、`error: null`）として返す
+    - 起動ログ・`--help` 更新（`--mcp-launch`、`--openpiano` の説明）
+  - `nsf2openpiano.mjs`: `--npx-openpiano` を追加。stdio は既定で npx（`--openpiano DIR` 指定時は repo）、接続モード表示を `stdio（npx -y openpiano）` に
+  - UI（`public/index.html` / `app.js` / `style.css`）:
+    - 設定ダイアログの stdio 欄に「起動方法（stdio）」セレクト（`#settings-mcp-launch`: `npx` = `npx -y openpiano（clone 不要・初回のみダウンロード）` / `repo` = `OpenPiano リポジトリの MCP サーバー（packages/mcp/src/cli.ts）`）。npx のときはリポジトリパス欄（`#settings-openpiano-dir-field`）を非表示。ヒント文を npx / repo / http で切替
+    - 状態表示: `stdio (npx)` / `stdio (リポジトリ)` / `HTTP`。接続中は状態カードを「接続中...（MCP サーバーを起動しています）」（`.conn.warn`）、設定ダイアログを「MCP サーバーを起動中...（npx の初回ダウンロードは時間がかかることがあります）」
+    - `.settings-field select` の full width スタイル、`.conn.warn` を追加。stdio ラジオの説明文を「MCP サーバーを子プロセスで起動する（起動方法は下で npx / リポジトリを選択）」に変更
+  - 検証:
+    - 構文チェック（gui-server.mjs / nsf2openpiano.mjs / src/openpiano-mcp.mjs / public/app.js）OK
+    - `connectOpenPiano({ launch: 'npx' })` 単体: 接続 3.1 秒（キャッシュ済み）、`mode=stdio`・`launch=npx`、`get_player_state` が ok/connected true/tabs 1、close OK
+    - 別ポート 5199（settings.json を `bak2` にバックアップ後）: 既定 npx で起動し `mcp.launch = npx`・connected true・tabs 1。API: 不正 launch → エラー、repo + 存在しない dir → エラー、repo + 空 dir → エラー、repo 切替 → `reconnect: true`・`launch: repo`・connected true、npx 切替（空 dir）→ `reconnect: true`・`launch: npx`・openpianoDir は既存値保持、reset → `launch: npx`・openpianoUrl 既定
+    - ブラウザ（Playwright + Chrome、5199）: 初期 launch `npx`・リポジトリパス欄非表示・状態「接続済み（stdio (npx)・OpenPiano タブ 1）」・ヒントに「clone 不要」、repo 選択でパス欄表示・ヒント切替、repo で保存 → 「設定を保存しました（MCP に再接続しました）」・状態「stdio (リポジトリ)」、npx に戻して保存 → 状態「stdio (npx)」、http ラジオで stdio 欄非表示、コンソールエラー 0。スクリーンショットで見た目確認済み
+    - テスト後 `settings.json` を `bak2` ＋ `mcpLaunch: 'npx'` で復元（ユーザーの `openpianoUrl: https://openpiano.net/?mcp=4177`、`keyTranspose: -2` などは維持）。本番 GUI サーバーを新コードで再起動（PID 77480）。プロセスツリーは `cmd.exe /d /s /c "npx -y openpiano"` → `npx-cli.js` → `openpiano/dist/cli.js`（4177 listen）。`/api/state` は `launch: npx`・`connected: true`・`tabs: 1`、`/health` の tabs は `https://openpiano.net/?mcp=4177`（公開サイトのタブが自動再接続）
+  - README 更新（npx 既定・repo 切替・OpenPiano リポジトリ不要化・`--mcp-launch` / `--npx-openpiano`）
+- **追加: GUI サーバー起動用の `start-gui.bat` / `start-gui.sh` を追加**（`nfs2midi/` 直下）
+  - `start-gui.bat`（CRLF・UTF-8 BOM なし、`chcp 65001`）: 自身のディレクトリへ `cd /d "%~dp0"`、`node` の存在確認、引数なしなら `NSF_DIR` 環境変数 → `Z:\Music\nsf_all`（存在すれば）→ 既定（`nsffile_sample`）の順で `--dir` を決めて `node gui-server.mjs` を起動。引数ありなら `node gui-server.mjs %*`（例: `start-gui.bat --dir C:\nsf --port 5180`）。エラー終了時（errorlevel 1）のみ pause
+  - `start-gui.sh`（LF）: `#!/bin/sh`、`cd "$(dirname "$0")"`、`node` の存在確認、引数なし＋`NSF_DIR` があれば `--dir "$NSF_DIR"` を付けて `exec node gui-server.mjs "$@"`。`bash -n` 構文チェック OK、WSL で実行して node 未検出メッセージの分岐を確認（WSL には node が無いため起動は未確認）
+  - あわせて `gui-server.mjs` の TDZ バグを修正: `--help` が `printHelp()` 内で `DEFAULT_OPENPIANO_URL` 等を参照する前に呼ばれて `ReferenceError: Cannot access 'DEFAULT_OPENPIANO_URL' before initialization` で落ちていた → `opts.help` の判定を既定値定数の宣言後（`DEFAULT_SECONDS` の後）へ移動
+  - 検証: `cmd /c "start-gui.bat --help"` をファイル経由（UTF-8）で確認し、起動メッセージ・ヘルプが文字化けなく表示されること（PowerShell のパイプ表示は従来どおり化ける）。`cmd /c start-gui.bat --port 5198` で別ポート起動 → 5198 が listen、`/api/state` が `launch: npx`・connected true・tabs 1、停止後に 5198 が閉じることを確認（本番 5180 / 4177 は無影響）
+- **今回の変更: サーバー再起動直後の「前の曲が残って再生中のまま」と GUI 再生ボタンの不具合を修正**
+  - ユーザー報告「初回、自動再生されないのと、1943がセットされてしまう」
+  - 原因: サーバーを再起動しても公開サイトのタブは開いたままなので、前回の曲（1943 など）がロードされたまま（再生中のこともある）。GUI の再生ボタンは `player.playing` だけを見て「⏸ 一時停止」になり、`togglePlayback` も再生中なら無条件に一時停止していた。そのため起動後の初回に再生ボタンを押しても選択中の曲が再生されず、状態カードには前の曲（1943）が表示されたままだった（テスト用 5199 サーバー起動直後の GUI で、OpenPiano 側の曲が「再生中」表示・再生ボタンが「⏸ 一時停止」になることを再現）
+  - 修正:
+    - `gui-server.mjs` `collectState`: `stalePlayerPaused` フラグを追加。`!playback.title`（このサーバーがまだ何も送っていない）かつ `st.playing` のとき、`control_playback({ action: 'pause' })` を一度だけ送り、成功したら `st.playing = false` として扱う（起動直後に残っている管理外の再生を停止。以後は何もしない）
+    - `public/app.js`: `selectedPlayTitle()` を追加し、`updatePlayButton` は「選択中の曲がロード済みで再生中のときだけ ⏸ 一時停止」、別の曲が再生中でも「▶ 再生」を表示するように変更（`ui.playerTitle` を `renderStatus` で保持）。`togglePlayback` も選択中の曲が再生中のときだけ一時停止し、別の曲がロードされていれば `playSelected()` で選択中の曲を再生するように変更
+  - 検証（テスト専用: `OPENPIANO_MCP_PORT=4180` で 5199 サーバーを起動し、LNA チェック無効のヘッドレス Chrome で公開サイト `https://openpiano.net/?mcp=4180` を開いて実施。本番 4177 / 5180 には触れていない）:
+    - GUI 初期状態: 選択は `'89 Dennou Kyuusei Uranai` 曲 01、再生ボタンは「▶ 再生」、クリックで再生開始
+    - サーバー停止→再起動（公開サイトのタブは開いたまま）→ GUI リロード: 状態カードは前の曲（`'89 Dennou Kyuusei Uranai - Song 1`）が「停止中」、再生ボタンは「▶ 再生」、クリックで選択中の曲が再生され `playing: true`・状態カードも選択曲に更新
+  - 注意: 本番の GUI サーバー（bat で起動中の PID 79692）は修正前のコードのまま動いている。`gui-server.mjs` の修正を反映するには bat のウィンドウで Ctrl+C → もう一度 `start-gui.bat` で起動し直す必要がある（`public/app.js` は GUI タブのリロードで反映）
+- **今回の変更: `start-gui.bat` / `start-gui.sh` 起動時に OpenPiano をブラウザで自動で開く**
+  - 背景: ユーザー指摘「start-gui.bat 実行時に openpiano がブラウザで開かれてないとダメじゃない？」（MCP ブリッジにタブが接続されていないと演奏できないため）
+  - `gui-server.mjs`:
+    - `--open-browser`（真偽オプション。パーサーの boolean キー一覧に追加）を追加。`--help` に追記
+    - `openInBrowser(url)`: Windows は `cmd.exe /d /s /c start "" "<url>"` を `detached: true, stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true` で spawn（**`windowsVerbatimArguments: true` が必須**。これがないと Node が引数内の `"` を `\"` にエスケープし、cmd.exe が解釈できず `cmd.exe /d /s /c "start \"\" ..."` が残る）。macOS は `open`、その他は `xdg-open`。`child.on('error')` を握りつぶして開けなくても続行
+    - `openOpenPianoOnStartup()`: `ensureMcp()` の完了（成功・失敗問わず）を待ってから `openpianoUrl` を `openInBrowser` で開き、ログに「OpenPiano をブラウザで開きます: <url>」を出す。listen コールバックで `opts['open-browser'] === true` のとき実行
+  - `start-gui.bat`（CRLF 維持）/ `start-gui.sh`（LF 維持）: `node gui-server.mjs --open-browser ...` で起動するように変更。起動メッセージに「起動後に OpenPiano の URL を既定のブラウザで開きます」を追記。`--help` 指定時は gui-server 側で help が優先され、ブラウザは開かない
+  - 検証:
+    - 構文チェック OK、`node gui-server.mjs --help` に `--open-browser` 表示、bat は CRLF 50 / LF only 0、sh は CR 0
+    - 5199 で `--open-browser` 付き起動 → ログ「OpenPiano をブラウザで開きます: https://openpiano.net/?mcp=4177」、既定ブラウザ（Edge、http の UserChoice は MSEdgeHTM）が開いて 4177 ブリッジに接続（`/health` tabs=1、URL は `/piece/041-fur-elise?mcp=4177` にリダイレクト）。`cmd.exe ... start "" ...` の残存プロセスなしを確認
+    - テスト後 5199 停止。確認時点で 4177 / 5180 は停止中（ユーザーが bat を止めた状態）。テストで Edge に openpiano.net のタブが 1 つ開いたまま
+- **今回の変更: 初回再生で音が出ない原因（ブラウザの自動再生制限による音声保留）の検知と案内表示**
+  - ユーザー報告「やっぱり初回の自動再生が出来ない。手動で再生すると2回目からは再生できる」→ 質問で確認: 「▶再生を1回押しても鳴らない（ロードはされるが音が出ない。OpenPiano の画面で手動で再生すると鳴り、2回目からは GUI からでも鳴る）」＝ ブラウザの自動再生ポリシーで確定
+  - 原因: 公開サイト（openpiano.net）のタブを開いた直後は、ユーザーがそのページを操作していないため AudioContext が suspended。`play_music` はスコアをロードするが `port.play()` が false を返し、`playing: false` / `sound: "The browser holds the sound until the user clicks the page..."` になる。公開サイトの画面で手動再生（クリック）すると解除され、以降は GUI からの自動曲送りでも鳴る。GUI 側のクリックでは解除できない（ブラウザの仕様）
+  - 修正:
+    - `gui-server.mjs`: `playback.soundHeld` を追加。`handlePlay` で `res.sound` があれば `soundHeld = true`（reapply で再開できなかった場合も true）。`handleControl` で `res.playing === true` なら false、`play`/`restart` で `playing === false` なら true。`collectState` で `st.playing` なら `soundHeld = false`、`playback.soundHeld` を state に返す
+    - `public/index.html` / `app.js` / `style.css`: 状態カードの接続行の下に案内バナー `#sound-held`（`.sound-held`、金色の警告枠）を追加。`pb.soundHeld && !(player && player.playing)` のとき「音声が保留されています（ブラウザの自動再生制限）。OpenPiano のタブを一度クリックするか、画面の ▶ 再生ボタンを押すと音が出ます。以降は自動で再生できます。」を表示。`res.sound` の再生メッセージも同じ文言に変更
+  - 検証（テスト専用: `OPENPIANO_MCP_PORT=4180` の 5199 サーバー＋ヘッドレス Chrome に `--autoplay-policy=document-user-activation-required` を付けて再現。本番 4177 / 5180 には触れていない）:
+    - 公開サイトのタブをクリックせずに GUI の ▶ 再生 → `player.playing: false`、`playback.soundHeld: true`、メッセージに「音声が保留されました…」、`#sound-held` バナー表示（`hidden` 解除）、再生ボタンは「▶ 再生」
+    - 公開サイトのタブをクリック → GUI の ▶ 再生 → `player.playing: true`、`soundHeld: false`、バナー非表示、再生ボタン「⏸ 一時停止」、位置が進むことを確認。スクリーンショット `%TEMP%\opencode\gui-sound-held.png`
+  - README 更新（自動再生制限の説明、OpenPiano タブのクリック／画面の ▶、Edge・Chrome の自動再生許可設定、`#sound-held` / `playback.soundHeld`）
+  - 注意: 初回からクリックなしで鳴らすことはブラウザのセキュリティ仕様上できない（GUI からの操作では解除不可）。回避は (1) 公開サイトのタブを一度クリック／画面の ▶ を押す、(2) ブラウザ設定で `openpiano.net` の自動再生（サウンド）を許可、(3) `--autoplay-policy=no-user-gesture-required` 付きで起動したブラウザ（非推奨）。起動中の本番サーバーには gui-server.mjs の修正が未反映のため再起動が必要
+- **追加: 音声保留（初回の自動再生制限）を操作を促すポップアップで案内**
+  - ユーザー要望「初回にポップアップで操作を促して」
+  - `public/index.html`: `<dialog id="sound-held-popup" class="notice-popup">` を追加（タイトル「音声を有効にしてください」、本文「ブラウザの自動再生制限により、初回は音が出ません。OpenPiano のタブ（openpiano.net）を一度クリックするか、OpenPiano 画面の ▶ 再生ボタンを押すと音が出ます。以降は GUI からの自動再生で鳴ります。」、OK ボタン `#sound-held-popup-close`）
+  - `public/app.js`: `ui.soundHeldNotified` を追加。`renderStatus` で `soundHeld` が true になった最初のポーリングで `openSoundHeldPopup()`（`showModal`）を呼び、OK・背景クリック・Esc で閉じる。同じ保留状態では一度閉じれば再表示しない。`soundHeld` が false になったら `soundHeldNotified` をリセットし、解除後に再び保留になったら（公開サイトのリロードなど）再表示する。`#sound-held` の状態カード内バナーは併用
+  - `public/style.css`: `.notice-popup`（`<dialog>`、幅 min(92vw, 470px)、`::backdrop`、ヘッダ・本文・フッタ）を追加
+  - 検証（独立テスト: `OPENPIANO_MCP_PORT=4180` の 5199 サーバー＋ヘッドレス Chrome `--autoplay-policy=document-user-activation-required`。本番 4177 / 5180 には触れていない）:
+    - 初回再生 → `soundHeld: true`、`#sound-held-popup` が開く（タイトル「音声を有効にしてください」）、バナーも表示。スクリーンショット `%TEMP%\opencode\gui-sound-held-popup.png` で見た目確認
+    - OK で閉じる → 3 秒待っても（ポーリングが回っても）再表示されない
+    - 公開サイトのタブをクリック → GUI の再生 → `playing: true`・`soundHeld: false`・バナー非表示・ボタン「⏸ 一時停止」
+    - GUI で停止 → 公開サイトをリロード（未操作状態に戻す）→ 曲 02 を再生 → `soundHeld: true`・ポップアップ再表示・バナー表示
+  - 注意: 起動中の本番サーバー（bat）には `gui-server.mjs` の `soundHeld` 修正が未反映のため、bat を再起動して GUI タブをリロードする必要がある（`public/` はリロードで反映）
 
 ## 【未完了のタスク（次に実行するステップ）】
+- **ユーザーに start-gui.bat で起動してもらう**: bat を実行すると GUI サーバーが起動し、MCP ブリッジ（npx -y openpiano）の起動後に既定ブラウザ（Edge）で `https://openpiano.net/?mcp=4177` が自動で開く。GUI タブ（http://127.0.0.1:5180/）は別途開いてリロードする（必要なら bat で GUI も開くように拡張可能）。OpenPiano を既定ブラウザではなく Chrome で開きたい場合は、Edge ではなく Chrome 側で `https://openpiano.net/?mcp=4177` を開くか、設定の URL を使う
+- **ユーザーに確認してもらう（今回の修正）**: 起動中の GUI サーバー（bat）を Ctrl+C で止め、`start-gui.bat` で起動し直す → GUI タブをリロード → 再生ボタンが「▶ 再生」になっていること、押すと選択中の曲（'89 Dennou 曲 01）が再生され、状態カードの曲名が選択曲に変わることを確認。前の曲（1943 など）が OpenPiano 画面に残っていても、起動直後に一度だけ停止され、再生ボタンから選択曲を再生できる。状態カードの曲名は新しい曲を再生するまで前の曲のまま（OpenPiano にアンロード機能がないため）
+- **ユーザーに確認してもらう**: GUI タブ（http://127.0.0.1:5180/）をリロード → 「⚙ 設定」に「起動方法（stdio）」が追加され `npx -y openpiano` が選ばれていること（リポジトリパス欄は非表示）。状態カードが「接続済み（OpenPiano タブ 1）」なら公開サイトのまま演奏可能。`openpiano` の clone ディレクトリは nfs2midi の動作には不要（ローカルの Vite dev サーバー `http://127.0.0.1:5173/` を使わないなら `pnpm dev` プロセスも停止してよい）
+- npx 起動の注意: 初回は npm から `openpiano@1.1.1` をダウンロードするためネットワーク接続が必要（2 回目以降は `%LOCALAPPDATA%\npm-cache\_npx\...` のキャッシュを使用）。オフライン環境や npx が使えない環境では repo 起動に切り替える。Windows では `cmd.exe` 経由の起動になる
+- **ユーザーに公開サイトでの演奏を確認してもらう**:
+  1. GUI タブ（http://127.0.0.1:5180/）をリロード（右上の「⚙ 設定」が表示される）
+  2. 設定で「OpenPiano を開く URL」が `https://openpiano.net/?mcp=4177`・方式 stdio になっているのを確認（既に設定済み）
+  3. Chrome のアドレスバー左のサイト設定（スライダーアイコン）→「ローカル ネットワーク上のデバイス」を確認し、許可されていなければ許可する（公開サイト `openpiano.net` を開いたときに許可プロンプトが出たら許可）
+  4. ローカルの OpenPiano タブ（`http://127.0.0.1:5173/`）を閉じる（両方開いていると focused / visible なタブが選ばれる）
+  5. ヘッダーの「OpenPiano を開く」で `https://openpiano.net/?mcp=4177` を開き、GUI の状態カードが「接続済み（OpenPiano タブ 1）」になることを確認して再生
+- もし LNA を許可しても公開サイトが繋がらない場合は、Chrome の `chrome://flags` の Local Network Access 関連フラグや、`npx -y openpiano app`（スタンドアロン Chrome アプリ）・`http` モード（`npx -y openpiano mcp --http`）を検討する。公開サイトの `?mcp=1` 対応は上流のデプロイ待ち（リポジトリのソースは対応済み）
 - フェードアウトの大きな譜面（Ys II 曲1 等）への切り替え時の接続断（上記の注意）は原因未調査。必要になったら、フェードアウトのステップ数削減・間隔調整、または大きな譜面ではフェードアウトを省略するなどの対策を検討
 - フェードアウトの GUI コントロール（チェックと ms 入力）のブラウザ確認は未実施（API と停止・切り替え動作は確認済み。ユーザーは動作確認済み）
 - **解決済み: GUI サーバーが曲の再生時にハングする問題**（原因は Door Door など PLAY が 1 フレーム内に戻らない NSF の抽出。`FrameLimitedNsfPlayer` で 1 フレーム×4 上限＋3 回でエラー中断に修正。`--inspect` + watchdog は停止し通常起動に戻した。`%TEMP%\gui_watchdog.mjs` と `%TEMP%\gui-stuck-stack.txt` は調査用の残骸）
@@ -367,7 +484,9 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
 
 ## 【重要な決定事項・ハマりポイント・制約】
 - サンプル NSF ディレクトリは `nfs2midi/nsffile_sample/`（326 ファイル）
-- **ユーザー設定**: `settings.json` は現在 `{"masterVolume":0.8,"bassVolume":0.7,"otherVolume":0.7,"durationScale":0.5,"lengthThreshold":1,"pianoExpression":true,"pianoDynamic":"mf","sustainPedal":true,"pedalStyle":"dry","removeDelay":true}`（removeDelay は今回追加。ユーザーが GUI で変更した他の値は触らないこと）
+- **ユーザー設定**: `settings.json` は現在 `{"masterVolume":0.9,"bassVolume":0.7,"otherVolume":0.7,"durationScale":0.5,"lengthThreshold":0.75,"pianoExpression":true,"pianoDynamic":"mf","sustainPedal":false,"pedalStyle":"dry","timingHumanizeMs":5,"removeDelay":true,"removeTomSweeps":true,"mergeMicroNotes":true,"splitReattacks":true,"riseSplit":true,"riseSplitMode":"C","autoAdvance":true,"shufflePlay":false,"skipShortTracks":true,"autoLoopRepeats":"auto","fadeOut":true,"fadeOutMs":800,"keyTranspose":-2,"openpianoUrl":"https://openpiano.net/?mcp=4177","mcpMode":"stdio","mcpLaunch":"npx","openpianoDir":"E:\\jupy_work\\qwen_sample_game\\nsf2openpiano\\openpiano","mcpPort":null,"mcpHttpUrl":"http://127.0.0.1:4177/mcp"}`（ユーザーが GUI で変更した他の値は触らないこと）
+- npx 起動の要点: 既定の stdio は `npx -y openpiano`（npm 公開の `openpiano@1.1.1`、MCP サーバー＋WS ブリッジのみ。ブラウザ用アセットは含まないので公開サイト `https://openpiano.net/?mcp=4177` と組み合わせる）。OpenPiano リポジトリ（clone）は nfs2midi の動作には不要。Windows では `cmd.exe /d /s /c "npx -y openpiano [--port N]"` で起動（`src/openpiano-mcp.mjs` の `buildNpxOpenPianoLaunch`）。npx の接続タイムアウトは 90 秒。GUI サーバー停止時は stdio パイプの切断で npx 側も終了する
+- 公開サイト接続の要点: 公開サイトの現行ビルドは `?mcp=1` をポート 1 と解釈して `ws://127.0.0.1:1/ws` に行く（ERR_UNSAFE_PORT）。`https://openpiano.net/?mcp=4177` のようにポート番号を指定すると `ws://127.0.0.1:4177/ws` に接続する（ポートを変えた場合は `?mcp=<ポート>`）。Chrome 158（Local Network Access）では public HTTPS サイト → `ws://127.0.0.1` が `ERR_BLOCKED_BY_LOCAL_NETWORK_ACCESS_CHECKS` でブロックされることがある（ヘッドレスで確認。`--disable-features=LocalNetworkAccessChecks` を付けると接続成功）。通常の Chrome では許可プロンプト/サイト設定で「ローカル ネットワーク上のデバイス」を許可する。MCP サーバー/ブリッジはローカルに必要（stdio なら GUI サーバーが子プロセスとして自動起動するので別途起動は不要。別途 `npx -y openpiano mcp --http` を立てる場合は設定を http モードにして `http://127.0.0.1:4177/mcp` に接続）。`https://openpiano.net/mcp` のリモート MCP は read-only カタログ検索のみで演奏ツールは無い。ブラウザの自動再生制限により、タブ上で一度クリックして音声を許可する必要がある。ローカルの 5173 タブと公開サイトのタブを両方開いていると、ブリッジの `pickActiveTab` が focused / visible なタブを選ぶので、公開サイトだけで鳴らしたいならローカルのタブを閉じる。接続タブは `http://127.0.0.1:4177/health` の `tabs` で確認できる
 - ループ検出・連結の実装メモ:
   - `detectLoopFromNotes(notes, playHz, maxFrame, options)`: 既定 `checkSeconds=30`、`minMatchRate=0.98`、`minTailGroups=16`、`minPeriodSeconds=1`、`minPeriodEvents=4`
   - 検証区間の末尾は `min(最後の音符のフレーム, maxFrame)` を基準にする（プローブ末尾の無音を無視。曲がプローブ長より前に終わる場合も、鳴っている末尾 30 秒を使う）

@@ -12,9 +12,29 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { ROOT_DIR } from './lib/args.mjs'
 
 export const DEFAULT_OPENPIANO_DIR = resolve(ROOT_DIR, '..', 'openpiano')
+/** npx 起動で使う npm パッケージ名 */
+export const NPX_OPENPIANO_PACKAGE = 'openpiano'
 const CLIENT_INFO = { name: 'nfs2openpiano', version: '0.1.0' }
 /** MCP サーバーへの接続（initialize 完了まで）の待ち時間の既定値（ミリ秒） */
 const DEFAULT_CONNECT_TIMEOUT_MS = 10000
+/** npx 起動時の待ち時間の既定値（初回は npm からダウンロードするため長めに取る） */
+const DEFAULT_NPX_CONNECT_TIMEOUT_MS = 90000
+
+/**
+ * `npx -y openpiano` を stdio MCP サーバーとして起動するコマンドを組み立てる。
+ * Windows では npx.cmd を直接 spawn できない（EINVAL）ため cmd.exe 経由で起動する。
+ * @param {{ port?: number | string }} [options]
+ * @returns {{ command: string, args: string[] }}
+ */
+export function buildNpxOpenPianoLaunch(options = {}) {
+  const npxArgs = ['-y', NPX_OPENPIANO_PACKAGE]
+  if (options.port) npxArgs.push('--port', String(options.port))
+  if (process.platform === 'win32') {
+    const comspec = process.env.ComSpec || 'cmd.exe'
+    return { command: comspec, args: ['/d', '/s', '/c', `npx ${npxArgs.join(' ')}`] }
+  }
+  return { command: 'npx', args: npxArgs }
+}
 
 /** Promise にタイムアウトを付ける（タイムアウト時は reject。元の Promise はそのまま） */
 function withTimeout(promise, ms, label) {
@@ -66,16 +86,18 @@ function makeHandle(client, transport, mode, getStderr) {
 
 /**
  * OpenPiano の MCP サーバーに接続する。
- * @param {{ openpianoDir?: string, httpUrl?: string, port?: number | string }} [options]
+ * @param {{ openpianoDir?: string, launch?: 'repo' | 'npx', httpUrl?: string, port?: number | string, timeoutMs?: number }} [options]
+ *   - launch: 'repo'（既定）= OpenPiano リポジトリの packages/mcp/src/cli.ts を子プロセス起動
+ *             'npx' = 公開 npm パッケージ `npx -y openpiano` を子プロセス起動（リポジトリ不要。初回はダウンロード）
+ *   - httpUrl 指定時は Streamable HTTP サーバーに接続（launch は無視）
  */
 export async function connectOpenPiano(options = {}) {
   const client = new Client(CLIENT_INFO)
-  const timeoutMs =
-    Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
-      ? options.timeoutMs
-      : DEFAULT_CONNECT_TIMEOUT_MS
+  const explicitTimeoutMs =
+    Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : null
 
   if (options.httpUrl) {
+    const timeoutMs = explicitTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS
     const url = String(options.httpUrl)
     const transport = new StreamableHTTPClientTransport(new URL(url))
     try {
@@ -88,33 +110,51 @@ export async function connectOpenPiano(options = {}) {
       }
       throw new Error(
         `OpenPiano MCP HTTP サーバー (${url}) に接続できません: ${err instanceof Error ? err.message : err}\n` +
-          '先に OpenPiano リポジトリで `pnpm mcp:http` を起動してください。',
+          '先に OpenPiano の MCP HTTP サーバー（`npx -y openpiano mcp --http` または OpenPiano リポジトリで `pnpm mcp:http`）を起動してください。',
       )
     }
-    return makeHandle(client, transport, 'http', () => '')
+    const httpHandle = makeHandle(client, transport, 'http', () => '')
+    httpHandle.launch = 'http'
+    return httpHandle
   }
 
-  // stdio モード: OpenPiano の MCP サーバーを子プロセスとして起動する
-  const dir = resolve(options.openpianoDir ?? DEFAULT_OPENPIANO_DIR)
-  const cliPath = join(dir, 'packages', 'mcp', 'src', 'cli.ts')
-  if (!existsSync(cliPath)) {
-    throw new Error(
-      `OpenPiano MCP サーバーが見つかりません: ${cliPath}\n` +
-        '--openpiano <OpenPiano リポジトリのパス> を指定してください。',
-    )
-  }
-  const args = ['--import', 'tsx', 'packages/mcp/src/cli.ts']
-  if (options.port) args.push('--port', String(options.port))
-
+  const launch = options.launch === 'npx' ? 'npx' : 'repo'
+  const timeoutMs =
+    explicitTimeoutMs ?? (launch === 'npx' ? DEFAULT_NPX_CONNECT_TIMEOUT_MS : DEFAULT_CONNECT_TIMEOUT_MS)
   const env = {}
   for (const [key, value] of Object.entries(process.env)) {
     if (value != null) env[key] = value
   }
 
+  let command
+  let args
+  let cwd
+  if (launch === 'npx') {
+    // リポジトリ不要: 公開 npm パッケージの MCP サーバーを子プロセス起動する
+    const npx = buildNpxOpenPianoLaunch({ port: options.port })
+    command = npx.command
+    args = npx.args
+    cwd = undefined
+  } else {
+    // stdio モード（リポジトリ）: OpenPiano リポジトリの MCP サーバーを子プロセスとして起動する
+    const dir = resolve(options.openpianoDir ?? DEFAULT_OPENPIANO_DIR)
+    const cliPath = join(dir, 'packages', 'mcp', 'src', 'cli.ts')
+    if (!existsSync(cliPath)) {
+      throw new Error(
+        `OpenPiano MCP サーバーが見つかりません: ${cliPath}\n` +
+          '起動方法を「npx -y openpiano（clone 不要）」にするか、--openpiano <OpenPiano リポジトリのパス> を指定してください。',
+      )
+    }
+    command = process.execPath
+    args = ['--import', 'tsx', 'packages/mcp/src/cli.ts']
+    if (options.port) args.push('--port', String(options.port))
+    cwd = dir
+  }
+
   const transport = new StdioClientTransport({
-    command: process.execPath,
+    command,
     args,
-    cwd: dir,
+    cwd,
     env,
     stderr: 'pipe',
   })
@@ -136,8 +176,13 @@ export async function connectOpenPiano(options = {}) {
       // 無視
     }
     throw new Error(
-      `OpenPiano MCP サーバーの起動に失敗しました: ${err instanceof Error ? err.message : err}\n${stderrText}`,
+      `OpenPiano MCP サーバーの起動に失敗しました: ${err instanceof Error ? err.message : err}\n${stderrText}` +
+        (launch === 'npx'
+          ? '\n`npx -y openpiano` が実行できるか確認してください（Node.js 22.12+ と npx が必要。初回はネットワークからダウンロードします）。'
+          : ''),
     )
   }
-  return makeHandle(client, transport, 'stdio', () => stderrText)
+  const handle = makeHandle(client, transport, 'stdio', () => stderrText)
+  handle.launch = launch
+  return handle
 }

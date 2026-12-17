@@ -147,10 +147,18 @@ export function detectNsfLoop(file, options = {}) {
       song,
       seconds,
       removeDelay: options.removeDelay,
+      removeTomSweeps: options.removeTomSweeps,
+      mergeMicroNotes: options.mergeMicroNotes,
+      splitReattacks: options.splitReattacks,
+      splitRise: options.splitRise,
+      riseSplitMode: options.riseSplitMode,
+      stopOnSilenceFrames: options.stopOnSilenceFrames,
       delayOptions: options.delayOptions,
     })
-    const loop = detectLoopFromNotes(extracted.notes, playHz, maxFrame, options)
-    result = { info, song, seconds, playHz, maxFrame, ...loop }
+    // 無音が続いて早期に打ち切った場合は、実際に観測した最後のフレームでループを探す
+    const effectiveMaxFrame = Number.isFinite(extracted.frames) ? extracted.frames : maxFrame
+    const loop = detectLoopFromNotes(extracted.notes, playHz, effectiveMaxFrame, options)
+    result = { info, song, seconds, playHz, maxFrame: effectiveMaxFrame, ...loop }
     if (loop.found) return result
   }
   return result

@@ -22,7 +22,9 @@ const finiteOr = (value, fallback) =>
   Number.isFinite(Number(value)) ? Number(value) : fallback;
 
 export const PEDAL_STYLES = Object.freeze({
-  dry: Object.freeze({ base: 0.25, maxPedalSeconds: 1.2, releaseMs: 120 }),
+  // dry は「ここ一番」だけ踏む: 加点の重なったスパン（実質アルペジオで減点なし）のみ、
+  // ハーフペダル（maxDepth 48）で短く踏む。minScore を超えないスパンは depth 0。
+  dry: Object.freeze({ base: 0.25, maxPedalSeconds: 1.2, releaseMs: 120, minScore: 0.42, maxDepth: 48 }),
   classical: Object.freeze({ base: 0.55, maxPedalSeconds: 2.0, releaseMs: 200 }),
   romantic: Object.freeze({ base: 0.8, maxPedalSeconds: 3.0, releaseMs: 350 }),
   wet: Object.freeze({ base: 1.0, maxPedalSeconds: 4.0, releaseMs: 500 }),
@@ -375,13 +377,17 @@ function chooseDepth(features, options) {
   if (features.outsideRatio > 0.25) score -= 0.25;
   if (features.noteCount <= 2) score -= 0.1;
 
+  // モードごとの踏み下限（未指定は従来の 0.18）。
+  // dry は 0.42 なので、アルペジオ加点込みで 0.45 に届く「ここ一番」のスパンだけ踏む。
+  const minScore = style.minScore ?? 0.18;
   let depth;
-  if (score < 0.18) depth = 0;
+  if (score < minScore) depth = 0;
   else if (score < 0.42) depth = 48; // half pedal
   else if (score < 0.68) depth = 80;
   else depth = options.style === "wet" ? 127 : 112;
 
-  if (options.binaryPedal) depth = score < 0.35 ? 0 : 127;
+  if (options.binaryPedal) depth = score < Math.max(0.35, minScore) ? 0 : 127;
+  else if (style.maxDepth != null) depth = Math.min(depth, style.maxDepth);
   return { depth, score };
 }
 

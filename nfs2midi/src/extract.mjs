@@ -278,6 +278,14 @@ const PLAY_CALL_FRAME_MULTIPLIER = 4
 const CAPPED_PLAY_ERROR_COUNT = 3
 /** NsfPlayer が call の戻り先として積む擬似リターンアドレス（player.js の SENTINEL と同じ値） */
 const NSF_SENTINEL = 0x5ff5
+/**
+ * INIT / PLAY を呼ぶ前のスタックポインタ。@xromdev/nsf は $FD を設定するが、
+ * 一部のドライバ（例: Flappy）は $01A0〜$01F7 を曲の状態に使っており、
+ * $01FD 付近から伸びるスタックに入る JSR の戻り先と衝突して暴走する
+ * （$01F7 を書き換えられ、RTS が 1 バイトずれた命令の途中へ飛ぶ）。
+ * $01A0 より下をスタックに使えば衝突しない（1 フレームの PLAY に必要な深さは十分残る）。
+ */
+const NSF_STACK_POINTER = 0x9f
 
 class FrameLimitedNsfPlayer extends NsfPlayer {
   constructor(file, options = {}) {
@@ -289,6 +297,8 @@ class FrameLimitedNsfPlayer extends NsfPlayer {
   }
 
   call(address, a, x, at) {
+    // 低いスタックで再試行するときだけ、ドライバの状態領域（$01A0〜）と衝突しない位置から使う
+    if (this.options.stackPointer != null) this.cpu.s = this.options.stackPointer
     const isInit = address === this.info.initAddress
     const prev = this.options.maxCallCycles
     this.options.maxCallCycles = isInit ? INIT_CALL_CYCLES : this.playCallLimit
@@ -303,13 +313,20 @@ class FrameLimitedNsfPlayer extends NsfPlayer {
   }
 }
 
-function traceApuFrames(file, song, maxFrame, channels) {
+/** PLAY が 1 フレーム内に戻らない曲（例: Door Door）で出すエラー */
+const PLAY_NOT_RETURNED_ERROR =
+  'この曲は再生できません（ドライバの PLAY ルーチンが 1 フレーム内に戻らないため、抽出を中断しました）。'
+
+function runApuTrace(file, song, maxFrame, channels, stopOnSilenceFrames, stackPointer) {
   const writes = []
-  const player = new FrameLimitedNsfPlayer(file, {
+  const options = {
     sampleRate: ANALYSIS_SAMPLE_RATE,
     oversample: 1,
     onWrite: (w) => writes.push(w),
-  })
+  }
+  // stackPointer が null のときは @xromdev/nsf 既定のスタック（$FD）のまま
+  if (stackPointer != null) options.stackPointer = stackPointer
+  const player = new FrameLimitedNsfPlayer(file, options)
   // start(song, true) で INIT の書き込みも onWrite に流す（time 0 として記録される）
   player.start(song, true)
 
@@ -323,6 +340,10 @@ function traceApuFrames(file, song, maxFrame, channels) {
 
   const states = new Array(maxFrame + 1)
   const framePeriod = player.framePeriod
+  // stopOnSilenceFrames > 0 のときは、全チャンネルが無音のフレームがこの数だけ続いたら
+  // 曲は終わった（単発曲の末尾）とみなして、maxFrame まで待たずに打ち切る
+  let lastFrame = maxFrame
+  let silentRun = 0
   for (let f = 0; f <= maxFrame; f++) {
     // フレーム f の PLAY を起こし、その書き込みとフレームクロック（エンベロープ・長さ・スイープ）を
     // 適用した後の状態を取る。次のフレーム（f+1）の PLAY を起こさないよう、その直前で止める。
@@ -331,16 +352,43 @@ function traceApuFrames(file, song, maxFrame, channels) {
     player.renderLevels(count, buf)
 
     // PLAY ルーチンが 1 フレーム内に戻らない曲（例: Door Door）は、実機の割り込みと異なり
-    // エミュレーションが終わらないため、数フレームで諦めてエラーにする（ハング防止）
+    // エミュレーションが終わらないため、数フレームで諦めて中断する（ハング防止）
     if (player.cappedPlayCalls >= CAPPED_PLAY_ERROR_COUNT) {
-      throw new Error(
-        'この曲は再生できません（ドライバの PLAY ルーチンが 1 フレーム内に戻らないため、抽出を中断しました）。',
-      )
+      return { writes, states: states.slice(0, f), capCount: player.cappedPlayCalls, aborted: true }
     }
 
-    states[f] = readChannelStates(player.apu.snapshot(), channels)
+    const st = readChannelStates(player.apu.snapshot(), channels)
+    states[f] = st
+    if (stopOnSilenceFrames > 0) {
+      const anyAudible = channels.some((ch) => st[ch.id] && st[ch.id].audible)
+      if (anyAudible) {
+        silentRun = 0
+      } else if (++silentRun >= stopOnSilenceFrames) {
+        lastFrame = f
+        break
+      }
+    }
   }
-  return { writes, states }
+  if (lastFrame < maxFrame) states.length = lastFrame + 1
+  return { writes, states, capCount: player.cappedPlayCalls, aborted: false }
+}
+
+function traceApuFrames(file, song, maxFrame, channels, stopOnSilenceFrames = 0) {
+  // 1) まず @xromdev/nsf 既定のスタック（$FD 付近から下へ）で抽出する。
+  // 2) PLAY が 1 フレーム内に戻らないフレーム（capCount > 0）が出たら、ドライバの状態領域と
+  //    スタックの衝突を疑い、$01A0 より下をスタックに使う NSF_STACK_POINTER で 1 回だけ再試行する。
+  //    例: Flappy は $01A0〜$01F7 を 3 チャンネル分の状態に使い、既定スタックでは JSR の戻り先
+  //    （$01F7）が状態の DEC で書き換えられて暴走し、最初の音しか鳴らなくなる。
+  //    （無条件に下げると $0100〜$019E をデータに使う曲が壊れるため、暴走した曲だけ再試行する）
+  const first = runApuTrace(file, song, maxFrame, channels, stopOnSilenceFrames, null)
+  if (!first.aborted && first.capCount === 0) return { writes: first.writes, states: first.states }
+  const retry = runApuTrace(file, song, maxFrame, channels, stopOnSilenceFrames, NSF_STACK_POINTER)
+  // 再試行で暴走が減った／消えたなら再試行の結果を採用する
+  if (!retry.aborted && (retry.capCount === 0 || retry.capCount < first.capCount)) {
+    return { writes: retry.writes, states: retry.states }
+  }
+  if (!first.aborted) return { writes: first.writes, states: first.states }
+  throw new Error(PLAY_NOT_RETURNED_ERROR)
 }
 
 /** 書き込みなしで音量だけで再アタックされたとみなす上昇幅（0..15 のレベル差。上げ幅 3 程度のトレモロは無視） */
@@ -354,6 +402,23 @@ const LEVEL_JUMP = 6
 const RETRIGGER_LEVEL_JUMP = 4
 /** ノートオン直後のアタック音量を拾うフレーム数（エンベロープで数フレームかけて音量が上がる音の velocity 補正） */
 const VELOCITY_PEAK_FRAMES = 4
+/**
+ * 音量の段階上昇（複数フレームかけての上げ直し）を同音の再アタックとみなす rise 分割の方式。
+ *   A: 上昇中に 1 フレームでも +2 以上の上げ幅がある（ゆっくりした +1 中心のスウェルを除外）
+ *   B: A かつ、上昇開始から 4 フレーム以内に累積 +LEVEL_JUMP へ到達
+ *   C: A かつ、上昇開始から 3 フレーム以内に累積 +LEVEL_JUMP へ到達（FF1 の [1,2,1,2] も除外）
+ * 例: Wataru Gaiden 曲2 の 3→5→7→9（+2,+2,+2 の 3 フレーム）は A/B/C すべてで分割する。
+ *     Final Fantasy 1 の 4→5→…→11（+1 の 6 フレーム）は A で分割しない。
+ */
+export const RISE_SPLIT_MODES = ['A', 'B', 'C']
+export const DEFAULT_RISE_SPLIT_MODE = 'C'
+/** 方式ごとに許す上昇フレーム数（A は無制限） */
+const RISE_SPLIT_MAX_FRAMES = { A: Infinity, B: 4, C: 3 }
+/** 方式の表記ゆれ（小文字・未指定）を正規化する。不明な値は既定の C */
+export function normalizeRiseSplitMode(value) {
+  const mode = String(value ?? '').trim().toUpperCase()
+  return RISE_SPLIT_MODES.includes(mode) ? mode : DEFAULT_RISE_SPLIT_MODE
+}
 
 // ---------------------------------------------------------------------------
 // マスターピッチ（チューニング）の推定
@@ -419,9 +484,22 @@ export function estimateTuning(states, maxFrame, channels) {
  *     （周波数が毎回変わるビブラートはここに該当しないので分割されない）
  *   - 無音化: そのフレームで音符終了
  */
-function detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels, tuning) {
+function detectNotesFromApu(
+  states,
+  playHz,
+  writes,
+  maxFrame,
+  dropped,
+  channels,
+  tuning,
+  splitReattacks = true,
+  splitRise = true,
+  riseSplitMode = DEFAULT_RISE_SPLIT_MODE,
+) {
   // マスターピッチが大きくずれている曲（例: Ys II）だけ、音符内の最頻値でアタック先頭の上ずりを補正する
   const useMajorityPitch = !!tuning && tuning.largeOffset
+  /** rise 分割の方式（A/B/C）で許す上昇フレーム数 */
+  const riseMaxFrames = RISE_SPLIT_MAX_FRAMES[normalizeRiseSplitMode(riseSplitMode)]
   const writesByFrame = new Map()
   for (const w of writes) {
     const f = Math.round(w.time * playHz)
@@ -483,7 +561,10 @@ function detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels,
     if (tie) return Math.round(o.pitchSum / o.pitchFrames)
     return bestMidi
   }
-  const close = (ch, frame) => {
+  // reason: 音符が終わった理由（'silent' = 無音化 / 'pitch' = 音程変化 / 'retrigger' = 再トリガー書き込み /
+  // 'retriggerLevelJump' = 周波数下位レジスタ書き直し + レベル上昇 / 'levelJump' = 音量だけの再立ち上げ /
+  // 'end' = 曲末尾）。startReason は音符が始まった理由（'audible' は無音からの発音）
+  const close = (ch, frame, reason) => {
     const o = open.get(ch.id)
     if (!o) return
     open.delete(ch.id)
@@ -506,6 +587,8 @@ function detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels,
       startFrame: o.startFrame,
       endFrame: end,
       velocity: Math.round(o.velocity * 100) / 100,
+      startReason: o.startReason,
+      endReason: reason,
     })
   }
 
@@ -523,11 +606,15 @@ function detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels,
       const prevMidiF = prevAudible ? frequencyToMidi(prev.freq) : null
 
       let start = false
+      /** 新しい音符が始まった理由（start が true のときだけ入る） */
+      let startReason = null
       if (!prevAudible && curAudible) {
         start = true
+        startReason = 'audible'
       } else if (prevAudible && curAudible) {
         if (Math.abs(curMidiF - prevMidiF) >= 0.5) {
           start = true
+          startReason = 'pitch'
         } else if (ch.kind === 'pulse') {
           // 同じ高さ（半音未満の変化）のまま。
           // ・同じ周波数への再トリガー書き込み（同じ高さの連打）
@@ -561,21 +648,28 @@ function detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels,
             freqWrite &&
             cur.level - prev.level >= RETRIGGER_LEVEL_JUMP &&
             framesSinceStart > VELOCITY_PEAK_FRAMES
-          if (
-            (retrigger && (samePeriod || levelRise)) ||
-            retriggerLevelJump ||
-            levelJump
-          ) {
-            start = true
+          // splitReattacks: false のときは同音の再アタック（再トリガー書き込み・周波数下位レジスタの
+          // 書き直し・音量上昇）で音符を分割しない。音程が変わるとき（上の分岐）と無音からの発音は分割する
+          if (splitReattacks) {
+            if (retrigger && (samePeriod || levelRise)) {
+              start = true
+              startReason = 'retrigger'
+            } else if (retriggerLevelJump) {
+              start = true
+              startReason = 'retriggerLevelJump'
+            } else if (levelJump) {
+              start = true
+              startReason = 'levelJump'
+            }
           }
         }
       }
 
-      if (!curAudible && prevAudible) close(ch, f)
+      if (!curAudible && prevAudible) close(ch, f, 'silent')
       if (!curAudible) continue
 
       if (start) {
-        close(ch, f)
+        close(ch, f, startReason)
         // 音量はノートオン時の実効レベル（0..15）から算出する。三角波など音量一定の
         // チャンネルは ch.fixedVelocity（0.75）を使う。
         const velocity = ch.fixedVelocity ?? 0.25 + 0.6 * (cur.level / 15)
@@ -583,6 +677,7 @@ function detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels,
           startFrame: f,
           startMidi: Math.round(curMidiF),
           velocity,
+          startReason,
           peakUntil: f + VELOCITY_PEAK_FRAMES,
           pitchCounts: new Map(),
           pitchSum: 0,
@@ -594,19 +689,95 @@ function detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels,
       } else {
         const o = open.get(ch.id)
         if (o) {
-          // 音符が続いている間の音程を集計する（音名は close 時に最頻値で確定）
-          recordPitch(o, curMidiF)
-          // ノートオン直後の数フレームは、エンベロープで音量が立ち上がる途中の値を含めて
-          // ピーク音量を拾い velocity を更新する（例: MMC5 パルスの 3→8→10 のようなアタック）
-          if (ch.fixedVelocity == null && f <= o.peakUntil) {
-            o.velocity = Math.max(o.velocity, 0.25 + 0.6 * (cur.level / 15))
+          // 同音の再アタック（複数フレームかけて音量が立ち上がる）の検出:
+          // ノートオン直後（VELOCITY_PEAK_FRAMES 以内）のアタックの立ち上がりを除き、
+          // 連続したレベル上昇の累積が LEVEL_JUMP 以上になったら、上昇が始まったフレームで音符を分割する。
+          // 例: Majin Eiyuuden Wataru Gaiden 曲2 は $4003 を書かずに $4000 の音量を 3→5→7→9 と
+          // 3 フレームで上げ直して同音を再アタックする（+2 以上/フレーム、3 フレームで +6 以上）。
+          // 一方 Final Fantasy 1 は 4→5→…→11 と +1/フレームで 6 フレームかけて上げるスウェルがあり、
+          // これを再アタックと誤認しないよう、方式（A/B/C）で上昇の仕方を条件付ける。
+          // riseSplit（splitRise）が false のときは一切分割しない。
+          let riseSplit = false
+          if (splitRise && f - o.startFrame > VELOCITY_PEAK_FRAMES) {
+            if (cur.level > prev.level) {
+              const step = cur.level - prev.level
+              if (!o.rise) {
+                // 上昇開始: 前の音符を上昇開始時点で閉じるために、直前のフレームの状態を保存する
+                o.rise = {
+                  startFrame: f,
+                  baseLevel: prev.level,
+                  maxLevel: cur.level,
+                  maxStep: step,
+                  pitches: [curMidiF],
+                  snapshot: {
+                    pitchCounts: new Map(o.pitchCounts),
+                    pitchSum: o.pitchSum,
+                    pitchFrames: o.pitchFrames,
+                    startRun: o.startRun,
+                    velocity: o.velocity,
+                  },
+                }
+              } else {
+                o.rise.pitches.push(curMidiF)
+                if (cur.level > o.rise.maxLevel) o.rise.maxLevel = cur.level
+                if (step > o.rise.maxStep) o.rise.maxStep = step
+              }
+              // 方式 A: 1 フレームでも +2 以上の上げ幅がある（+1 中心のスウェルを除外）
+              // 方式 B/C: さらに上昇開始から 4/3 フレーム以内に累積 +LEVEL_JUMP へ到達
+              const riseFrames = f - o.rise.startFrame + 1
+              if (
+                o.rise.maxLevel - o.rise.baseLevel >= LEVEL_JUMP &&
+                o.rise.maxStep >= 2 &&
+                riseFrames <= riseMaxFrames
+              ) {
+                riseSplit = true
+              }
+            } else if (o.rise) {
+              // 上昇が止まった（条件を満たさなかった）→ トレモロ等として破棄する
+              o.rise = null
+            }
+          }
+          if (riseSplit) {
+            const rise = o.rise
+            const riseStart = rise.startFrame
+            // 前の音符を上昇開始時点の状態に戻して、そのフレームで閉じる
+            o.pitchCounts = rise.snapshot.pitchCounts
+            o.pitchSum = rise.snapshot.pitchSum
+            o.pitchFrames = rise.snapshot.pitchFrames
+            o.startRun = rise.snapshot.startRun
+            o.velocity = rise.snapshot.velocity
+            close(ch, riseStart, 'levelJump')
+            // 新しい音符を上昇開始フレームから作り、上昇中のフレームを音程の集計に反映する
+            const velocity = ch.fixedVelocity ?? 0.25 + 0.6 * (rise.maxLevel / 15)
+            const no = {
+              startFrame: riseStart,
+              startMidi: Math.round(rise.pitches[0]),
+              velocity,
+              startReason: 'levelJump',
+              peakUntil: f + VELOCITY_PEAK_FRAMES,
+              pitchCounts: new Map(),
+              pitchSum: 0,
+              pitchFrames: 0,
+              startRun: 0,
+              rise: null,
+            }
+            for (const mf of rise.pitches) recordPitch(no, mf)
+            open.set(ch.id, no)
+          } else {
+            // 音符が続いている間の音程を集計する（音名は close 時に最頻値で確定）
+            recordPitch(o, curMidiF)
+            // ノートオン直後の数フレームは、エンベロープで音量が立ち上がる途中の値を含めて
+            // ピーク音量を拾い velocity を更新する（例: MMC5 パルスの 3→8→10 のようなアタック）
+            if (ch.fixedVelocity == null && f <= o.peakUntil) {
+              o.velocity = Math.max(o.velocity, 0.25 + 0.6 * (cur.level / 15))
+            }
           }
         }
       }
     }
   }
   // 曲末尾まで開いている音符を閉じる
-  for (const ch of channels) close(ch, maxFrame)
+  for (const ch of channels) close(ch, maxFrame, 'end')
   notes.sort((a, b) => a.startFrame - b.startFrame)
   return notes
 }
@@ -625,9 +796,21 @@ export const DELAY_DEFAULTS = {
   maxDelayFrames: 30,
   /** ディレイとみなす連続一致音符数の下限 */
   minRun: 4,
-  /** 対応する音符の長さの許容差（フレーム） */
-  durationTolerance: 2,
-  /** 元の音符と遅れた音符が重なって鳴っている最小フレーム数（交互奏法を除外する） */
+  /**
+   * 対応する音符の長さの許容差（フレーム）。
+   * 遅延側の音符はエンベロープの減衰で元より 2〜3 フレーム短く検出されることがある
+   */
+  durationTolerance: 3,
+  /**
+   * 遅延（アタックの開始フレーム）の揺らぎの許容差（フレーム）。
+   * 同じ旋律でも先頭や一部の音で 1〜2 フレーム遅延がずれる曲がある
+   */
+  delayJitterFrames: 2,
+  /**
+   * ランの中で「元の音符と遅れた音符が重なって鳴っている」音符を 1 音以上必要とする下限（フレーム）。
+   * 音価が遅延より短いと個々の音符は重ならない（元の音符が終わってから遅れた音符が始まる）ため、
+   * 音符ごとではなくラン全体で判定する。ラン全体で一度も重ならない完全な交互奏法（アルペジオ）を除外する
+   */
   minOverlapFrames: 1,
   /** ラン内に必要な音程の種類（同音連打だけの偶然の一致を除外する） */
   minDistinctPitches: 2,
@@ -644,9 +827,22 @@ export const DELAY_PAIRS = [
  * 音符列からディレイ音符を検出する（音符は変更しない）。
  * 各ペアについて両方向（A→B、B→A）を調べ、遅れて鳴っている側の音符を返す。
  *
+ * 遅延（遅れている側の音符の開始 − 元の音符の開始）は、元の音符と遅れた音符が同じ音程で
+ * 1 対 1 に連続して対応しているかで判定する。
+ *   - 同じチャンネルの音符列のうち、遅れている側の連続する音符 dst[i..] が、元の側の連続する音符
+ *     src[j..] に同じ順序で 1 対 1 に対応すること（和声の偶然の一致や、同じ音程の反復を拾わない）
+ *   - 長さの差は durationTolerance まで許す（遅延側はエンベロープ減衰で少し短く検出される）
+ *   - 遅延の揺らぎは ±delayJitterFrames まで許す（同じ旋律でも一部の音で遅延がずれる曲がある）
+ *   - 同じ開始フレーム・同じ音程の音符（同時ユニゾン）はディレイ側とみなさない
+ *   - 個々の音符は重ならなくてもよい（音価が遅延より短いと、元の音符が終わってから遅れた音符が始まる）。
+ *     ただし、ラン全体で 1 音以上は重なって鳴っていること（完全な交互奏法・アルペジオを除外する）
+ *   - 同じ音程の対応が minRun 音以上連続し、minDistinctPitches 種類以上の音程を含むランだけをディレイとみなす
+ *   - 曲の一部だけディレイで、残りが別の旋律（対旋律）の曲では、対応が切れた区間は除去されない
+ *
  * @param {Array} notes 抽出済みの音符
  * @param {{ playHz?: number, maxDelayFrames?: number, minRun?: number, durationTolerance?: number,
- *           minOverlapFrames?: number, minDistinctPitches?: number, pairs?: string[][] }} [options]
+ *           delayJitterFrames?: number, minOverlapFrames?: number, minDistinctPitches?: number,
+ *           pairs?: string[][] }} [options]
  * @returns {{ removed: Set<object>, segments: Array<object> }}
  */
 export function detectDelayNotes(notes, options = {}) {
@@ -654,6 +850,10 @@ export function detectDelayNotes(notes, options = {}) {
   const maxDelayFrames = options.maxDelayFrames ?? DELAY_DEFAULTS.maxDelayFrames
   const minRun = options.minRun ?? DELAY_DEFAULTS.minRun
   const durationTolerance = options.durationTolerance ?? DELAY_DEFAULTS.durationTolerance
+  const delayJitterFrames = Math.max(
+    0,
+    options.delayJitterFrames ?? DELAY_DEFAULTS.delayJitterFrames,
+  )
   const minOverlapFrames = options.minOverlapFrames ?? DELAY_DEFAULTS.minOverlapFrames
   const minDistinctPitches = options.minDistinctPitches ?? DELAY_DEFAULTS.minDistinctPitches
 
@@ -670,65 +870,135 @@ export function detectDelayNotes(notes, options = {}) {
     const dst = notes.filter((n) => n.ch === dstId)
     if (src.length < minRun || dst.length < minRun) continue
 
+    // 同じ開始フレームに同じ音程の音符がある場合（同時ユニゾン）は、遅れて重ねるディレイではなく
+    // 2ch が同時に同じ音を鳴らしているだけなので、ディレイ側の音符（dst）とはみなさない。
+    // これが無いと、同じ音程の反復（例: C5 と C#5 を 4 フレームずつ繰り返す曲）で
+    // 「n 音後の同じ音」が遅延と誤判定され、両方向のランで両チャンネルとも消えてしまう。
+    const srcAtFrame = new Map()
+    for (const a of src) {
+      let set = srcAtFrame.get(a.startFrame)
+      if (!set) srcAtFrame.set(a.startFrame, (set = new Set()))
+      set.add(a.midi)
+    }
+
     let best = null
     for (let d = 1; d <= maxDelayFrames; d++) {
-      // src を (開始フレーム + d, 音程) で引ける索引にする
+      // src を (開始フレーム + d, 音程) で引ける索引にする（値は src の添字）
       const index = new Map()
-      for (const a of src) {
+      for (let j = 0; j < src.length; j++) {
+        const a = src[j]
         const key = `${a.startFrame + d}:${a.midi}`
         let arr = index.get(key)
         if (!arr) index.set(key, (arr = []))
-        arr.push(a)
+        arr.push(j)
       }
-      // dst の各音符が、src の対応する音符と同音程・同程度の長さで重なっているか
-      const hit = new Array(dst.length).fill(false)
+      // dst の各音符 i について、対応する src の音符の添字 j を探す。
+      // 遅延は ±delayJitterFrames 揺れることがあるので、b.startFrame + jj（jj = d - 実際の遅延）も見る
+      /** 対応する src の添字。対応なしは -1 */
+      const matchJ = new Array(dst.length).fill(-1)
+      /** 対応したときの実際の遅延（フレーム） */
+      const matchDelay = new Array(dst.length).fill(0)
       for (let i = 0; i < dst.length; i++) {
         const b = dst[i]
-        const arr = index.get(`${b.startFrame}:${b.midi}`)
-        if (!arr) continue
-        const matched = arr.some(
-          (a) =>
-            Math.abs(a.endFrame - a.startFrame - (b.endFrame - b.startFrame)) <= durationTolerance &&
-            Math.min(a.endFrame, b.endFrame) - b.startFrame >= minOverlapFrames,
-        )
-        if (matched) hit[i] = true
+        // 同時ユニゾンの音符はディレイ側ではない（同じ音程の反復を遅延と誤判定しない）
+        if (srcAtFrame.get(b.startFrame)?.has(b.midi)) continue
+        let bestJ = -1
+        let bestDiff = Infinity
+        for (let jj = -delayJitterFrames; jj <= delayJitterFrames; jj++) {
+          const arr = index.get(`${b.startFrame + jj}:${b.midi}`)
+          if (!arr) continue
+          for (const j of arr) {
+            const a = src[j]
+            const actualDelay = b.startFrame - a.startFrame
+            if (actualDelay < 1 || actualDelay > maxDelayFrames) continue
+            if (
+              Math.abs(a.endFrame - a.startFrame - (b.endFrame - b.startFrame)) >
+              durationTolerance
+            ) {
+              continue
+            }
+            // 同じ音符に複数候補があるときは、代表遅延 d に最も近いものを選ぶ
+            const diff = Math.abs(actualDelay - d)
+            if (diff < bestDiff) {
+              bestDiff = diff
+              bestJ = j
+              matchDelay[i] = actualDelay
+            }
+          }
+        }
+        matchJ[i] = bestJ
       }
-      // 一致が連続するランを求め、条件を満たすランだけで評価する
+      // 1 対 1 の連続対応（dst[i + k] が src[j + k] に対応）が続くランを求め、
+      // 条件を満たすランだけで評価する。添字のずれ（j - i）はランの中で一定
+      // （曲の途中に別の旋律が挟まって 2ch の音符数がずれても、その後のディレイ区間はランごとに拾える）。
+      // ずれが一定でない対応（和声の偶然の一致や、同じ音程の反復）はランにならない
       const runs = []
       let validCount = 0
+      let score = 0
       let i = 0
       while (i < dst.length) {
-        if (!hit[i]) {
+        if (matchJ[i] < 0) {
           i++
           continue
         }
-        let j = i
-        while (j < dst.length && hit[j]) j++
+        let j = i + 1
+        while (j < dst.length && matchJ[j] >= 0 && matchJ[j] === matchJ[i] + (j - i)) j++
         if (j - i >= minRun) {
           const run = dst.slice(i, j)
           const distinct = new Set(run.map((n) => n.midi)).size
-          if (distinct >= minDistinctPitches) {
-            runs.push(run)
+          // ラン全体で 1 音以上、元の音符と重なって鳴っていること（完全な交互奏法を除外する）
+          let hasOverlap = false
+          for (let k = i; k < j; k++) {
+            const a = src[matchJ[k]]
+            const b = dst[k]
+            if (Math.min(a.endFrame, b.endFrame) - b.startFrame >= minOverlapFrames) {
+              hasOverlap = true
+              break
+            }
+          }
+          if (distinct >= minDistinctPitches && hasOverlap) {
+            const delays = []
+            for (let k = i; k < j; k++) {
+              delays.push(matchDelay[k])
+              score += Math.abs(matchDelay[k] - d)
+            }
+            runs.push({ run, delays })
             validCount += run.length
           }
         }
         i = j
       }
-      // 有効なランの音符数が最大の遅延を採用（同数なら小さい遅延を優先）
-      if (validCount > 0 && (!best || validCount > best.validCount)) {
-        best = { d, runs, validCount }
+      // 有効なランの音符数が最大の遅延を採用。同数なら代表遅延 d と実際の遅延のずれが小さい方、
+      // それも同じなら小さい d を優先する
+      if (
+        validCount > 0 &&
+        (!best || validCount > best.validCount || (validCount === best.validCount && score < best.score))
+      ) {
+        best = { d, runs, validCount, score }
       }
     }
     if (!best) continue
 
-    for (const run of best.runs) {
+    for (const { run, delays } of best.runs) {
+      // セグメントの遅延は、ランの音符で最も多かった実際の遅延（同数なら先に現れた方）
+      const counts = new Map()
+      let delayFrames = best.d
+      let maxCount = 0
+      for (const v of delays) {
+        const c = (counts.get(v) ?? 0) + 1
+        counts.set(v, c)
+        if (c > maxCount) {
+          maxCount = c
+          delayFrames = v
+        }
+      }
       const fromFrame = run[0].startFrame
       const toFrame = run[run.length - 1].endFrame
       segments.push({
         source: srcId,
         target: dstId,
-        delayFrames: best.d,
-        delaySeconds: playHz ? Math.round((best.d / playHz) * 10000) / 10000 : null,
+        delayFrames,
+        delaySeconds: playHz ? Math.round((delayFrames / playHz) * 10000) / 10000 : null,
         fromFrame,
         toFrame,
         fromSeconds: playHz ? Math.round((fromFrame / playHz) * 1000) / 1000 : null,
@@ -761,6 +1031,163 @@ export function removeDelayNotes(notes, options = {}) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 下降スイープ（タム・バスドラ等のドラム／効果音）の除去
+// ---------------------------------------------------------------------------
+/**
+ * 下降スイープとみなす対象チャンネル（矩形波1・2 と三角波）。
+ * 三角波はベースにも使われるため、必ず条件（連続する短い下降列）を満たすものだけを除去する。
+ * 例: World Champ 曲1 は三角波で A#2→E2 の 6 音×1 フレームの下降をバスドラとして 0.6 秒ごとに鳴らす。
+ */
+const TOM_SWEEP_CHANNELS = ['pulse1', 'pulse2', 'triangle']
+/** 1 音あたりの最大フレーム数（60Hz で 2 フレーム = 約 33ms） */
+export const TOM_SWEEP_MAX_NOTE_FRAMES = 2
+/** 1 段の下降として許す半音数（1〜2 半音） */
+const TOM_SWEEP_MIN_STEP = 1
+const TOM_SWEEP_MAX_STEP = 2
+/** 除去する下降列の最小音数（3 音以上） */
+const TOM_SWEEP_MIN_RUN = 3
+/** 除去する下降列の最大音数（長すぎる旋律的な下降グリッサンドは対象外） */
+const TOM_SWEEP_MAX_RUN = 16
+/** 音量がこれ以上上がったら別ヒットの切れ目とみなす（FF3 の連続タムヒット対策） */
+const TOM_SWEEP_VELOCITY_JUMP = 0.08
+
+/**
+ * 矩形波1・2・三角波の「下降スイープ」音符（タム・バスドラなどのドラム／効果音）を除去した新しい音符列を返す
+ * （入力の notes は変更しない）。
+ *
+ * 一部のドライバは、ドラムのヒットを「1〜2 フレーム刻みで半音ずつ下降する 5〜6 音の連続」として鳴らす。
+ * - ハードウェアスイープ: Final Fantasy III 曲33/41 は `$4005=0x85` で APU に周期を増加させ、
+ *   1 フレームごとに音程が下がる（`$4007` のトリガーはヒット先頭のみ）
+ * - ソフトウェアスイープ: River City Ransom・Super Dodge Ball・Nintendo World Cup などは
+ *   `$4002`/`$4006` を 1〜2 フレームごとに書き換えて下降させる（リトリガーなし）
+ * - 三角波のバスドラ: World Champ 曲1 は三角波の `$400A`/`$400B` を毎フレーム書き換えて
+ *   A#2→E2 の 6 音×1 フレームで下降させる
+ *
+ * どちらも音符検出では「1〜2 フレームの下降音列」になるため、次の条件をすべて満たす連続列を除去する:
+ *   - 同じチャンネル（pulse1 / pulse2 / triangle）
+ *   - 前の音符の終了フレーム = 次の開始フレーム（隙間なし）
+ *   - 各音符の長さが TOM_SWEEP_MAX_NOTE_FRAMES（2 フレーム）以下
+ *   - 1 段あたり TOM_SWEEP_MIN_STEP〜TOM_SWEEP_MAX_STEP（1〜2 半音）の厳密な下降
+ *   - 連続音数が TOM_SWEEP_MIN_RUN（3）以上、TOM_SWEEP_MAX_RUN（16）以下
+ *   - 音量が TOM_SWEEP_VELOCITY_JUMP 以上上がったら別ヒットの切れ目として連続を区切る
+ *     （FF3 は次のヒットが音量最大に戻るため、下降が続いてもヒットごとに分かれる）
+ *
+ * 対象外の例: 往復アルペジオ（下降と上昇が混在）、上昇スイープ、17 音以上の長い下降グリッサンド、
+ * 1〜2 半音を超える急な下降（例: Target Renegade の三角波 45→40→35→30→25 は -5 半音刻みなので対象外）。
+ * 三角波の実際のベース音（下降しない音・長い音）も対象外。
+ *
+ * @param {Array} notes detectNotesFromApu の出力
+ * @returns {{ notes: Array, removedNotes: number, removedRuns: number, segments: Array<{ ch: string, startFrame: number, endFrame: number, notes: number, fromMidi: number, toMidi: number }> }}
+ */
+export function removeTomSweepNotes(notes) {
+  const removed = new Set()
+  const segments = []
+  for (const chId of TOM_SWEEP_CHANNELS) {
+    const list = notes
+      .filter((n) => n.ch === chId)
+      .sort((a, b) => a.startFrame - b.startFrame || a.endFrame - b.endFrame)
+    let chain = []
+    const flush = () => {
+      if (chain.length >= TOM_SWEEP_MIN_RUN && chain.length <= TOM_SWEEP_MAX_RUN) {
+        for (const n of chain) removed.add(n)
+        segments.push({
+          ch: chId,
+          startFrame: chain[0].startFrame,
+          endFrame: chain[chain.length - 1].endFrame,
+          notes: chain.length,
+          fromMidi: chain[0].midi,
+          toMidi: chain[chain.length - 1].midi,
+        })
+      }
+      chain = []
+    }
+    for (const n of list) {
+      const prev = chain[chain.length - 1]
+      const dur = n.endFrame - n.startFrame
+      const prevDur = prev ? prev.endFrame - prev.startFrame : Infinity
+      const step = prev ? prev.midi - n.midi : 0
+      const velocityJump = prev ? n.velocity - prev.velocity >= TOM_SWEEP_VELOCITY_JUMP : false
+      const continues =
+        prev &&
+        dur <= TOM_SWEEP_MAX_NOTE_FRAMES &&
+        prevDur <= TOM_SWEEP_MAX_NOTE_FRAMES &&
+        n.startFrame === prev.endFrame &&
+        step >= TOM_SWEEP_MIN_STEP &&
+        step <= TOM_SWEEP_MAX_STEP &&
+        !velocityJump
+      if (continues) {
+        chain.push(n)
+      } else {
+        flush()
+        if (dur <= TOM_SWEEP_MAX_NOTE_FRAMES) chain.push(n)
+      }
+    }
+    flush()
+  }
+  const out = removed.size ? notes.filter((n) => !removed.has(n)) : notes.slice()
+  segments.sort((a, b) => a.startFrame - b.startFrame)
+  return { notes: out, removedNotes: removed.size, removedRuns: segments.length, segments }
+}
+
+// ---------------------------------------------------------------------------
+// 微小な同音ノートの融合（疑似エンベロープ対策）
+// ---------------------------------------------------------------------------
+/** 微小音符とみなす最大の長さ（フレーム数）。前後のどちらかがこれ以下なら融合する */
+export const DEFAULT_MERGE_MICRO_MAX_FRAMES = 5
+/** 融合対象にする最大フレーム数の上限（設定ミス対策） */
+export const MAX_MERGE_MICRO_MAX_FRAMES = 30
+
+/**
+ * 微小な同音ノートを直前の同音ノートへ融合する（入力の notes は変更しない）。
+ *
+ * 一部のドライバ（例: Yoshi's Cookie 曲1）は、1 つの音符を「短い頭（3〜5 フレーム）＋本体」に分け、
+ * 頭の終わりで再トリガー書き込み（$4003/$4007 等）をせずに $4000/$400C の音量だけを上げ直して
+ * 本体を鳴らす。detectNotesFromApu はこれを「音量だけの再アタック（startReason: 'levelJump'）」として
+ * 2 音に分割するため、前後のどちらかが微小（maxFrames 以下）な levelJump 同音ペアは 1 音に融合する。
+ *
+ *   - 対象: 同じチャンネル・同じ音高・隙間 0 フレーム（prev.endFrame === cur.startFrame）で、
+ *     次の音符の開始理由が 'levelJump' のもの
+ *   - 次の音符が再トリガー書き込みで始まる同音連打（startReason: 'retrigger'、例: The Legend of Zelda）や、
+ *     周波数下位レジスタの書き直しを伴う再発音（'retriggerLevelJump'、例: Pooyan）は融合しない
+ *   - 前後とも maxFrames より長い同音連続（意図的な連打や刻み）も融合しない
+ *   - 融合後は前の音符の startFrame と velocity（最初のアタック）を維持し、endFrame を次の音符の終端まで伸ばす
+ *   - 融合後の音符がさらに次の音符と融合することもある（ペアごとに直前の元音符の長さで判定）
+ *
+ * @param {Array} notes detectNotesFromApu の出力
+ * @param {{ maxFrames?: number }} [options]
+ * @returns {{ notes: Array, mergedNotes: number }} mergedNotes は融合した回数（音符の減少数）
+ */
+export function mergeMicroNotes(notes, options = {}) {
+  const rawMax = Number.isFinite(options.maxFrames) ? options.maxFrames : DEFAULT_MERGE_MICRO_MAX_FRAMES
+  const maxFrames = Math.min(MAX_MERGE_MICRO_MAX_FRAMES, Math.max(0, Math.round(rawMax)))
+  const out = []
+  /** チャンネルごとの直前の音符（融合済みの塊）と、最後に取り込んだ元音符の長さ */
+  const lastByCh = new Map()
+  let mergedNotes = 0
+  for (const n of notes) {
+    const prev = lastByCh.get(n.ch)
+    if (
+      prev &&
+      maxFrames > 0 &&
+      n.startReason === 'levelJump' &&
+      prev.note.midi === n.midi &&
+      prev.note.endFrame === n.startFrame &&
+      Math.min(prev.segFrames, n.endFrame - n.startFrame) <= maxFrames
+    ) {
+      prev.note.endFrame = n.endFrame
+      prev.note.endReason = n.endReason
+      prev.segFrames = n.endFrame - n.startFrame
+      mergedNotes++
+      continue
+    }
+    const note = { ...n }
+    out.push(note)
+    lastByCh.set(n.ch, { note, segFrames: n.endFrame - n.startFrame })
+  }
+  return { notes: out, mergedNotes }
+}
+
 /**
  * NSF ファイルから指定曲の音符を抽出する。
  * 対象は矩形波1・2・三角波に加え、NSF ヘッダの expansion に応じて
@@ -768,9 +1195,19 @@ export function removeDelayNotes(notes, options = {}) {
  * 音符はチップの実際の状態（NsfPlayer で 1 フレームずつ進めたフレーム末の状態）から検出する。
  * 矩形波 2ch で同じ旋律を遅らせて重ねるディレイ（エコー）は、遅れて鳴っている側の音符を
  * 自動で除去する（options.removeDelay: false で無効）。
+ * 矩形波1・2・三角波の下降スイープ（タム・バスドラ等のドラム／効果音。1〜2 フレーム刻みで 1〜2 半音ずつ下降する 3〜16 音の連続）は
+ * options.removeTomSweeps（既定 true）で除去する。
+ * 微小な同音ノート（再トリガー書き込みなしの音量再立ち上げで分割されたもの）は
+ * 1 音に融合する（options.mergeMicroNotes: false で無効、options.mergeMicroMaxFrames: 最大フレーム数）。
+ * 同音の再アタック（再トリガー書き込み・周波数下位レジスタの書き直し・単発の音量ジャンプ。例: Zelda の同音連打）による
+ * 音符の分割は options.splitReattacks: false で無効にできる（音程の変化や無音からの発音では分割する）。
+ * 複数フレームかけての音量上昇（スウェル／段階的な再アタック）による分割は options.splitRise（既定 true）と
+ * options.riseSplitMode（'A' | 'B' | 'C'、既定 'C'）で切り替える。splitReattacks とは独立。
+ * options.stopOnSilenceFrames を指定すると、全チャンネルが無音のフレームがその数だけ続いた時点で
+ * 抽出を打ち切る（単発曲の末尾を seconds より手前で見つける。ループ曲や無音にならない曲では効果がない）。
  *
  * @param {Uint8Array} file NSF ファイルのバイト列
- * @param {{ song?: number, seconds?: number, removeDelay?: boolean, delayOptions?: object }} [options] song は 1 始まり
+ * @param {{ song?: number, seconds?: number, removeDelay?: boolean, delayOptions?: object, removeTomSweeps?: boolean, mergeMicroNotes?: boolean, mergeMicroMaxFrames?: number, splitReattacks?: boolean, splitRise?: boolean, riseSplitMode?: 'A' | 'B' | 'C', stopOnSilenceFrames?: number }} [options] song は 1 始まり
  *   （旧 options.writes は後方互換のため受け付けるが、チップ状態が必要なため使わない）
  * @returns {{
  *   info: import('@xromdev/nsf').NsfInfo,
@@ -782,6 +1219,7 @@ export function removeDelayNotes(notes, options = {}) {
  *   bass: Record<string, unknown>,
  *   tempo: Record<string, unknown>,
  *   delay: { enabled: boolean, detectedNotes: number, removedNotes: number, segments: Array<object> },
+ *   microMerge: { enabled: boolean, maxFrames: number, mergedNotes: number },
  * }}
  */
 export function extractNsfNotes(file, options = {}) {
@@ -795,22 +1233,78 @@ export function extractNsfNotes(file, options = {}) {
   const maxFrame = Math.ceil(seconds * playHz)
   const channels = channelsFor(info)
 
-  const { states, writes } = traceApuFrames(file, song, maxFrame, channels)
+  const stopOnSilenceFrames = Number.isFinite(options.stopOnSilenceFrames)
+    ? Math.max(0, Math.round(options.stopOnSilenceFrames))
+    : 0
+  const { states, writes } = traceApuFrames(file, song, maxFrame, channels, stopOnSilenceFrames)
+  // 無音が続いて早期に打ち切った場合は、実際に観測した最後のフレームを使う
+  const frames = states.length - 1
   const dropped = { pitchOutOfRange: 0, tooShort: 0 }
-  const tuning = estimateTuning(states, maxFrame, channels)
-  const detectedNotes = detectNotesFromApu(states, playHz, writes, maxFrame, dropped, channels, tuning)
+  const tuning = estimateTuning(states, frames, channels)
+  const splitReattacks = options.splitReattacks !== false
+  // 複数フレームかけての音量上昇による同音分割（rise 分割）。既定は有効・方式 C
+  const splitRise = options.splitRise !== false
+  const riseSplitMode = normalizeRiseSplitMode(options.riseSplitMode)
+  const detectedNotes = detectNotesFromApu(
+    states,
+    playHz,
+    writes,
+    frames,
+    dropped,
+    channels,
+    tuning,
+    splitReattacks,
+    splitRise,
+    riseSplitMode,
+  )
+
+  // 矩形波1・2・三角波の下降スイープ（タム・バスドラ等のドラム／効果音）を除去する。
+  // 音符列を整理してから後段（微小音符の融合・ディレイ除去・ベース判定）へ渡す
+  let notes = detectedNotes
+  const tomSweeps = {
+    enabled: options.removeTomSweeps !== false,
+    removedNotes: 0,
+    removedRuns: 0,
+    segments: [],
+  }
+  if (tomSweeps.enabled) {
+    const sweepResult = removeTomSweepNotes(detectedNotes)
+    if (sweepResult.removedNotes > 0) {
+      notes = sweepResult.notes
+      tomSweeps.removedNotes = sweepResult.removedNotes
+      tomSweeps.removedRuns = sweepResult.removedRuns
+      tomSweeps.segments = sweepResult.segments
+    }
+  }
+
+  // 微小な同音ノート（疑似エンベロープの音量再立ち上げで分割されたもの）を融合する。
+  const mergeEnabled = options.mergeMicroNotes !== false
+  const rawMaxFrames = Number.isFinite(options.mergeMicroMaxFrames)
+    ? Math.round(options.mergeMicroMaxFrames)
+    : DEFAULT_MERGE_MICRO_MAX_FRAMES
+  const microMerge = {
+    enabled: mergeEnabled,
+    maxFrames: Math.min(MAX_MERGE_MICRO_MAX_FRAMES, Math.max(0, rawMaxFrames)),
+    mergedNotes: 0,
+  }
+  if (mergeEnabled) {
+    const mergeResult = mergeMicroNotes(notes, { maxFrames: microMerge.maxFrames })
+    if (mergeResult.mergedNotes > 0) {
+      notes = mergeResult.notes
+      microMerge.mergedNotes = mergeResult.mergedNotes
+    }
+  }
 
   // 矩形波 2ch のディレイ（エコー）音符を除去する
   const delayEnabled = options.removeDelay !== false
   const delay = {
     enabled: delayEnabled,
-    detectedNotes: detectedNotes.length,
+    detectedNotes: notes.length,
     removedNotes: 0,
     segments: [],
   }
-  let notes = detectedNotes
   if (delayEnabled) {
-    const delayResult = removeDelayNotes(detectedNotes, {
+    const delayResult = removeDelayNotes(notes, {
       playHz,
       ...(options.delayOptions ?? {}),
     })
@@ -836,11 +1330,28 @@ export function extractNsfNotes(file, options = {}) {
     notes,
     playHz,
     dropped,
-    { totalWrites: writes.length, frames: maxFrame, delay, tuning },
+    { totalWrites: writes.length, frames, delay, microMerge, tomSweeps, splitReattacks, splitRise, riseSplitMode, tuning },
     channels,
   )
 
-  return { info, song, seconds, playHz, notes, stats, bass, tempo, delay, tuning }
+  return {
+    info,
+    song,
+    seconds,
+    frames,
+    playHz,
+    notes,
+    stats,
+    bass,
+    tempo,
+    delay,
+    microMerge,
+    tomSweeps,
+    splitReattacks,
+    splitRise,
+    riseSplitMode,
+    tuning,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1036,6 +1547,8 @@ export function recalculateStats(notes, baseStats, playHz) {
  *   options.lengthThreshold … レガートカット対象外にする長さのしきい値。
  *                           4分音符 = 1 とした拍の値（0.5 = 八分音符、2 = 2分音符、4 = 全音符。既定 0.75）。
  *                           抽出時の長さがしきい値以上（1 フレーム許容）の音には durationScale を掛けない
+ *   各音符には OpenPiano 用の pitch / time / duration / velocity / hand に加えて、
+ *   元の NSF チャンネル ID（ch）を付ける（MIDI エクスポートのチャンネル分離に使用。OpenPiano 側では無視される）
  */
 export function toOpenPianoNotes(notes, playHz, options = {}) {
   if (!notes.length) return []
@@ -1067,6 +1580,8 @@ export function toOpenPianoNotes(notes, playHz, options = {}) {
       duration: Math.max(minDuration, Math.round(seconds * 10000) / 10000),
       velocity: Math.round(Math.min(1, Math.max(0.01, n.velocity * volume * masterVolume)) * 100) / 100,
       hand: n.hand,
+      // 元の NSF チャンネル ID（MIDI エクスポートでチャンネルを分離するために引き継ぐ）
+      ch: n.ch,
     }
   })
 }

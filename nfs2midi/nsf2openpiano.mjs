@@ -9,7 +9,13 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { parseCliArgs, resolveNsfPath } from './src/lib/args.mjs'
-import { extractNsfNotes, toOpenPianoNotes, recalculateStats } from './src/extract.mjs'
+import {
+  extractNsfNotes,
+  toOpenPianoNotes,
+  recalculateStats,
+  DEFAULT_RISE_SPLIT_MODE,
+  normalizeRiseSplitMode,
+} from './src/extract.mjs'
 import { detectNsfLoop, buildLoopedNotes, LOOP_REPEATS } from './src/loop-detect.mjs'
 import {
   applyPianoExpression,
@@ -17,6 +23,10 @@ import {
   PEDAL_STYLES,
   DEFAULT_PIANO_DYNAMIC,
   DEFAULT_PEDAL_STYLE,
+  DEFAULT_TIMING_HUMANIZE_MS,
+  clampTimingHumanizeMs,
+  clampKeyTranspose,
+  transposeOpenPianoNotes,
 } from './src/piano-expression.mjs'
 import { connectOpenPiano, DEFAULT_OPENPIANO_DIR } from './src/openpiano-mcp.mjs'
 
@@ -27,8 +37,14 @@ const BOOLEAN_KEYS = [
   'list',
   'loop',
   'no-piano-expression',
+  'pedal',
   'no-pedal',
   'no-remove-delay',
+  'no-remove-tom-sweeps',
+  'no-merge-micro-notes',
+  'no-split-reattacks',
+  'no-rise-split',
+  'npx-openpiano',
 ]
 const opts = parseCliArgs(process.argv.slice(2), BOOLEAN_KEYS)
 
@@ -81,19 +97,37 @@ const rawThreshold = opts['length-threshold'] != null ? Number(opts['length-thre
 const lengthThreshold = Number.isFinite(rawThreshold)
   ? Math.min(4, Math.max(0.5, rawThreshold))
   : 0.75
-// ピアノ表現（piano-velocity による自動強弱・サスティンペダル）。既定は有効（強弱 mf / ペダル classical）
+// ピアノ表現（piano-velocity による自動強弱・サスティンペダル）。既定は有効（強弱 mf / ペダルなし）。
+// ペダルは --pedal を付けたときだけ付ける（--no-pedal は --pedal より優先・互換用）
 const pianoExpression = !opts['no-piano-expression']
 const pianoDynamic =
   typeof opts['piano-dynamic'] === 'string' && PIANO_DYNAMICS.includes(opts['piano-dynamic'])
     ? opts['piano-dynamic']
     : DEFAULT_PIANO_DYNAMIC
-const sustainPedal = !opts['no-pedal']
+const sustainPedal = Boolean(opts.pedal) && !opts['no-pedal']
 const pedalStyle =
   typeof opts['pedal-style'] === 'string' && PEDAL_STYLES.includes(opts['pedal-style'])
     ? opts['pedal-style']
     : DEFAULT_PEDAL_STYLE
+  // アタック揺らぎ（ヒューマナイズ、ms 0..100）。ベース以外の音符の開始時刻を、現在位置から後ろへ 0〜+この範囲でずらす
+const timingHumanizeMs =
+  opts['timing-humanize'] != null
+    ? clampTimingHumanizeMs(opts['timing-humanize'])
+    : DEFAULT_TIMING_HUMANIZE_MS
 // 矩形波2chのディレイ（同じ旋律を遅らせて重ねるエコー）音符を除去するか。既定は除去する
 const removeDelay = !opts['no-remove-delay']
+// 矩形波1・2・三角波の下降スイープ（タム・バスドラ等のドラム／効果音）を除去するか。既定は除去する
+const removeTomSweeps = !opts['no-remove-tom-sweeps']
+// 微小な同音ノート（前後どちらか 5 フレーム以下の levelJump 同音継続）を 1 音に融合するか。既定は融合する
+const mergeMicroNotes = !opts['no-merge-micro-notes']
+// 同音の再アタック（再トリガー書き込み・音量上昇など。例: Zelda の同音連打）を別の音符に分割するか。既定は分割する
+const splitReattacks = !opts['no-split-reattacks']
+// 音量の段階上昇（複数フレームかけての上げ直し。例: Final Fantasy 1 のスウェル）による同音分割。既定は有効・方式 C
+const splitRise = !opts['no-rise-split']
+const riseSplitMode =
+  opts['rise-split-mode'] != null ? normalizeRiseSplitMode(opts['rise-split-mode']) : DEFAULT_RISE_SPLIT_MODE
+// キーの上下（半音、-12〜12。0 = 原調）。送信直前に全音符の pitch を一律シフトする
+const keyTranspose = opts.key != null ? clampKeyTranspose(opts.key) : 0
 
 if (opts.list) {
   const { parseNsf } = await import('@xromdev/nsf')
@@ -121,9 +155,11 @@ function finalizeNotes(notesForOpenPiano, sourceNotes, tempo) {
     pedalStyle,
     beatSeconds: tempo?.beatSeconds ?? 0.5,
     masterVolume,
+    timingHumanizeMs,
   })
   pedals = expr.pedals
-  return expr.notes
+  // キーの上下は強弱・ペダルを元のキーで計算した後に pitch だけをシフトする
+  return transposeOpenPianoNotes(expr.notes, keyTranspose)
 }
 
 if (loopMode) {
@@ -132,7 +168,16 @@ if (loopMode) {
   )
   let probe
   try {
-    probe = detectNsfLoop(file, { song, probeLengths, removeDelay })
+    probe = detectNsfLoop(file, {
+      song,
+      probeLengths,
+      removeDelay,
+      removeTomSweeps,
+      mergeMicroNotes,
+      splitReattacks,
+      splitRise,
+      riseSplitMode,
+    })
   } catch (err) {
     console.error('NSF の解析に失敗しました:', err instanceof Error ? err.message : err)
     process.exit(1)
@@ -142,7 +187,16 @@ if (loopMode) {
     const loopEndFrame = probe.loopStartFrame + probe.periodFrames
     const endSeconds = Math.min(probe.seconds, (loopEndFrame + 1) / probe.playHz)
     // 検出したループに合わせて、イントロ + ループ 1 周分の音符を取り出す
-    const raw = extractNsfNotes(file, { song: probe.song, seconds: endSeconds, removeDelay })
+    const raw = extractNsfNotes(file, {
+      song: probe.song,
+      seconds: endSeconds,
+      removeDelay,
+      removeTomSweeps,
+      mergeMicroNotes,
+      splitReattacks,
+      splitRise,
+      riseSplitMode,
+    })
     // 送信前に「イントロ + ループ本体 × LOOP_REPEATS 周」を連結しておく
     // （OpenPiano 側ではシークなしで、つなぎ目もそのまま弾ける）
     const looped = buildLoopedNotes(
@@ -181,7 +235,16 @@ if (loopMode) {
     )
   } else {
     console.log('ループを検出できませんでした。先頭から曲末まで再生し、終わったら最初から繰り返します。')
-    extracted = extractNsfNotes(file, { song, seconds, removeDelay })
+    extracted = extractNsfNotes(file, {
+      song,
+      seconds,
+      removeDelay,
+      removeTomSweeps,
+      mergeMicroNotes,
+      splitReattacks,
+      splitRise,
+      riseSplitMode,
+    })
     opNotes = finalizeNotes(
       toOpenPianoNotes(extracted.notes, extracted.playHz, {
         masterVolume,
@@ -197,7 +260,16 @@ if (loopMode) {
   }
 } else {
   try {
-    extracted = extractNsfNotes(file, { song, seconds, removeDelay })
+    extracted = extractNsfNotes(file, {
+      song,
+      seconds,
+      removeDelay,
+      removeTomSweeps,
+      mergeMicroNotes,
+      splitReattacks,
+      splitRise,
+      riseSplitMode,
+    })
   } catch (err) {
     console.error('NSF の抽出に失敗しました:', err instanceof Error ? err.message : err)
     process.exit(1)
@@ -227,9 +299,12 @@ console.log(
 console.log(
   `音量: マスター ${Math.round(masterVolume * 100)}% / ベース ${Math.round(bassVolume * 100)}% / その他 ${Math.round(otherVolume * 100)}%  /  音の長さ倍率: ${Math.round(durationScale * 100)}%（しきい値 ${lengthThreshold}拍 以上は対象外）`,
 )
+console.log(
+  `キー: ${keyTranspose === 0 ? '原調（0 半音）' : `${keyTranspose > 0 ? '+' : ''}${keyTranspose} 半音（送信音符の音高を一律シフト）`}`,
+)
 if (pianoExpression) {
   console.log(
-    `ピアノ表現: 有効（強弱 ${pianoDynamic} / サスティンペダル ${sustainPedal ? `${pedalStyle}（${pedals.length} 区間）` : 'なし'}）  ※強弱はピアノ表現、全体音量はマスター音量を使用（ベース／その他の倍率は使用しません）`,
+    `ピアノ表現: 有効（強弱 ${pianoDynamic} / サスティンペダル ${sustainPedal ? `${pedalStyle}（${pedals.length} 区間）` : 'なし'} / アタック揺らぎ +0〜${timingHumanizeMs}ms）  ※強弱はピアノ表現、全体音量はマスター音量を使用（ベース／その他の倍率は使用しません）`,
   )
 } else {
   console.log('ピアノ表現: 無効（NSF の音量と上の音量倍率を使用）')
@@ -263,6 +338,30 @@ if (extracted.tuning && extracted.tuning.largeOffset) {
   console.log(
     `チューニング: A4 = ${t.a4Hz} Hz（${t.cents >= 0 ? '+' : ''}${t.cents} セント）— マスターピッチがずれているため、音符内で最も長く続いた音程で音名を補正`,
   )
+}
+console.log(
+  `同音再アタックの分割: ${extracted.splitReattacks === false ? '無効（同音の再トリガー・単発の音量上昇では分割しない）' : '有効（ゼルダ等の同音連打を別の音符に分割）'}`,
+)
+if (extracted.tomSweeps) {
+  const ts = extracted.tomSweeps
+  console.log(
+    `下降スイープの除去  : ${!ts.enabled ? '無効（タム等の下降スイープも音符として残す）' : ts.removedNotes ? `${ts.removedNotes} 音を除去（${ts.removedRuns} 列の下降スイープ）` : '有効（対象なし）'}`,
+  )
+}
+console.log(
+  `音量上昇の同音分割  : ${splitRise ? `有効（方式 ${riseSplitMode}: ${riseSplitMode === 'A' ? '+2 以上の上昇を含む' : riseSplitMode === 'B' ? 'A かつ 4 フレーム以内に +6 到達' : 'A かつ 3 フレーム以内に +6 到達'}）` : '無効（段階的な音量上昇では分割しない）'}`,
+)
+if (extracted.microMerge) {
+  const mm = extracted.microMerge
+  if (!mm.enabled) {
+    console.log('微小音符の融合: 無効（微小な同音ノートもそのまま演奏）')
+  } else if (!mm.mergedNotes) {
+    console.log(`微小音符の融合: 有効（対象なし、前後どちらか ${mm.maxFrames} フレーム以下の同音）`)
+  } else {
+    console.log(
+      `微小音符の融合: ${mm.mergedNotes} 音を前の同音に融合（前後どちらか ${mm.maxFrames} フレーム以下の同音継続）`,
+    )
+  }
 }
 if (extracted.delay) {
   const dl = extracted.delay
@@ -320,6 +419,8 @@ if (opts.json) {
         seconds: extracted.seconds,
         playHz,
         loop,
+        keyTranspose,
+        timingHumanizeMs,
         delay: extracted.delay,
         tuning: extracted.tuning,
         stats,
@@ -346,13 +447,22 @@ const autoplay = !opts['no-autoplay']
 let mcp
 try {
   console.log('\nOpenPiano MCP サーバーに接続中...')
+  // stdio は既定で npx -y openpiano（clone 不要）。--openpiano DIR を指定した場合だけリポジトリ起動にする
+  const useNpxOpenPiano = opts['npx-openpiano'] === true || typeof opts.openpiano !== 'string'
   mcp = await connectOpenPiano({
+    launch: useNpxOpenPiano ? 'npx' : 'repo',
     openpianoDir: typeof opts.openpiano === 'string' ? opts.openpiano : undefined,
     httpUrl: typeof opts.http === 'string' ? opts.http : undefined,
     port: typeof opts.port === 'string' ? opts.port : undefined,
   })
   console.log(
-    `接続モード: ${mcp.mode === 'stdio' ? `stdio（${typeof opts.openpiano === 'string' ? opts.openpiano : DEFAULT_OPENPIANO_DIR}）` : `http（${opts.http}）`}`,
+    `接続モード: ${
+      mcp.mode === 'stdio'
+        ? useNpxOpenPiano
+          ? 'stdio（npx -y openpiano）'
+          : `stdio（${typeof opts.openpiano === 'string' ? opts.openpiano : DEFAULT_OPENPIANO_DIR}）`
+        : `http（${opts.http}）`
+    }`,
   )
 } catch (err) {
   console.error(err instanceof Error ? err.message : err)
@@ -500,9 +610,17 @@ function printHelp() {
   --length-threshold V  レガートカット対象外のしきい値 0.5〜4（4分音符 = 1。既定: 0.75 = 付点八分音符相当）
   --no-piano-expression  ピアノ表現（piano-velocity による自動強弱・サスティンペダル）を無効にして NSF の音量をそのまま使う
   --piano-dynamic D  ピアノ表現の強弱 ppp/pp/p/mp/mf/f/ff/fff（既定: mf）
-  --no-pedal       サスティンペダルを付けない
+  --pedal          サスティンペダルを付ける（既定: 付けない）
+  --no-pedal       --pedal より優先してサスティンペダルを付けない（既定でもペダルなし）
   --pedal-style S  サスティンペダルのスタイル dry/classical/romantic/wet（既定: classical）
+  --timing-humanize MS  アタック揺らぎ（ヒューマナイズ、ms 0〜100。既定: 10。ベース以外の音符の開始時刻を後ろに 0〜+MS 揺らす。0 で無効）
+  --key N          キーの上下（半音、-12〜12 の整数。既定: 0 = 原調。送信音符の音高を一律シフト）
   --no-remove-delay  矩形波2chのディレイ（同じ旋律を遅らせて重ねるエコー）音符を除去しない（既定: 除去する）
+  --no-remove-tom-sweeps  矩形波1・2・三角波の下降スイープ（タム・バスドラ等のドラム／効果音。1〜2 フレーム刻みで下降する短い連続音）を音符から除去しない（既定: 除去する）
+  --no-merge-micro-notes  微小な同音ノート（前後どちらか 5 フレーム以下で、再トリガー書き込みなしの音量再立ち上げにより分割された同音継続）を 1 音に融合しない（既定: 融合する）
+  --no-split-reattacks    同音の再アタック（再トリガー書き込み・周波数下位レジスタの書き直し・単発の音量ジャンプ。例: ゼルダの同音連打）で音符を分割しない（既定: 分割する）
+  --no-rise-split         音量の段階上昇（複数フレームかけての上げ直し。例: Final Fantasy 1 のスウェル）による同音分割を行わない（既定: 行う）
+  --rise-split-mode M     音量上昇による同音分割の方式 A/B/C（既定: C。A=+2 以上の上昇を含む / B=A かつ 4 フレーム以内 / C=A かつ 3 フレーム以内に +6 到達）
   --loop           NSF のループを自動検出し、イントロ + ループ 10 周を連結して流しっぱなし再生（MCP 接続を維持）
   --probe S        --loop のループ検出に使うエミュレーション長（秒）。未指定時は 120 秒 → 見つからなければ 240 秒
   --title T        OpenPiano に表示するタイトル（既定: "<NSFタイトル> - Song N"）
@@ -510,7 +628,8 @@ function printHelp() {
   --no-autoplay    ロードのみ（自動再生しない）
   --dry-run        抽出結果だけ表示し、MCP には接続しない
   --json FILE      抽出結果（notes と OpenPiano 用 notes）を JSON に保存
-  --openpiano DIR  OpenPiano リポジトリのパス（既定: ${DEFAULT_OPENPIANO_DIR}）
+  --openpiano DIR  OpenPiano リポジトリのパス（指定した場合は stdio をリポジトリ起動にする。既定: ${DEFAULT_OPENPIANO_DIR}）
+  --npx-openpiano  stdio で npx -y openpiano を子プロセス起動する（OpenPiano リポジトリ不要。既定）
   --port N         OpenPiano MCP ブリッジのポート（stdio モードで子プロセスに渡す）
   --http URL       既存の OpenPiano MCP HTTP サーバーに接続（例: http://127.0.0.1:4177/mcp）
   --wait S         ブラウザタブの接続を待つ秒数（既定: 8）

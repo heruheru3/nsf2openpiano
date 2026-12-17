@@ -100,7 +100,7 @@ body {
 /* ---------- レイアウト ---------- */
 .layout {
   display: grid;
-  grid-template-columns: 300px minmax(0, 1fr) 330px;
+  grid-template-columns: 300px minmax(0, 1fr) 350px;
   gap: 16px;
   align-items: start;
   max-width: 1360px;
@@ -658,11 +658,14 @@ input[type='checkbox'] {
 
 .fav-toolbar {
   display: flex;
-  justify-content: flex-end;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
   margin-bottom: 8px;
 }
 
 .fav-sort-tabs {
+  align-self: flex-end;
   margin-bottom: 0;
   padding: 2px;
 }
@@ -907,15 +910,711 @@ input[type='checkbox'] {
   pointer-events: none;
 }
 
-.transport {
+/* 再生・停止ボタン（一番上）＋前へ／次へ・自動曲送り・シャッフル再生のアイコンボタン */
+.play-controls {
+  display: flex;
+  align-items: stretch;
+  gap: 5px;
+  margin-bottom: 12px;
+}
+
+.play-controls .btn {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 11px 4px;
+  border-radius: 11px;
+  font-size: 14px;
+  white-space: nowrap;
+}
+
+.play-controls #play-button {
+  flex: 1 1 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  padding: 11px 4px;
+}
+
+.play-controls #stop-button {
+  flex: 0 0 auto;
+  padding: 11px 5px;
+}
+
+.play-controls .btn.icon {
+  flex: 0 0 28px;
+  width: 28px;
+  padding: 0;
+}
+
+.play-controls .btn.icon svg {
+  display: block;
+  pointer-events: none;
+}
+
+/* トグルボタン（自動曲送り・シャッフル再生）: ON のとき金色で強調 */
+.play-controls .btn.toggle {
+  color: var(--muted);
+}
+
+.play-controls .btn.toggle.on {
+  background: var(--gold-bg);
+  border-color: var(--gold);
+  color: var(--gold-strong);
+}
+
+.play-controls .btn.toggle.on:hover:not(:disabled) {
+  background: rgba(230, 192, 122, 0.22);
+  border-color: var(--gold-strong);
+}
+
+@media (max-width: 720px) {
+  .play-controls {
+    flex-wrap: wrap;
+  }
+  .play-controls #play-button {
+    flex: 1 1 90px;
+    font-size: 14px;
+  }
+  .play-controls .btn.icon {
+    flex: 0 0 32px;
+    width: 32px;
+  }
+}
+
+/* ピアノロール拡大ポップアップの再生ボタン枠（元画面の再生ボタン枠と同じ 6 ボタンを小さめに並べる） */
+.pianoroll-popup-play-controls {
+  flex: 0 0 auto;
+  margin-bottom: 0;
+  gap: 3px;
+}
+
+.pianoroll-popup-play-controls .btn {
+  flex: 0 0 auto;
+  padding: 4px 9px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.pianoroll-popup-play-controls .btn.icon {
+  flex: 0 0 26px;
+  width: 26px;
+  padding: 0;
+}
+
+.pianoroll-popup-play-controls #pianoroll-popup-play {
+  font-size: 12.5px;
+  padding: 4px 10px;
+}
+
+.pianoroll-popup-play-controls #pianoroll-popup-stop {
+  padding: 4px 9px;
+}
+
+/* マスター音量・キー（半音）のスライダー */
+.key-options {
+  margin-top: 12px;
+}
+
+/* その他の設定（トグルで開閉） */
+.more-options {
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel-2);
+}
+
+.more-options > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.more-options > summary::-webkit-details-marker {
+  display: none;
+}
+
+.more-options > summary::before {
+  content: '▸';
+  color: var(--gold);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.more-options[open] > summary::before {
+  content: '▾';
+}
+
+.more-options > summary:hover {
+  color: var(--text);
+}
+
+.more-options .options {
+  padding: 2px 10px 10px;
+  margin-bottom: 0;
+}
+
+/* チェックと数値入力を同じラインに並べる（ループ再生・フェードアウト） */
+.options .inline-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+.options .inline-option .num {
+  margin-left: auto;
+  gap: 5px;
+}
+
+.options .inline-option .num input {
+  margin-left: 0;
+  width: 58px;
+  padding: 4px 6px;
+  font-size: 12px;
+  text-align: right;
+}
+
+/* ピアノロール（html-midi-player の <midi-visualizer>、選択中の曲の先頭プレビュー） */
+.pianoroll-box {
+  margin-bottom: 12px;
+  padding: 8px 10px 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel-2);
+}
+
+.pianoroll-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.pianoroll-head > span:first-child {
+  flex: none;
+  white-space: nowrap;
+}
+
+.pianoroll-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  color: var(--faint);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+#pianoroll {
+  display: block;
+  width: 100%;
+}
+
+/* ピアノロール上部のツールボタン（− / ＋ / ⤢ 拡大） */
+.pianoroll-tool {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--gold);
+  font-family: inherit;
+  font-size: 10.5px;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pianoroll-tool:hover:not(:disabled) {
+  background: var(--gold-bg);
+  border-color: var(--gold);
+}
+
+.pianoroll-tool:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.pianoroll-tool-group {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pianoroll-tool-group .pianoroll-tool {
+  min-width: 22px;
+  padding: 2px 5px;
+  font-size: 12px;
+  line-height: 1.25;
+}
+
+/* ライブラリが slot に挿入する Light DOM 部分（横スクロールはライブラリ側で auto・縦は曲の音域に合わせて全体表示） */
+#pianoroll .piano-roll-visualizer {
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(230, 192, 122, 0.5) rgba(255, 255, 255, 0.04);
+}
+
+#pianoroll svg,
+#pianoroll-large svg {
+  display: block;
+  cursor: pointer;
+}
+
+/* サスティンペダル（CC64）の帯（ピアノロール下・横スクロールはピアノロールに同期） */
+.pianoroll-pedal-viewport {
+  height: 12px;
+  margin-top: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border);
+  cursor: pointer;
+}
+
+.pianoroll-pedal-track {
+  position: relative;
+  height: 100%;
+}
+
+.pianoroll-pedal-span {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  border-radius: 2px;
+  background: rgba(230, 192, 122, 0.45);
+}
+
+.pianoroll-pedal-span.active {
+  background: rgba(255, 241, 200, 0.95);
+}
+
+.pianoroll-pedal-cursor {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(255, 241, 200, 0.9);
+  pointer-events: none;
+}
+
+/* ピアノロールの拡大ポップアップ（<dialog>） */
+.pianoroll-popup {
+  width: min(94vw, 1240px);
+  max-width: 94vw;
+  max-height: 90vh;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.65);
+  overflow: hidden;
+}
+
+.pianoroll-popup::backdrop {
+  background: rgba(0, 0, 0, 0.62);
+}
+
+.pianoroll-popup[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.pianoroll-popup-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.pianoroll-popup-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.pianoroll-popup-tools {
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.pianoroll-popup-tools .pianoroll-tool {
+  min-width: 22px;
+  padding: 2px 7px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.pianoroll-key-value {
+  min-width: 46px;
+  padding: 0 2px;
+  text-align: center;
+  color: var(--gold);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.pianoroll-popup-title {
+  flex: none;
+  color: var(--gold);
+  font-size: 14px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.pianoroll-popup-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  padding: 12px 14px 6px;
+  overflow: hidden;
+}
+
+#pianoroll-large {
+  display: flex;
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 0;
+}
+
+#pianoroll-large .piano-roll-visualizer {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(230, 192, 122, 0.5) rgba(255, 255, 255, 0.04);
+}
+
+.pianoroll-popup > .pianoroll-pedal-viewport {
+  flex: none;
+  height: 16px;
+  margin: 0 14px 12px;
+}
+
+/* 設定ポップアップ（<dialog>） */
+.settings-popup {
+  width: min(94vw, 580px);
+  max-width: 94vw;
+  max-height: 90vh;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.65);
+  overflow: hidden;
+}
+
+.settings-popup::backdrop {
+  background: rgba(0, 0, 0, 0.62);
+}
+
+.settings-popup[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-popup-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-popup-title {
+  margin: 0;
+  font-family: var(--serif);
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--gold-strong);
+}
+
+.settings-popup-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(230, 192, 122, 0.5) rgba(255, 255, 255, 0.04);
+}
+
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-section h3 {
+  margin: 0;
+  color: var(--gold);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.settings-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.settings-field > span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.settings-field input[type='text'],
+.settings-field input[type='number'] {
+  width: 100%;
+  text-align: left;
+}
+
+.settings-field select {
+  width: 100%;
+  padding: 8px 10px;
+  font-size: 12.5px;
+}
+
+.settings-presets {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-top: 10px;
 }
 
-.transport .btn {
-  flex: 1 1 auto;
+.settings-radio-row {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.settings-radio-row label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.settings-radio-row input[type='radio'] {
+  flex: none;
+  margin-top: 3px;
+  accent-color: var(--gold);
+  cursor: pointer;
+}
+
+.settings-radio-row b {
+  color: var(--gold-strong);
+  font-family: var(--mono);
+  font-weight: 600;
+}
+
+.settings-subfields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel-2);
+}
+
+.settings-hint {
+  margin: 0;
+  color: var(--faint);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.settings-hint code,
+.settings-radio-row code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--gold);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.settings-status {
+  padding: 7px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--panel-2);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.settings-status.ok {
+  color: var(--ok);
+  border-color: rgba(147, 211, 154, 0.45);
+}
+
+.settings-status.warn {
+  color: var(--gold);
+  border-color: rgba(230, 192, 122, 0.45);
+}
+
+.settings-status.bad {
+  color: var(--danger);
+  border-color: rgba(224, 143, 122, 0.45);
+}
+
+.settings-message {
+  padding: 8px 10px;
+  border: 1px solid rgba(147, 211, 154, 0.45);
+  border-radius: 8px;
+  background: rgba(147, 211, 154, 0.1);
+  color: var(--ok);
+  font-size: 12px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.settings-message.error {
+  border-color: rgba(224, 143, 122, 0.5);
+  background: rgba(224, 143, 122, 0.12);
+  color: var(--danger);
+}
+
+.settings-footer {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+}
+
+/* 初回の音声保留を案内するポップアップ（<dialog>） */
+.notice-popup {
+  width: min(92vw, 470px);
+  max-width: 92vw;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.65);
+  overflow: hidden;
+}
+
+.notice-popup::backdrop {
+  background: rgba(0, 0, 0, 0.62);
+}
+
+.notice-popup[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.notice-popup-head {
+  padding: 14px 18px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.notice-popup-title {
+  margin: 0;
+  font-family: var(--serif);
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--gold-strong);
+}
+
+.notice-popup-body {
+  padding: 14px 18px;
+  font-size: 13px;
+  line-height: 1.75;
+}
+
+.notice-popup-body p {
+  margin: 0;
+}
+
+.notice-popup-body b {
+  color: var(--gold-strong);
+}
+
+.notice-popup-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding: 0 18px 14px;
+}
+
+/* 曲の変換・送信中のローディング表示（再生ボタンの下） */
+.play-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--gold-bg);
+  color: var(--gold-strong);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.play-loading #play-loading-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.play-loading .spinner {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: play-loading-spin 0.8s linear infinite;
+}
+
+@keyframes play-loading-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .play-loading .spinner {
+    animation-duration: 2.4s;
+  }
 }
 
 .seek-row {
@@ -999,6 +1698,27 @@ input[type='checkbox'] {
   box-shadow: 0 0 0 3px rgba(224, 143, 122, 0.18);
 }
 
+.conn.warn {
+  color: var(--gold);
+}
+
+.conn.warn::before {
+  background: var(--gold);
+  box-shadow: 0 0 0 3px rgba(230, 192, 122, 0.18);
+}
+
+/* ブラウザの自動再生制限で音声が保留されているときの案内（初回のみ） */
+.sound-held {
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(230, 192, 122, 0.55);
+  border-radius: 8px;
+  background: rgba(230, 192, 122, 0.12);
+  color: var(--gold-strong);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
 .kv {
   display: grid;
   grid-template-columns: 64px minmax(0, 1fr);
@@ -1053,4 +1773,174 @@ input[type='checkbox'] {
 .list::-webkit-scrollbar-track,
 .song-list::-webkit-scrollbar-track {
   background: transparent;
+}
+
+/* ---------- 設定の図解ヘルプ（吹き出し） ---------- */
+.help-dot {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: help;
+  transition:
+    color 0.12s ease,
+    border-color 0.12s ease,
+    background 0.12s ease;
+}
+
+.has-help:hover .help-dot,
+.has-help:focus-within .help-dot {
+  color: var(--gold-strong);
+  border-color: var(--gold);
+  background: var(--gold-bg);
+}
+
+.help-tooltip {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 3000;
+  width: 318px;
+  max-width: calc(100vw - 16px);
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: #1c1814;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.55;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.55);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+
+.help-tooltip.visible {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.help-tooltip::before {
+  content: '';
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  background: #1c1814;
+  transform: rotate(45deg);
+  left: var(--help-arrow-x, 24px);
+}
+
+.help-tooltip[data-placement='bottom']::before {
+  top: -6px;
+  border-left: 1px solid var(--border-strong);
+  border-top: 1px solid var(--border-strong);
+}
+
+.help-tooltip[data-placement='top']::before {
+  bottom: -6px;
+  border-right: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-strong);
+}
+
+.help-title {
+  margin-bottom: 4px;
+  color: var(--gold-strong);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.help-desc {
+  margin: 0;
+}
+
+.help-figure {
+  margin: 8px 0 0;
+  padding: 7px 8px 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+
+.help-figure svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.help-figure figcaption {
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.help-note {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.help-mode-table {
+  width: 100%;
+  margin-top: 8px;
+  border-collapse: collapse;
+  font-size: 10.5px;
+}
+
+.help-mode-table th,
+.help-mode-table td {
+  padding: 4px;
+  border-bottom: 1px solid var(--border);
+  text-align: center;
+}
+
+.help-mode-table th {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.help-mode-table th:first-child,
+.help-mode-table td:first-child {
+  text-align: left;
+}
+
+.help-mode-table td b {
+  color: var(--text);
+  font-family: var(--mono);
+  font-weight: 600;
+}
+
+.help-mode-table td small {
+  display: block;
+  color: var(--muted);
+  font-size: 9.5px;
+  line-height: 1.35;
+}
+
+.help-mode-table .yes {
+  color: var(--ok);
+  font-weight: 700;
+}
+
+.help-mode-table .no {
+  color: var(--faint);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .help-dot,
+  .help-tooltip {
+    transition: none;
+  }
 }

@@ -8,6 +8,10 @@
 //     オフのときは toOpenPianoNotes が付けた従来の velocity（音量倍率・マスター音量込み）をそのまま使う。
 //   - サスティンペダル: assignSustainPedal() が全声部の音符から和声を推定し、CC64 イベント列を返す。
 //     OpenPiano の play_music が受け取る pedals: [{ time, duration }]（秒）の区間へ変換する。
+//     ペダルは既定で付けない（options.pedal === true のときだけ生成する。GUI の「ペダル」チェックは既定 OFF）。
+//   - アタック揺らぎ（ヒューマナイズ）: ベース以外の音符の開始時刻を、現在位置から後ろ（+方向）へ
+//     0〜+timingHumanizeMs（ms）の範囲で決定的にずらす（ベースは動かさない）。同時和音の各音のアタックが
+//     人間らしい揺らぎが出るとともに、OpenPiano の「同時押しで手が届かない」判定も緩和される。
 //   - 拍への変換にはテンポ推定の beatSeconds（4分音符の秒数）を使う。拍子は 4/4 固定。
 import { assignPianoVelocities, assignSustainPedal } from '../vendor/piano-velocity/src/index.mjs'
 
@@ -15,6 +19,64 @@ export const PIANO_DYNAMICS = ['ppp', 'pp', 'p', 'mp', 'mf', 'f', 'ff', 'fff']
 export const PEDAL_STYLES = ['dry', 'classical', 'romantic', 'wet']
 export const DEFAULT_PIANO_DYNAMIC = 'mf'
 export const DEFAULT_PEDAL_STYLE = 'classical'
+
+// アタック揺らぎ（タイミングのヒューマナイズ、ms）。0 で無効、ベースは動かさない
+export const DEFAULT_TIMING_HUMANIZE_MS = 10
+export const MAX_TIMING_HUMANIZE_MS = 100
+/** アタック揺らぎ用の固定シード（同じ曲・同じ設定なら毎回同じ揺らぎになる） */
+const TIMING_HUMANIZE_SEED = 0x9e3779b9
+
+/** アタック揺らぎ（ms）を 0〜100 の整数に丸める（非数は fallback） */
+export function clampTimingHumanizeMs(value, fallback = DEFAULT_TIMING_HUMANIZE_MS) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(MAX_TIMING_HUMANIZE_MS, Math.max(0, Math.round(n)))
+}
+
+/** 決定論的な [0, 1) 乱数（mulberry32）。シード固定で同じ入力なら同じ結果になる */
+function createTimingRandom(seed) {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+// キーの上下（トランスポーズ、半音）。-12〜+12 の整数、0 = 原調
+export const KEY_TRANSPOSE_MIN = -12
+export const KEY_TRANSPOSE_MAX = 12
+export const DEFAULT_KEY_TRANSPOSE = 0
+/** OpenPiano の play_music が受け付ける MIDI ピッチの範囲（A0〜C8） */
+const OPENPIANO_MIN_PITCH = 21
+const OPENPIANO_MAX_PITCH = 108
+
+/** キーの上下（半音）を -12..12 の整数に丸める（非数は fallback） */
+export function clampKeyTranspose(value, fallback = DEFAULT_KEY_TRANSPOSE) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(KEY_TRANSPOSE_MAX, Math.max(KEY_TRANSPOSE_MIN, Math.round(n)))
+}
+
+/**
+ * OpenPiano に送る音符のピッチを一律に半音シフトする（キーの上下）。
+ * 強弱・ペダルは元のキーで計算済みの音符に対して、送信直前にピッチだけを変える。
+ * シフト後に OpenPiano の有効範囲（21..108）を外れる音符は送れないため除外する。
+ */
+export function transposeOpenPianoNotes(opNotes, semitones) {
+  const shift = clampKeyTranspose(semitones)
+  if (!shift || !Array.isArray(opNotes)) return opNotes
+  const out = []
+  for (const note of opNotes) {
+    const pitch = note.pitch + shift
+    if (pitch >= OPENPIANO_MIN_PITCH && pitch <= OPENPIANO_MAX_PITCH) {
+      out.push({ ...note, pitch })
+    }
+  }
+  return out
+}
 
 const round = (value, digits) => {
   const k = 10 ** digits
@@ -31,10 +93,11 @@ const round = (value, digits) => {
  * @param {{
  *   enabled?: boolean,       // false なら何も変更しない（従来の velocity のまま、ペダルなし）
  *   dynamic?: string,        // ppp..fff（既定 mf）
- *   pedal?: boolean,         // サスティンペダルを付けるか（既定 true）
+ *   pedal?: boolean,         // サスティンペダルを付けるか（既定 false = 付けない。付けるときは true）
  *   pedalStyle?: string,     // dry | classical | romantic | wet（既定 classical）
  *   beatSeconds?: number,    // 4分音符の秒数（テンポ推定の値。既定 0.5 = 120 BPM）
  *   masterVolume?: number,   // マスター音量（0..1、既定 1）。ピアノ表現の velocity にも掛ける
+ *   timingHumanizeMs?: number, // アタック揺らぎ（ms、0〜100、既定 10）。ベース以外の音符の開始時刻を後ろに 0〜+この範囲でずらす
  * }} [options]
  * @returns {{ notes: Array, pedals: Array<{ time: number, duration: number }> }}
  */
@@ -52,6 +115,8 @@ export function applyPianoExpression(opNotes, sourceNotes, options = {}) {
   const masterVolume = Number.isFinite(options.masterVolume)
     ? Math.min(1, Math.max(0, options.masterVolume))
     : 1
+  // アタック揺らぎ（タイミングのヒューマナイズ、ms）
+  const timingHumanizeMs = clampTimingHumanizeMs(options.timingHumanizeMs)
 
   // piano-velocity の入力（拍単位）。ベース声部だけ role: 'bass' を明示し、
   // それ以外は同時発音の最高音を旋律とする推定に任せる。
@@ -82,9 +147,10 @@ export function applyPianoExpression(opNotes, sourceNotes, options = {}) {
     }
   })
 
-  // サスティンペダル: CC64 イベント列（on/off）を OpenPiano の pedals（秒）へ変換する
+  // サスティンペダル: CC64 イベント列（on/off）を OpenPiano の pedals（秒）へ変換する。
+  // ペダルは既定で付けない（options.pedal === true のときだけ生成する）
   let pedals = []
-  if (options.pedal !== false) {
+  if (options.pedal === true) {
     const { events } = assignSustainPedal(pvNotes, {
       tempoBpm: 60 / beatSeconds,
       style: pedalStyle,
@@ -114,5 +180,19 @@ export function applyPianoExpression(opNotes, sourceNotes, options = {}) {
     }
   }
 
-  return { notes, pedals }
+  // アタックのヒューマナイズ: ベース以外の音符の開始時刻を、現在位置から後ろ（+方向）へ 0〜+timingHumanizeMs の範囲で
+  // 決定的にずらす（後ろ方向のみ）。ベース音符は動かさない。
+  // 和音の各音がわずかに後ろへずれることで OpenPiano の同時押し判定も緩和される。
+  let outNotes = notes
+  if (timingHumanizeMs > 0) {
+    const random = createTimingRandom(TIMING_HUMANIZE_SEED)
+    const range = timingHumanizeMs / 1000
+    outNotes = notes.map((note, i) => {
+      if (sourceNotes?.[i]?.bass) return note
+      const shift = random() * range
+      return { ...note, time: round(Math.max(0, note.time + shift), 4) }
+    })
+  }
+
+  return { notes: outNotes, pedals }
 }

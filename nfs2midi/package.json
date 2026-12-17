@@ -9,10 +9,15 @@
     "dump": "node src/dump-writes.mjs",
     "extract": "node src/extract-notes.mjs",
     "play": "node nsf2openpiano.mjs",
-    "gui": "node gui-server.mjs"
+    "gui": "node gui-server.mjs",
+    "build:pianoroll": "esbuild node_modules/html-midi-player/dist/esm/index.js --bundle --format=esm --minify --outfile=public/vendor/html-midi-player.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@xromdev/nsf": "^0.4.1"
+    "@xromdev/nsf": "^0.4.1",
+    "html-midi-player": "1.6.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   }
 }

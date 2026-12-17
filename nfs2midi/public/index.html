@@ -20,9 +20,34 @@
         </div>
       </div>
       <div class="top-actions">
+        <button
+          id="midi-export-button"
+          class="btn ghost"
+          type="button"
+          disabled
+          title="選択中の曲を現在の設定で標準 MIDI ファイル（.mid）として保存"
+          aria-label="選択中の曲を MIDI ファイルとしてエクスポート"
+        >
+          midi💾
+        </button>
         <a id="openpiano-link" class="btn ghost" href="http://127.0.0.1:5173/" target="_blank" rel="noopener">
           OpenPiano を開く ↗
         </a>
+        <button
+          id="settings-button"
+          class="btn ghost"
+          type="button"
+          title="設定（OpenPiano を開く URL・MCP 接続）"
+          aria-label="設定を開く"
+          aria-haspopup="dialog"
+          aria-controls="settings-popup"
+        >
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3.2" />
+            <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.02A1.7 1.7 0 0 0 10.11 3V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.02a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1.04z" />
+          </svg>
+          設定
+        </button>
       </div>
     </header>
 
@@ -86,6 +111,7 @@
               <button id="fav-sort-added" class="song-tab active" type="button" role="tab" aria-selected="true">追加順</button>
               <button id="fav-sort-az" class="song-tab" type="button" role="tab" aria-selected="false">A-Z</button>
             </div>
+            <div id="fav-index" class="file-index fav-index" role="group" aria-label="お気に入りの ABC インデックス"></div>
           </div>
           <ul id="favorite-list" class="favorite-list"></ul>
           <p id="favorites-empty" class="empty hidden">
@@ -96,103 +122,37 @@
 
       <section class="panel play-panel">
         <h2><span class="step">3</span>再生</h2>
-        <div class="options">
-          <label class="check">
-            <input id="loop-check" type="checkbox" checked />
-            ループ再生（自動検出）
-          </label>
-          <label class="num">
-            長さ（ループ OFF 時）
-            <input id="seconds-input" type="number" min="1" max="600" value="30" />
-            秒
-          </label>
-          <label class="check">
-            <input id="fade-out-check" type="checkbox" checked />
-            曲の切り替え・停止時にフェードアウト
-          </label>
-          <label class="num">
-            フェードアウト
-            <input id="fade-out-ms-input" type="number" min="0" max="2000" step="50" value="300" />
-            ms
-          </label>
-          <label class="check">
-            <input id="piano-expression-check" type="checkbox" checked />
-            ピアノ表現を自動調整（強弱・サスティンペダル）
-          </label>
-          <label class="check">
-            <input id="remove-delay-check" type="checkbox" checked />
-            矩形波2chのディレイ（遅延重複）を除去
-          </label>
-          <div class="expr-row">
-            <label class="num">
-              強弱
-              <select id="piano-dynamic-select" aria-label="ピアノ表現の強弱">
-                <option value="ppp">ppp</option>
-                <option value="pp">pp</option>
-                <option value="p">p</option>
-                <option value="mp">mp</option>
-                <option value="mf" selected>mf</option>
-                <option value="f">f</option>
-                <option value="ff">ff</option>
-                <option value="fff">fff</option>
-              </select>
-            </label>
-            <label class="check">
-              <input id="sustain-pedal-check" type="checkbox" checked />
-              ペダル
-            </label>
-            <label class="num">
-              スタイル
-              <select id="pedal-style-select" aria-label="サスティンペダルのスタイル">
-                <option value="dry">dry</option>
-                <option value="classical" selected>classical</option>
-                <option value="romantic">romantic</option>
-                <option value="wet">wet</option>
-              </select>
-            </label>
-          </div>
-          <label class="vol">
-            <span>マスター音量</span>
-            <input id="master-volume-slider" type="range" min="0" max="100" step="5" value="100" aria-label="マスター音量" />
-            <output id="master-volume-value" class="vol-value" for="master-volume-slider">100%</output>
-          </label>
-          <label class="vol">
-            <span>ベース音量</span>
-            <input id="bass-volume-slider" type="range" min="0" max="100" step="5" value="50" aria-label="ベース音量" />
-            <output id="bass-volume-value" class="vol-value" for="bass-volume-slider">50%</output>
-          </label>
-          <label class="vol">
-            <span>その他の音量</span>
-            <input id="other-volume-slider" type="range" min="0" max="100" step="5" value="50" aria-label="ベース以外の音量" />
-            <output id="other-volume-value" class="vol-value" for="other-volume-slider">50%</output>
-          </label>
-          <label class="vol">
-            <span>音の長さ（倍率）</span>
-            <input id="duration-slider" type="range" min="10" max="200" step="5" value="65" aria-label="音の長さの倍率" />
-            <output id="duration-value" class="vol-value" for="duration-slider">65%</output>
-          </label>
-          <div class="threshold-box">
-            <div class="threshold-head">
-              <span>カット対象外の長さ</span>
-              <output id="threshold-value" class="vol-value" for="threshold-slider">0.75拍</output>
-            </div>
-            <input
-              id="threshold-slider"
-              type="range"
-              min="0"
-              max="6"
-              step="1"
-              value="1"
-              aria-label="レガートカット対象外のしきい値（4分音符 = 1）"
-            />
-            <div class="threshold-scale" aria-hidden="true">
-              <span>八分 0.5</span><span>4分 1</span><span>二分 2</span><span>全 4</span>
-            </div>
-          </div>
+        <div class="play-controls">
+          <button id="prev-button" class="btn icon" type="button" title="前の曲へ（再生キューの順）" aria-label="前の曲へ" disabled>
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M3 2.5h2v11H3zM13 2.5v11L6.2 8z"/></svg>
+          </button>
+          <button id="play-button" class="btn primary big" type="button" disabled>▶ 再生</button>
+          <button id="stop-button" class="btn" type="button" disabled>⏹ 停止</button>
+          <button id="next-button" class="btn icon" type="button" title="次の曲へ（再生キューの順）" aria-label="次の曲へ" disabled>
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M11 2.5h2v11h-2zM3 2.5v11L9.8 8z"/></svg>
+          </button>
+          <button id="auto-advance-toggle" class="btn icon toggle" type="button" aria-pressed="false" title="自動曲送り（曲末で次の曲へ）: OFF" aria-label="自動曲送り">
+            <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 6.6V6a2.6 2.6 0 0 1 2.6-2.6H12" />
+              <path d="M9.8 1.6 12 3.4 9.8 5.2" />
+              <path d="M13 9.4V10a2.6 2.6 0 0 1-2.6 2.6H4" />
+              <path d="M6.2 14.4 4 12.6l2.2-1.8" />
+            </svg>
+          </button>
+          <button id="shuffle-play-toggle" class="btn icon toggle" type="button" aria-pressed="false" title="シャッフル再生（自動曲送りをオンにすると使えます）" aria-label="シャッフル再生" disabled>
+            <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2 4.2h2.3c3.4 0 4.4 7.6 7.8 7.6H14" />
+              <path d="M2 11.8h2.3c1.3 0 2.2-1.1 3-2.5" />
+              <path d="M9.2 6.7c.8-1.4 1.8-2.5 3.1-2.5H14" />
+              <path d="M12 2 14 4.2l-2 2.2" />
+              <path d="M12 9.6l2 2.2-2 2.2" />
+            </svg>
+          </button>
         </div>
-        <button id="play-button" class="btn primary big" type="button" disabled>▶ 再生</button>
-        <div class="transport">
-          <button id="stop-button" class="btn small" type="button" disabled>⏹ 停止</button>
+
+        <div id="play-loading" class="play-loading hidden" role="status" aria-live="polite">
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="play-loading-text">変換して送信中...</span>
         </div>
 
         <div class="seek-row">
@@ -201,9 +161,215 @@
           <span id="seek-total" class="seek-time">0:00</span>
         </div>
 
+        <div class="options key-options">
+          <label class="vol">
+            <span>マスター音量</span>
+            <input id="master-volume-slider" type="range" min="0" max="100" step="5" value="80" aria-label="マスター音量" />
+            <output id="master-volume-value" class="vol-value" for="master-volume-slider">80%</output>
+          </label>
+          <label class="vol">
+            <span>キー（半音）</span>
+            <input id="key-slider" type="range" min="-12" max="12" step="1" value="0" aria-label="キーの上下（半音）" />
+            <output id="key-value" class="vol-value" for="key-slider">0</output>
+          </label>
+        </div>
+
+        <details class="more-options">
+          <summary>その他の設定</summary>
+          <div class="options more-options-body">
+            <div class="inline-option">
+              <label class="check">
+                <input id="loop-check" type="checkbox" checked />
+                ループ再生
+              </label>
+              <label class="num">
+                <input id="seconds-input" type="number" min="1" max="600" value="30" />
+                秒
+              </label>
+            </div>
+            <div class="inline-option">
+              <label class="check" title="自動曲送りで、曲の長さが 10 秒以下の効果音系を飛ばします">
+                <input id="skip-short-check" type="checkbox" checked />
+                効果音系を除く（10秒以下）
+              </label>
+              <label class="num" title="自動曲送りで 1 曲を何周再生してから次へ進むか。自動は 2 ループ、または 1 周分が 30 秒未満の曲は 30 秒以上になるまでループします。設定したループ回数を再生した後、次のループの 3 秒後にフェードアウトして次の曲へ進みます">
+                ループ回数
+                <select id="auto-repeats-select" aria-label="自動曲送り時のループ回数">
+                  <option value="auto" selected>自動（2ループ or 30秒以上）</option>
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                  <option value="3">3</option>
+                  <option value="5">5</option>
+                </select>
+              </label>
+            </div>
+            <div class="inline-option">
+              <label class="check">
+                <input id="fade-out-check" type="checkbox" checked />
+                フェードアウト
+              </label>
+              <label class="num">
+                <input id="fade-out-ms-input" type="number" min="0" max="2000" step="50" value="800" />
+                ms
+              </label>
+            </div>
+            <label class="check has-help" data-help="piano-expression">
+              <input id="piano-expression-check" type="checkbox" checked />
+              ピアノ表現を自動調整
+              <span class="help-dot" aria-hidden="true">?</span>
+            </label>
+            <label class="check has-help" data-help="remove-delay">
+              <input id="remove-delay-check" type="checkbox" checked />
+              矩形波2chのディレイを除去
+              <span class="help-dot" aria-hidden="true">?</span>
+            </label>
+            <label class="check has-help" data-help="split-reattacks">
+              <input id="split-reattacks-check" type="checkbox" checked />
+              同音の再アタックを分割
+              <span class="help-dot" aria-hidden="true">?</span>
+            </label>
+            <label class="check has-help" data-help="remove-tom-sweeps">
+              <input id="remove-tom-sweeps-check" type="checkbox" checked />
+              矩形波・三角波の下降スイープを除去
+              <span class="help-dot" aria-hidden="true">?</span>
+            </label>
+            <label class="check has-help" data-help="rise-split">
+              <input id="rise-split-check" type="checkbox" checked />
+              音量の段階上昇による同音分割
+              <span class="help-dot" aria-hidden="true">?</span>
+            </label>
+            <div class="expr-row">
+              <label class="num has-help" data-help="rise-split-mode">
+                方式
+                <select id="rise-split-mode-select" aria-label="音量上昇による同音分割の方式">
+                  <option value="A">A: 速い上げ直し</option>
+                  <option value="B">B: A＋4F以内</option>
+                  <option value="C" selected>C: A＋3F以内</option>
+                </select>
+                <span class="help-dot" aria-hidden="true">?</span>
+              </label>
+            </div>
+            <label class="check has-help" data-help="merge-micro-notes">
+              <input id="merge-micro-notes-check" type="checkbox" checked />
+              微小な同音ノートを1音に融合
+              <span class="help-dot" aria-hidden="true">?</span>
+            </label>
+            <div class="expr-row">
+              <label class="num">
+                強弱
+                <select id="piano-dynamic-select" aria-label="ピアノ表現の強弱">
+                  <option value="ppp">ppp</option>
+                  <option value="pp">pp</option>
+                  <option value="p">p</option>
+                  <option value="mp">mp</option>
+                  <option value="mf" selected>mf</option>
+                  <option value="f">f</option>
+                  <option value="ff">ff</option>
+                  <option value="fff">fff</option>
+                </select>
+              </label>
+              <label class="check">
+                <input id="sustain-pedal-check" type="checkbox" />
+                ペダル
+              </label>
+              <label class="num">
+                スタイル
+                <select id="pedal-style-select" aria-label="サスティンペダルのスタイル">
+                  <option value="dry" selected>dry</option>
+                  <option value="classical">classical</option>
+                  <option value="romantic">romantic</option>
+                  <option value="wet">wet</option>
+                </select>
+              </label>
+            </div>
+            <label class="vol">
+              <span>アタック揺らぎ（ms）</span>
+              <input id="timing-humanize-slider" type="range" min="0" max="100" step="1" value="10" aria-label="アタック揺らぎ（ヒューマナイズ、ミリ秒）" />
+              <output id="timing-humanize-value" class="vol-value" for="timing-humanize-slider">10ms</output>
+            </label>
+            <label class="vol">
+              <span>ベース音量</span>
+              <input id="bass-volume-slider" type="range" min="0" max="100" step="5" value="70" aria-label="ベース音量" />
+              <output id="bass-volume-value" class="vol-value" for="bass-volume-slider">70%</output>
+            </label>
+            <label class="vol">
+              <span>その他の音量</span>
+              <input id="other-volume-slider" type="range" min="0" max="100" step="5" value="70" aria-label="ベース以外の音量" />
+              <output id="other-volume-value" class="vol-value" for="other-volume-slider">70%</output>
+            </label>
+            <label class="vol">
+              <span>音の長さ（倍率）</span>
+              <input id="duration-slider" type="range" min="10" max="200" step="5" value="50" aria-label="音の長さの倍率" />
+              <output id="duration-value" class="vol-value" for="duration-slider">50%</output>
+            </label>
+            <div class="threshold-box">
+              <div class="threshold-head">
+                <span>カット対象外の長さ</span>
+                <output id="threshold-value" class="vol-value" for="threshold-slider">0.75拍</output>
+              </div>
+              <input
+                id="threshold-slider"
+                type="range"
+                min="0"
+                max="6"
+                step="1"
+                value="1"
+                aria-label="レガートカット対象外のしきい値（4分音符 = 1）"
+              />
+              <div class="threshold-scale" aria-hidden="true">
+                <span>八分 0.5</span><span>4分 1</span><span>二分 2</span><span>全 4</span>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <div class="pianoroll-box">
+          <div class="pianoroll-head">
+            <span>ピアノロール</span>
+            <span id="pianoroll-info" class="pianoroll-info">曲を選択してください</span>
+            <div class="pianoroll-tool-group" role="group" aria-label="横方向の拡大縮小">
+              <button
+                id="pianoroll-zoom-out"
+                class="pianoroll-tool"
+                type="button"
+                title="横方向に縮小（ピアノロール上でホイール下）"
+                aria-label="ピアノロールを横方向に縮小"
+                disabled
+              >
+                −
+              </button>
+              <button
+                id="pianoroll-zoom-in"
+                class="pianoroll-tool"
+                type="button"
+                title="横方向に拡大（ピアノロール上でホイール上）"
+                aria-label="ピアノロールを横方向に拡大"
+                disabled
+              >
+                ＋
+              </button>
+            </div>
+            <button
+              id="pianoroll-expand"
+              class="pianoroll-tool"
+              type="button"
+              title="ピアノロールを大きく表示"
+              aria-label="ピアノロールを拡大表示"
+              disabled
+            >
+              ⤢ 拡大
+            </button>
+          </div>
+          <midi-visualizer id="pianoroll" type="piano-roll"></midi-visualizer>
+          <div id="pianoroll-pedal-viewport" class="pianoroll-pedal-viewport" aria-hidden="true">
+            <div id="pianoroll-pedal-track" class="pianoroll-pedal-track"></div>
+          </div>
+        </div>
+
         <div class="status-card">
           <h3>OpenPiano の状態</h3>
           <div id="connection" class="conn">接続確認中...</div>
+          <div id="sound-held" class="sound-held hidden" role="status"></div>
           <dl class="kv">
             <dt>曲名</dt>
             <dd id="st-title">—</dd>
@@ -217,6 +383,12 @@
             <dd id="st-bass">—</dd>
             <dt>ディレイ除去</dt>
             <dd id="st-delay">—</dd>
+            <dt>スイープ除去</dt>
+            <dd id="st-sweep">—</dd>
+            <dt>微小音符の融合</dt>
+            <dd id="st-merge">—</dd>
+            <dt>キー</dt>
+            <dd id="st-key">—</dd>
             <dt>ピアノ表現</dt>
             <dd id="st-expression">—</dd>
           </dl>
@@ -225,6 +397,494 @@
       </section>
     </main>
 
+    <dialog id="pianoroll-popup" class="pianoroll-popup" aria-label="ピアノロール（拡大表示）">
+      <div class="pianoroll-popup-head">
+        <div class="pianoroll-popup-row">
+          <span class="pianoroll-popup-title">ピアノロール</span>
+          <span id="pianoroll-large-info" class="pianoroll-info"></span>
+          <button id="pianoroll-popup-close" class="btn small ghost" type="button">✕ 閉じる</button>
+        </div>
+        <div class="pianoroll-popup-row pianoroll-popup-tools">
+          <div class="play-controls pianoroll-popup-play-controls" role="group" aria-label="再生と停止・曲送り">
+            <button id="pianoroll-popup-prev" class="btn icon" type="button" title="前の曲へ（再生キューの順）" aria-label="前の曲へ" disabled>
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M3 2.5h2v11H3zM13 2.5v11L6.2 8z"/></svg>
+            </button>
+            <button
+              id="pianoroll-popup-play"
+              class="btn primary"
+              type="button"
+              title="再生／一時停止"
+              aria-label="再生または一時停止"
+              disabled
+            >
+              ▶ 再生
+            </button>
+            <button
+              id="pianoroll-popup-stop"
+              class="btn"
+              type="button"
+              title="停止（先頭へ戻る）"
+              aria-label="停止"
+              disabled
+            >
+              ⏹ 停止
+            </button>
+            <button id="pianoroll-popup-next" class="btn icon" type="button" title="次の曲へ（再生キューの順）" aria-label="次の曲へ" disabled>
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M11 2.5h2v11h-2zM3 2.5v11L9.8 8z"/></svg>
+            </button>
+            <button id="pianoroll-popup-auto-advance" class="btn icon toggle" type="button" aria-pressed="false" title="自動曲送り（曲末で次の曲へ）: OFF" aria-label="自動曲送り">
+              <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 6.6V6a2.6 2.6 0 0 1 2.6-2.6H12" />
+                <path d="M9.8 1.6 12 3.4 9.8 5.2" />
+                <path d="M13 9.4V10a2.6 2.6 0 0 1-2.6 2.6H4" />
+                <path d="M6.2 14.4 4 12.6l2.2-1.8" />
+              </svg>
+            </button>
+            <button id="pianoroll-popup-shuffle" class="btn icon toggle" type="button" aria-pressed="false" title="シャッフル再生（自動曲送りをオンにすると使えます）" aria-label="シャッフル再生" disabled>
+              <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2 4.2h2.3c3.4 0 4.4 7.6 7.8 7.6H14" />
+                <path d="M2 11.8h2.3c1.3 0 2.2-1.1 3-2.5" />
+                <path d="M9.2 6.7c.8-1.4 1.8-2.5 3.1-2.5H14" />
+                <path d="M12 2 14 4.2l-2 2.2" />
+                <path d="M12 9.6l2 2.2-2 2.2" />
+              </svg>
+            </button>
+          </div>
+          <div class="pianoroll-tool-group" role="group" aria-label="キーの上下（半音）">
+            <button
+              id="pianoroll-popup-key-down"
+              class="pianoroll-tool"
+              type="button"
+              title="キーを半音下げる"
+              aria-label="キーを半音下げる"
+            >
+              −
+            </button>
+            <span id="pianoroll-popup-key-value" class="pianoroll-key-value" title="キーの上下（半音）">キー 0</span>
+            <button
+              id="pianoroll-popup-key-up"
+              class="pianoroll-tool"
+              type="button"
+              title="キーを半音上げる"
+              aria-label="キーを半音上げる"
+            >
+              ＋
+            </button>
+          </div>
+          <div class="pianoroll-tool-group" role="group" aria-label="横方向の拡大縮小">
+            <button
+              id="pianoroll-large-zoom-out"
+              class="pianoroll-tool"
+              type="button"
+              title="横方向に縮小（ピアノロール上でホイール下）"
+              aria-label="拡大表示のピアノロールを横方向に縮小"
+            >
+              −
+            </button>
+            <button
+              id="pianoroll-large-zoom-in"
+              class="pianoroll-tool"
+              type="button"
+              title="横方向に拡大（ピアノロール上でホイール上）"
+              aria-label="拡大表示のピアノロールを横方向に拡大"
+            >
+              ＋
+            </button>
+          </div>
+        </div>
+      </div>
+      <div class="pianoroll-popup-body">
+        <midi-visualizer id="pianoroll-large" type="piano-roll"></midi-visualizer>
+      </div>
+      <div id="pianoroll-large-pedal-viewport" class="pianoroll-pedal-viewport" aria-hidden="true">
+        <div id="pianoroll-large-pedal-track" class="pianoroll-pedal-track"></div>
+      </div>
+    </dialog>
+
+    <dialog id="settings-popup" class="settings-popup" aria-labelledby="settings-title">
+      <div class="settings-popup-head">
+        <h2 id="settings-title" class="settings-popup-title">設定</h2>
+        <button id="settings-popup-close" class="btn small ghost" type="button">✕ 閉じる</button>
+      </div>
+      <div class="settings-popup-body">
+        <section class="settings-section">
+          <h3>OpenPiano を開く URL</h3>
+          <label class="settings-field" for="settings-openpiano-url">
+            <span>「OpenPiano を開く」ボタンのリンク先</span>
+            <input
+              id="settings-openpiano-url"
+              type="text"
+              spellcheck="false"
+              autocomplete="off"
+              placeholder="https://openpiano.net/?mcp=4177"
+            />
+          </label>
+          <div class="settings-presets">
+            <button id="settings-preset-local" class="btn small" type="button" title="ローカルの OpenPiano 開発サーバー">
+              ローカル（127.0.0.1:5173）
+            </button>
+            <button
+              id="settings-preset-public"
+              class="btn small"
+              type="button"
+              title="公開サイト（?mcp=4177 でローカルの MCP ブリッジに接続します）"
+            >
+              公開サイト（openpiano.net/?mcp=4177）
+            </button>
+          </div>
+          <p class="settings-hint">
+            公開サイト <code>https://openpiano.net/?mcp=4177</code> は、ローカルの MCP ブリッジ（stdio なら
+            <code>ws://127.0.0.1:4177/ws</code>）に接続して演奏します。公開サイトの現行版は <code>?mcp=</code> の後ろを
+            接続先ポートとして扱うため、<code>?mcp=1</code> ではなく <code>?mcp=4177</code> を指定してください（ポートを変えた場合はその番号）。
+            Chrome が「ローカル ネットワーク上のデバイス」へのアクセス許可を求めたら許可してください。
+            URL を変えた後は、その URL で OpenPiano のタブを開き直してください。
+          </p>
+        </section>
+
+        <section class="settings-section">
+          <h3>MCP 接続</h3>
+          <div class="settings-radio-row" role="radiogroup" aria-label="MCP 接続方式">
+            <label>
+              <input type="radio" name="settings-mcp-mode" value="stdio" checked />
+              <span>
+                <b>stdio</b> — MCP サーバーを子プロセスで起動する（WS ブリッジも同時に立ち上がる。起動方法は下で npx / リポジトリを選択）
+              </span>
+            </label>
+            <label>
+              <input type="radio" name="settings-mcp-mode" value="http" />
+              <span>
+                <b>http</b> — 別途起動した MCP Streamable HTTP サーバーに接続する（例:
+                <code>npx -y openpiano mcp --http</code> → <code>http://127.0.0.1:4177/mcp</code>）
+              </span>
+            </label>
+          </div>
+          <div id="settings-stdio-fields" class="settings-subfields">
+            <label class="settings-field" for="settings-mcp-launch">
+              <span>起動方法（stdio）</span>
+              <select id="settings-mcp-launch" aria-label="stdio の MCP サーバー起動方法">
+                <option value="npx">npx -y openpiano（clone 不要・初回のみダウンロード）</option>
+                <option value="repo">OpenPiano リポジトリの MCP サーバー（packages/mcp/src/cli.ts）</option>
+              </select>
+            </label>
+            <label id="settings-openpiano-dir-field" class="settings-field hidden" for="settings-openpiano-dir">
+              <span>OpenPiano リポジトリのパス（repo 起動）</span>
+              <input
+                id="settings-openpiano-dir"
+                type="text"
+                spellcheck="false"
+                autocomplete="off"
+                placeholder="…\openpiano"
+              />
+            </label>
+            <label class="settings-field" for="settings-mcp-port">
+              <span>ブリッジポート（stdio・空欄で既定 4177）</span>
+              <input id="settings-mcp-port" type="number" min="1" max="65535" step="1" placeholder="4177" />
+            </label>
+          </div>
+          <div id="settings-http-fields" class="settings-subfields hidden">
+            <label class="settings-field" for="settings-mcp-http-url">
+              <span>MCP HTTP URL（http）</span>
+              <input
+                id="settings-mcp-http-url"
+                type="text"
+                spellcheck="false"
+                autocomplete="off"
+                placeholder="http://127.0.0.1:4177/mcp"
+              />
+            </label>
+          </div>
+          <p class="settings-hint" id="settings-bridge-hint"></p>
+          <div id="settings-mcp-status" class="settings-status">接続確認中...</div>
+        </section>
+
+        <div id="settings-message" class="settings-message hidden"></div>
+      </div>
+      <div class="settings-footer">
+        <button
+          id="settings-reset"
+          class="btn small"
+          type="button"
+          title="OpenPiano の URL と MCP 接続設定を既定値に戻す"
+        >
+          既定に戻す
+        </button>
+        <button id="settings-save" class="btn primary" type="button">保存して適用</button>
+      </div>
+    </dialog>
+
+    <dialog id="sound-held-popup" class="notice-popup" aria-labelledby="sound-held-title">
+      <div class="notice-popup-head">
+        <h2 id="sound-held-title" class="notice-popup-title">音声を有効にしてください</h2>
+      </div>
+      <div class="notice-popup-body">
+        <p>
+          ブラウザの自動再生制限により、初回は音が出ません。<br />
+          <b>OpenPiano のタブ（openpiano.net）を一度クリック</b>するか、<b>OpenPiano 画面の ▶ 再生ボタン</b>を押すと音が出ます。<br />
+          以降は GUI からの自動再生で鳴ります。
+        </p>
+      </div>
+      <div class="notice-popup-footer">
+        <button id="sound-held-popup-close" class="btn primary" type="button">OK</button>
+      </div>
+    </dialog>
+
+    <div id="help-tooltip" class="help-tooltip" role="tooltip" aria-hidden="true"></div>
+
+    <template id="help-tpl-piano-expression">
+      <div class="help-title">ピアノ表現を自動調整</div>
+      <p class="help-desc">
+        ON にすると、NSF の音量をそのまま使わず、フレーズの流れから強弱（ppp〜fff）を付け直して OpenPiano に送ります。
+        下の「ペダル」を ON にしたときは、和声に合わせてサスティンペダルも付けます。
+      </p>
+      <figure class="help-figure">
+        <svg viewBox="0 0 280 104" role="img" aria-label="強弱とペダルのイメージ">
+          <text x="6" y="13" font-size="10" fill="#ffd991">ON: フレーズに合わせて強弱を自動調整</text>
+          <g fill="#e6c07a">
+            <rect x="16" y="33" width="22" height="8" rx="2" opacity="0.35" />
+            <rect x="48" y="31" width="22" height="8" rx="2" opacity="0.5" />
+            <rect x="80" y="29" width="22" height="8" rx="2" opacity="0.65" />
+            <rect x="112" y="27" width="22" height="8" rx="2" opacity="0.85" />
+            <rect x="144" y="28" width="22" height="8" rx="2" opacity="1" />
+            <rect x="176" y="30" width="22" height="8" rx="2" opacity="0.8" />
+            <rect x="208" y="32" width="22" height="8" rx="2" opacity="0.55" />
+            <rect x="240" y="34" width="22" height="8" rx="2" opacity="0.4" />
+          </g>
+          <g font-size="8.5" fill="#a89c88" text-anchor="middle">
+            <text x="27" y="53">p</text>
+            <text x="59" y="53">mp</text>
+            <text x="91" y="53">mf</text>
+            <text x="123" y="53">f</text>
+            <text x="155" y="53">f</text>
+            <text x="187" y="53">mf</text>
+            <text x="219" y="53">mp</text>
+            <text x="251" y="53">p</text>
+          </g>
+          <text x="16" y="67" font-size="9" fill="#e6c07a">ペダル（ON 時）: 和声に合わせて踏み替え</text>
+          <rect x="14" y="71" width="252" height="9" rx="4" fill="rgba(230,192,122,0.14)" stroke="#e6c07a" stroke-width="1" stroke-dasharray="3 3" />
+          <text x="6" y="96" font-size="9.5" fill="#a89c88">OFF: NSF の音量のまま ＋ ベース／その他の音量が有効</text>
+        </svg>
+      </figure>
+      <p class="help-note">「強弱」のプリセットは全体の基準音量、「アタック揺らぎ」は音の開始をわずかにずらす設定です。</p>
+    </template>
+
+    <template id="help-tpl-remove-delay">
+      <div class="help-title">矩形波2chのディレイを除去</div>
+      <p class="help-desc">
+        矩形波1・2 の片方が、同じ旋律を数フレーム遅らせて重ねて鳴らす「ディレイ（エコー）」を自動で見つけて取り除きます。
+        ON なら旋律が 1 本になり、OFF なら両方残します。
+      </p>
+      <figure class="help-figure">
+        <svg viewBox="0 0 280 108" role="img" aria-label="ディレイ除去のイメージ">
+          <text x="6" y="12" font-size="10" fill="#a89c88">検出: 同じ旋律が少し遅れて重なる</text>
+          <text x="6" y="34" font-size="9" fill="#a89c88">矩形波1</text>
+          <g fill="#e6c07a">
+            <rect x="52" y="25" width="26" height="10" rx="2" />
+            <rect x="88" y="25" width="26" height="10" rx="2" />
+            <rect x="124" y="25" width="26" height="10" rx="2" />
+            <rect x="160" y="25" width="26" height="10" rx="2" />
+            <rect x="196" y="25" width="26" height="10" rx="2" />
+          </g>
+          <text x="6" y="54" font-size="9" fill="#a89c88">矩形波2</text>
+          <g fill="#7fb6d9" opacity="0.8">
+            <rect x="66" y="45" width="26" height="10" rx="2" />
+            <rect x="102" y="45" width="26" height="10" rx="2" />
+            <rect x="138" y="45" width="26" height="10" rx="2" />
+            <rect x="174" y="45" width="26" height="10" rx="2" />
+            <rect x="210" y="45" width="26" height="10" rx="2" />
+          </g>
+          <path d="M56 40 v3 h10 v-3" fill="none" stroke="#7fb6d9" stroke-width="1.2" />
+          <text x="238" y="54" font-size="9" fill="#7fb6d9">← 遅延</text>
+          <line x1="8" y1="66" x2="272" y2="66" stroke="#453b2d" stroke-dasharray="3 3" />
+          <text x="6" y="82" font-size="10" fill="#ffd991">ON: エコー側を除去 → 1 本の旋律に</text>
+          <g fill="#e6c07a">
+            <rect x="52" y="89" width="26" height="10" rx="2" />
+            <rect x="88" y="89" width="26" height="10" rx="2" />
+            <rect x="124" y="89" width="26" height="10" rx="2" />
+            <rect x="160" y="89" width="26" height="10" rx="2" />
+            <rect x="196" y="89" width="26" height="10" rx="2" />
+          </g>
+          <text x="232" y="98" font-size="9" fill="#93d39a">エコー除去</text>
+        </svg>
+        <figcaption>同じ音程・同じ長さの旋律が 4 音以上続き、重なりがあるときだけ除去します。</figcaption>
+      </figure>
+      <p class="help-note">OFF のときはディレイを除去せず、矩形波1・2 の両方をそのまま演奏します。</p>
+    </template>
+
+    <template id="help-tpl-split-reattacks">
+      <div class="help-title">同音の再アタックを分割</div>
+      <p class="help-desc">
+        同じ高さの音が、再トリガー書き込み（$4003 など）や 1 フレームの大きな音量ジャンプで鳴らし直されたとき、別々の音符に分けます。
+        ON なら連打が 1 音ずつになり（例: ゼルダの同音連打）、OFF なら 1 音につながります。
+      </p>
+      <figure class="help-figure">
+        <svg viewBox="0 0 280 108" role="img" aria-label="同音再アタック分割のイメージ">
+          <text x="6" y="12" font-size="10" fill="#a89c88">NSF: 同じ音程を鳴らし直す（再トリガー書き込み）</text>
+          <g fill="#e6c07a">
+            <rect x="24" y="26" width="48" height="10" rx="2" />
+            <rect x="96" y="26" width="48" height="10" rx="2" />
+            <rect x="168" y="26" width="48" height="10" rx="2" />
+          </g>
+          <g stroke="#ffd991" stroke-width="1.4" fill="none">
+            <path d="M30 22 l3 -5 l3 5 M102 22 l3 -5 l3 5 M174 22 l3 -5 l3 5" />
+          </g>
+          <line x1="8" y1="46" x2="272" y2="46" stroke="#453b2d" stroke-dasharray="3 3" />
+          <text x="6" y="62" font-size="9" fill="#a89c88">ON</text>
+          <text x="6" y="72" font-size="9" fill="#ffd991">分割</text>
+          <g fill="#e6c07a">
+            <rect x="48" y="56" width="50" height="10" rx="2" />
+            <rect x="110" y="56" width="50" height="10" rx="2" />
+            <rect x="172" y="56" width="50" height="10" rx="2" />
+          </g>
+          <text x="230" y="65" font-size="10" fill="#93d39a">3 音</text>
+          <text x="6" y="94" font-size="9" fill="#a89c88">OFF</text>
+          <rect x="48" y="84" width="174" height="10" rx="2" fill="#e6c07a" opacity="0.6" />
+          <text x="230" y="93" font-size="10" fill="#a89c88">1 音</text>
+        </svg>
+        <figcaption>音程が変わるとき・無音から発音するときは、ON/OFF にかかわらず分割します。</figcaption>
+      </figure>
+      <p class="help-note">1 フレームで +6 以上の音量ジャンプもここで分割します。複数フレームかけての音量上昇は、下の「音量の段階上昇による同音分割」で扱います。</p>
+    </template>
+
+    <template id="help-tpl-remove-tom-sweeps">
+      <div class="help-title">矩形波・三角波の下降スイープを除去</div>
+      <p class="help-desc">
+        矩形波1・2 と三角波で、タムやバスドラなどのドラム・効果音として鳴らす「1〜2 フレーム刻みで下降する短い連続音」を自動で見つけて音符から取り除きます。
+        ON ならドラムのスイープが消えて旋律・ベースだけが残り、OFF ならスイープの各段がそのまま音符として残ります。
+      </p>
+      <figure class="help-figure">
+        <svg viewBox="0 0 280 108" role="img" aria-label="下降スイープ除去のイメージ">
+          <text x="6" y="12" font-size="10" fill="#a89c88">検出: 1〜2F 刻みで下降する連続音（例: タム）</text>
+          <text x="6" y="32" font-size="9" fill="#a89c88">矩形波2</text>
+          <g fill="#e6c07a">
+            <rect x="50" y="22" width="7" height="5" rx="1" opacity="0.95" />
+            <rect x="58" y="24" width="7" height="5" rx="1" opacity="0.85" />
+            <rect x="66" y="26" width="7" height="5" rx="1" opacity="0.75" />
+            <rect x="74" y="28" width="7" height="5" rx="1" opacity="0.65" />
+            <rect x="82" y="30" width="7" height="5" rx="1" opacity="0.55" />
+            <rect x="90" y="32" width="7" height="5" rx="1" opacity="0.45" />
+            <rect x="118" y="22" width="7" height="5" rx="1" opacity="0.95" />
+            <rect x="126" y="24" width="7" height="5" rx="1" opacity="0.85" />
+            <rect x="134" y="26" width="7" height="5" rx="1" opacity="0.75" />
+            <rect x="142" y="28" width="7" height="5" rx="1" opacity="0.65" />
+            <rect x="150" y="30" width="7" height="5" rx="1" opacity="0.55" />
+            <rect x="158" y="32" width="7" height="5" rx="1" opacity="0.45" />
+            <text x="174" y="32" font-size="9" fill="#a89c88">… タム・バスドラ連打</text>
+          </g>
+          <text x="6" y="58" font-size="9" fill="#a89c88">三角波</text>
+          <g fill="#7fb6d9">
+            <rect x="50" y="49" width="26" height="8" rx="2" />
+            <rect x="84" y="49" width="26" height="8" rx="2" />
+            <rect x="118" y="49" width="26" height="8" rx="2" />
+            <rect x="152" y="49" width="26" height="8" rx="2" />
+            <rect x="186" y="49" width="26" height="8" rx="2" />
+          </g>
+          <text x="220" y="57" font-size="9" fill="#7fb6d9">旋律は残す</text>
+          <line x1="8" y1="68" x2="272" y2="68" stroke="#453b2d" stroke-dasharray="3 3" />
+          <text x="6" y="84" font-size="10" fill="#ffd991">ON: 下降スイープを除去 → 旋律・ベースだけ残る</text>
+          <text x="6" y="103" font-size="9.5" fill="#a89c88">OFF: スイープの各段も音符としてそのまま残る</text>
+        </svg>
+        <figcaption>対象は矩形波1・2・三角波の 3 音以上（最大 16 音）の下降列。各音 2 フレーム以下・1 段 1〜2 半音の下降で、音量が上がったらヒットの切れ目とみなします。</figcaption>
+      </figure>
+      <p class="help-note">16 音を超える長い下降グリッサンド、往復アルペジオ、1 段 3 半音以上の急な下降は除去しません。ドラム以外の下降効果音やベースの下降も対象になることがあります。</p>
+    </template>
+
+    <template id="help-tpl-rise-split">
+      <div class="help-title">音量の段階上昇による同音分割</div>
+      <p class="help-desc">
+        同じ音程のまま、音量が複数フレームかけて上がるパターンを同音の再アタックとみなして分割します。
+        ON のときは下の「方式」A/B/C の条件を満たす上昇だけを分割し、OFF ならどのような音量上昇でも分割しません。
+      </p>
+      <figure class="help-figure">
+        <svg viewBox="0 0 280 112" role="img" aria-label="速い上げ直しとスウェルの違い">
+          <text x="6" y="12" font-size="9.5" fill="#ffd991">速い上げ直し（例: Wataru 曲2）</text>
+          <g fill="#e6c07a">
+            <rect x="14" y="62" width="11" height="18" rx="1.5" />
+            <rect x="29" y="50" width="11" height="30" rx="1.5" />
+            <rect x="44" y="38" width="11" height="42" rx="1.5" />
+            <rect x="59" y="26" width="11" height="54" rx="1.5" />
+          </g>
+          <line x1="10" y1="80" x2="78" y2="80" stroke="#453b2d" />
+          <text x="12" y="92" font-size="9" fill="#a89c88">3→5→7→9</text>
+          <text x="12" y="104" font-size="9" fill="#93d39a">+2×3・3F → 分割 ✓</text>
+          <line x1="136" y1="14" x2="136" y2="104" stroke="#302a22" stroke-dasharray="3 3" />
+          <text x="144" y="12" font-size="9.5" fill="#a89c88">ゆっくりしたスウェル（例: FF1）</text>
+          <g fill="#7fb6d9">
+            <rect x="146" y="64" width="9" height="16" rx="1.5" opacity="0.55" />
+            <rect x="159" y="61" width="9" height="19" rx="1.5" opacity="0.6" />
+            <rect x="172" y="58" width="9" height="22" rx="1.5" opacity="0.65" />
+            <rect x="185" y="55" width="9" height="25" rx="1.5" opacity="0.7" />
+            <rect x="198" y="52" width="9" height="28" rx="1.5" opacity="0.75" />
+            <rect x="211" y="49" width="9" height="31" rx="1.5" opacity="0.8" />
+            <rect x="224" y="46" width="9" height="34" rx="1.5" opacity="0.85" />
+            <rect x="237" y="43" width="9" height="37" rx="1.5" opacity="0.9" />
+          </g>
+          <line x1="142" y1="80" x2="272" y2="80" stroke="#453b2d" />
+          <text x="146" y="92" font-size="9" fill="#a89c88">4→5→…→11（+1 ずつ）</text>
+          <text x="146" y="104" font-size="9" fill="#e08f7a">スウェルは分割しない ✕</text>
+        </svg>
+        <figcaption>チェックを外すと、音量がどう上がっても分割しません（「同音の再アタックを分割」の設定はそのまま有効です）。</figcaption>
+      </figure>
+    </template>
+
+    <template id="help-tpl-rise-split-mode">
+      <div class="help-title">方式（A / B / C）</div>
+      <p class="help-desc">
+        「音量の段階上昇による同音分割」で、どこまでを再アタックとみなすかの条件です。
+        上昇中に +2 以上の上げ幅があることが前提で、累積 +6 に届くまでのフレーム数が違います。
+      </p>
+      <table class="help-mode-table">
+        <thead>
+          <tr><th>上昇の例</th><th>A</th><th>B</th><th>C</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><b>3→5→7→9</b><small>+2×3・3F（Wataru 曲2）</small></td>
+            <td class="yes">✓</td><td class="yes">✓</td><td class="yes">✓</td>
+          </tr>
+          <tr>
+            <td><b>1→2→4→5→7</b><small>1,2,1,2・4F（FF1 曲2）</small></td>
+            <td class="yes">✓</td><td class="yes">✓</td><td class="no">✕</td>
+          </tr>
+          <tr>
+            <td><b>4→5→…→10</b><small>+1×6・6F（FF1 曲5/7/8）</small></td>
+            <td class="no">✕</td><td class="no">✕</td><td class="no">✕</td>
+          </tr>
+        </tbody>
+      </table>
+      <p class="help-note">
+        <b>A</b>: 1F でも +2 以上の上げ幅がある<br />
+        <b>B</b>: A かつ 4F 以内に累積 +6<br />
+        <b>C</b>: A かつ 3F 以内に累積 +6（既定）<br />
+        Final Fantasy 1 のスウェル誤分割を防ぐには C がおすすめです。
+      </p>
+    </template>
+
+    <template id="help-tpl-merge-micro-notes">
+      <div class="help-title">微小な同音ノートを1音に融合</div>
+      <p class="help-desc">
+        1 つの音が「短い頭＋本体」に分かれ、再トリガー書き込みなしに音量だけ上げ直して分割されたとき、
+        前後どちらかが 5 フレーム（約 83ms）以下の同音ペアを 1 音に戻します。
+      </p>
+      <figure class="help-figure">
+        <svg viewBox="0 0 280 108" role="img" aria-label="微小音符の融合のイメージ">
+          <text x="6" y="12" font-size="10" fill="#a89c88">分割された状態（同じ音程・書き込みなし）</text>
+          <rect x="20" y="26" width="26" height="14" rx="2" fill="#e6c07a" opacity="0.7" />
+          <rect x="48" y="26" width="152" height="14" rx="2" fill="#e6c07a" />
+          <path d="M30 53 q14 -9 32 -2" fill="none" stroke="#7fb6d9" stroke-width="1.4" stroke-dasharray="2 2" />
+          <text x="66" y="58" font-size="9" fill="#7fb6d9">音量を上げ直す</text>
+          <text x="26" y="36.5" font-size="8.5" fill="#1a1714">頭</text>
+          <text x="100" y="36.5" font-size="8.5" fill="#1a1714">本体（長い）</text>
+          <line x1="8" y1="64" x2="272" y2="64" stroke="#453b2d" stroke-dasharray="3 3" />
+          <text x="6" y="82" font-size="10" fill="#ffd991">ON: 1 音に融合（前後どちらか ≤5F）</text>
+          <rect x="20" y="88" width="180" height="12" rx="2" fill="#e6c07a" />
+          <text x="208" y="98" font-size="10" fill="#93d39a">1 音</text>
+        </svg>
+        <figcaption>OFF にすると、分割された状態のまま 2 音として演奏します。</figcaption>
+      </figure>
+      <p class="help-note">再トリガー書き込みありの同音連打（ゼルダ等）や、前後とも長い同音の連続は融合しません。</p>
+    </template>
+
+    <script type="module" src="/vendor/html-midi-player.js"></script>
     <script src="/app.js"></script>
   </body>
 </html>
