@@ -19,6 +19,19 @@ const CLIENT_INFO = { name: 'nfs2openpiano', version: '0.1.0' }
 const DEFAULT_CONNECT_TIMEOUT_MS = 10000
 /** npx 起動時の待ち時間の既定値（初回は npm からダウンロードするため長めに取る） */
 const DEFAULT_NPX_CONNECT_TIMEOUT_MS = 90000
+/** 同梱の openpiano（embedded）起動時の待ち時間の既定値 */
+const DEFAULT_EMBEDDED_CONNECT_TIMEOUT_MS = 30000
+
+/**
+ * 同梱の openpiano（npm パッケージ openpiano の dist/cli.js）のパスを返す。
+ * 環境変数 NSF2OP_EMBEDDED_CLI が指定されていればそれを優先する（テスト・パッケージ配置用）。
+ * @returns {string}
+ */
+export function resolveEmbeddedOpenPianoCli() {
+  const explicit = process.env.NSF2OP_EMBEDDED_CLI
+  if (explicit && existsSync(explicit)) return resolve(explicit)
+  return join(ROOT_DIR, 'node_modules', 'openpiano', 'dist', 'cli.js')
+}
 
 /**
  * `npx -y openpiano` を stdio MCP サーバーとして起動するコマンドを組み立てる。
@@ -86,9 +99,10 @@ function makeHandle(client, transport, mode, getStderr) {
 
 /**
  * OpenPiano の MCP サーバーに接続する。
- * @param {{ openpianoDir?: string, launch?: 'repo' | 'npx', httpUrl?: string, port?: number | string, timeoutMs?: number }} [options]
+ * @param {{ openpianoDir?: string, launch?: 'repo' | 'npx' | 'embedded', httpUrl?: string, port?: number | string, timeoutMs?: number }} [options]
  *   - launch: 'repo'（既定）= OpenPiano リポジトリの packages/mcp/src/cli.ts を子プロセス起動
  *             'npx' = 公開 npm パッケージ `npx -y openpiano` を子プロセス起動（リポジトリ不要。初回はダウンロード）
+ *             'embedded' = 同梱の openpiano（node_modules/openpiano/dist/cli.js）を Node として起動（npx 不要）
  *   - httpUrl 指定時は Streamable HTTP サーバーに接続（launch は無視）
  */
 export async function connectOpenPiano(options = {}) {
@@ -118,9 +132,14 @@ export async function connectOpenPiano(options = {}) {
     return httpHandle
   }
 
-  const launch = options.launch === 'npx' ? 'npx' : 'repo'
+  const launch = options.launch === 'npx' ? 'npx' : options.launch === 'embedded' ? 'embedded' : 'repo'
   const timeoutMs =
-    explicitTimeoutMs ?? (launch === 'npx' ? DEFAULT_NPX_CONNECT_TIMEOUT_MS : DEFAULT_CONNECT_TIMEOUT_MS)
+    explicitTimeoutMs ??
+    (launch === 'npx'
+      ? DEFAULT_NPX_CONNECT_TIMEOUT_MS
+      : launch === 'embedded'
+        ? DEFAULT_EMBEDDED_CONNECT_TIMEOUT_MS
+        : DEFAULT_CONNECT_TIMEOUT_MS)
   const env = {}
   for (const [key, value] of Object.entries(process.env)) {
     if (value != null) env[key] = value
@@ -135,6 +154,22 @@ export async function connectOpenPiano(options = {}) {
     command = npx.command
     args = npx.args
     cwd = undefined
+  } else if (launch === 'embedded') {
+    // 同梱の openpiano（dist/cli.js）を Node として起動する。
+    // Electron 内（process.versions.electron あり）では process.execPath が electron.exe なので、
+    // ELECTRON_RUN_AS_NODE=1 を付けて Node として実行させる。
+    const cliPath = resolveEmbeddedOpenPianoCli()
+    if (!existsSync(cliPath)) {
+      throw new Error(
+        `同梱の OpenPiano MCP サーバーが見つかりません: ${cliPath}\n` +
+          '`pnpm install`（または `npm install`）で依存をインストールするか、起動方法を npx / repo に切り替えてください。',
+      )
+    }
+    command = process.execPath
+    args = [cliPath]
+    if (options.port) args.push('--port', String(options.port))
+    cwd = undefined
+    if (process.versions.electron) env.ELECTRON_RUN_AS_NODE = '1'
   } else {
     // stdio モード（リポジトリ）: OpenPiano リポジトリの MCP サーバーを子プロセスとして起動する
     const dir = resolve(options.openpianoDir ?? DEFAULT_OPENPIANO_DIR)
@@ -142,7 +177,7 @@ export async function connectOpenPiano(options = {}) {
     if (!existsSync(cliPath)) {
       throw new Error(
         `OpenPiano MCP サーバーが見つかりません: ${cliPath}\n` +
-          '起動方法を「npx -y openpiano（clone 不要）」にするか、--openpiano <OpenPiano リポジトリのパス> を指定してください。',
+          '起動方法を「同梱の OpenPiano」または「npx -y openpiano（clone 不要）」にするか、--openpiano <OpenPiano リポジトリのパス> を指定してください。',
       )
     }
     command = process.execPath

@@ -76,6 +76,11 @@ const seconds = opts.seconds != null ? Number(opts.seconds) : 30
 const loopMode = Boolean(opts.loop)
 // ループ検出のプローブ長。--probe 指定時はその長さのみ、未指定時は 120 秒 → 240 秒の順に試す
 const probeLengths = opts.probe != null ? [Number(opts.probe)] : [120, 240]
+// --loop 時に連結する周回数（1〜20。既定 3 周 + フェードアウト用の余分）
+const loopRepeats =
+  opts['loop-repeats'] != null
+    ? Math.max(1, Math.min(20, Math.round(Number(opts['loop-repeats'])) || LOOP_REPEATS))
+    : LOOP_REPEATS
 // エクスポート音量（velocity に掛ける倍率）。既定はベース・その他とも 50%（音割れ対策）
 const clamp01 = (v, fallback = 0.5) =>
   Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : fallback
@@ -197,12 +202,12 @@ if (loopMode) {
       splitRise,
       riseSplitMode,
     })
-    // 送信前に「イントロ + ループ本体 × LOOP_REPEATS 周」を連結しておく
+    // 送信前に「イントロ + ループ本体 × loopRepeats 周」を連結しておく
     // （OpenPiano 側ではシークなしで、つなぎ目もそのまま弾ける）
     const looped = buildLoopedNotes(
       raw.notes,
       { loopStartFrame, periodFrames: probe.periodFrames },
-      { repeats: LOOP_REPEATS, maxNotes: 20000 },
+      { repeats: loopRepeats, maxNotes: 20000 },
     )
     const firstFrame = raw.notes.length ? raw.notes[0].startFrame : 0
     loop = {
@@ -621,7 +626,8 @@ function printHelp() {
   --no-split-reattacks    同音の再アタック（再トリガー書き込み・周波数下位レジスタの書き直し・単発の音量ジャンプ。例: ゼルダの同音連打）で音符を分割しない（既定: 分割する）
   --no-rise-split         音量の段階上昇（複数フレームかけての上げ直し。例: Final Fantasy 1 のスウェル）による同音分割を行わない（既定: 行う）
   --rise-split-mode M     音量上昇による同音分割の方式 A/B/C（既定: C。A=+2 以上の上昇を含む / B=A かつ 4 フレーム以内 / C=A かつ 3 フレーム以内に +6 到達）
-  --loop           NSF のループを自動検出し、イントロ + ループ 10 周を連結して流しっぱなし再生（MCP 接続を維持）
+  --loop           NSF のループを自動検出し、イントロ + ループ 3 周を連結して流しっぱなし再生（MCP 接続を維持）
+  --loop-repeats N --loop 時に連結する周回数（1〜20。既定: 3）
   --probe S        --loop のループ検出に使うエミュレーション長（秒）。未指定時は 120 秒 → 見つからなければ 240 秒
   --title T        OpenPiano に表示するタイトル（既定: "<NSFタイトル> - Song N"）
   --list           NSF の曲数を一覧表示して終了

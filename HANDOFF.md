@@ -376,8 +376,92 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
     - 公開サイトのタブをクリック → GUI の再生 → `playing: true`・`soundHeld: false`・バナー非表示・ボタン「⏸ 一時停止」
     - GUI で停止 → 公開サイトをリロード（未操作状態に戻す）→ 曲 02 を再生 → `soundHeld: true`・ポップアップ再表示・バナー表示
   - 注意: 起動中の本番サーバー（bat）には `gui-server.mjs` の `soundHeld` 修正が未反映のため、bat を再起動して GUI タブをリロードする必要がある（`public/` はリロードで反映）
+- **今回の変更: 手動で選んだ曲（起点）が「効果音系を除く（10 秒以下）」でスキップされる不具合を修正**（コミット `70ddcf9` の後、未コミット）
+  - ユーザー報告「Tower of Druaga, The (1985-08-06)(-)(Namco).nsf の 1 曲目を再生しようとすると 2 曲目から始まってしまう。他にもこのタイプの nsf がいくつかある」
+  - 原因: `Z:\Music\nsf_all\Tower of Druaga...nsf` は全 23 曲・開始曲 1。曲 1 は 63 音・長さ 6.0 秒（フレーム 1〜361）のジングルで、`measureShortTrack` が「効果音系（10 秒以下）」と判定する。autoAdvance ON ＋「効果音系を除く（10 秒以下）」ON のとき、クライアントは手動再生でも `auto` を付けて `/api/play` を送り、`handlePlayQueued` が起点の曲（k=0）から `handlePlay` の skipShort チェックで曲 1 をスキップして曲 2 から再生していた。曲 1 が 10 秒以下の NSF（Druaga など）で同様に曲 2 から始まっていた
+  - 修正（`gui-server.mjs`）:
+    - `handlePlayQueued`: 起点の曲（k === 0）を再生するときだけ `allowShort: true` を付ける（`auto` の `skipShort` は元のまま渡す）
+    - `handlePlay`: 短曲スキップ条件を `autoCtx && !reapply && autoCtx.skipShort && body.allowShort !== true` に変更（`allowShort` の曲は短くても再生。`playback.autoAdvance.skipShort` は true のまま維持されるので、曲末の `advanceAutoQueue` や k>=1 の探索では従来どおり短い曲をスキップする）
+  - 検証（独立テスト: `OPENPIANO_MCP_PORT=4180` の 5199 サーバー `--dir Z:\Music\nsf_all` ＋ LNA 無効ヘッドレス Chrome で公開サイト `?mcp=4180` を開いて実施。本番 4177 / 5180 には触れていない）:
+    - `POST /api/play` で Druaga 曲 1 を `auto = { queue: [1,2,3], index: 0, shuffle: false, skipShort: true, repeats: 'auto' }` 付きで送信 → `ok: true`・`title: "The Tower of Druaga - Song 1"`・`notes: 63`・`durationSeconds: 7.5`・`skippedShort: 0`・`autoAdvance.skipShort: true`。`/api/state` も `Song 1`・index 0・skipShort true
+    - 約 7.5 秒後（曲 1 の曲末）に自動曲送りで `The Tower of Druaga - Song 2` に切り替わり、index 1・skipShort true のまま再生を確認
+  - README 更新（効果音系を除くの説明: 手動起点はスキップしない）
+  - 注意: 起動中の本番サーバー（bat）は修正前のコードのままなので、反映には bat の再起動（Ctrl+C → `start-gui.bat`）と GUI タブのリロードが必要
+- **SE 判定は 10 秒のまま（3 秒への変更は撤回）: 手動再生は 10 秒以下でも再生、自動曲送りは 10 秒以下をスキップ**（未コミット）
+  - 経緯: ユーザー要望「SE判定は3秒にしましょう」で一時的に 3 秒（`SHORT_TRACK_MAX_SECONDS = 3`、抽出 5 秒）へ変更したが、ユーザー訂正「違うか。手動再生時は10秒以下でも再生する、自動再生時は10秒以下をスキップする。これだけでいいのか」→ **10 秒判定（抽出 12 秒）に戻し**、Druaga 曲 1 の手動起点修正（`allowShort`）だけを残した
+  - 現在の実装（`gui-server.mjs`）: `SHORT_TRACK_MAX_SECONDS = 10`・`SHORT_TRACK_CHECK_SECONDS = 12` のまま。`handlePlayQueued` の起点（k === 0）に `allowShort: true` を渡し、`handlePlay` の短曲スキップは `autoCtx && !reapply && autoCtx.skipShort && body.allowShort !== true` のときだけ。`advanceAutoQueue`（曲末の自動送り）と k >= 1 の探索（前へ／次へを含む）では従来どおり 10 秒以下の曲をスキップする
+  - UI・README も 10 秒表記に戻済み（ラベル「効果音系を除く（10秒以下）」、メッセージ「効果音系（10 秒以下）を N 曲スキップしました。」、判定「12 秒分を抽出したときの最初の音符から最後の音符の終端までが 10 秒以下」）
+  - 検証（独立テスト: 5199 サーバー `--dir Z:\Music\nsf_all` ＋ `OPENPIANO_MCP_PORT=4180` ＋ LNA 無効ヘッドレス Chrome で公開サイト `?mcp=4180`。本番 4177 / 5180 には触れていない）:
+    - Druaga 曲 1（6 秒）を起点に queue [1,2,3] → `Song 1`（63 音・7.5 秒）→ 自動送りで `Song 2`（index 1）
+    - Druaga 曲 1 を起点に queue [1,3,2]（曲 3 = 3.98 秒、10 秒以下）→ `Song 1` → 曲 3 は自動送りでスキップされ **`Song 2` が再生**（seen: Song 1 → Song 2、index 2。曲 3 は現れない）
+    - Druaga 曲 3（3.98 秒、10 秒以下）を手動起点で再生 → スキップされず `Song 3` が再生（`skippedShort: 0`）
+  - 補足: Druaga の 10 秒以下の曲は 8, 12〜23（曲 8 = 1.53 秒、曲 12 = 1.65 秒、曲 13〜23 は 0.05〜0.58 秒など）。曲 1（6 秒）・曲 3（3.98 秒）も 10 秒以下だが、手動起点では再生され、自動送りの対象になったときだけスキップされる
+
+- **今回の変更: Electron スタンドアロン版（Node.js / npx 不要）を追加**
+  - 目的: nfs2midi の GUI のみを Electron デスクトップアプリ化（OpenPiano はブラウザのまま）。配布用の exe を作れるようにする
+  - 追加・変更:
+    - `package.json`: `"main": "electron/main.mjs"`、scripts `start`（`electron .`）/ `pack`（`electron-builder --dir`）/ `build:win`（`electron-builder --win`）、`build` 設定（appId `com.nsf2openpiano.desktop`・productName `nsf2openpiano`・asar:false・出力 `dist-electron/`・files に electron / gui-server.mjs / nsf2openpiano.mjs / src / public / vendor / package.json を含め nsffile_sample・tool_sample 等を除外・win は nsis + portable x64・nsis は oneClick:false / allowToChangeInstallationDirectory）、`pnpm.onlyBuiltDependencies: ["electron", "esbuild"]`
+    - 依存: `openpiano@1.1.1` を dependencies に追加（同梱 MCP 用）、`electron@45.8.1`・`electron-builder@26.18.0` を devDependencies に追加、`html-midi-player@1.6.0` を dependencies → devDependencies へ移動（public/vendor に事前バンドル済みのため。パッケージ 544MB → 373MB）
+    - `.gitignore`: `nfs2midi/dist-electron/` を追加
+    - `electron/main.mjs`（新規）: `APP_ROOT = app.getAppPath()`。`ELECTRON_RUN_AS_NODE=1` で gui-server.mjs を子プロセス起動（env `NSF2OP_DESKTOP=1`・`NSF2OP_DATA_DIR=userData`・`NSF2OP_EMBEDDED_CLI=node_modules/openpiano/dist/cli.js`）。GUI ポートは `NSF2OP_PORT` または 5180 から空きポート探索。BrowserWindow で `http://127.0.0.1:<port>/` を表示（preload.cjs・contextIsolation・sandbox:false）。外部リンクは setWindowOpenHandler / will-navigate で shell.openExternal。MCP ブリッジ起動（mcp.connected）待ち → 最大 45 秒で openpianoUrl を既定ブラウザで開く（`--no-open-browser` / `NSF2OP_NO_OPEN_BROWSER=1` で無効）。NSF ディレクトリは `--dir` → userData/nsf-dir.txt → NSF_DIR → nsffile_sample → 無ければ初回にフォルダ選択ダイアログ（`Z:\Music\nsf_all` のハードコードは削除）。IPC `pick-dir`（dialog.showOpenDialog）/`save-base-dir`。シングルインスタンスロック。before-quit で gui-server を kill
+    - `electron/preload.cjs`（新規）: `window.nsf2opDesktop = { isDesktop, pickDir, saveBaseDir }`
+    - 移行: 初回に APP_ROOT の settings.json / favorites.json を userData へコピー。settings.json の mcpLaunch が未設定 or npx なら embedded に補正（repo / http はそのまま）
+    - `gui-server.mjs`: `DATA_DIR`（`NSF2OP_DATA_DIR` で上書き。設定・お気に入りの保存先）、`DESKTOP_MODE`（`NSF2OP_DESKTOP=1`）で `DEFAULT_OPENPIANO_URL=https://openpiano.net/?mcp=4177`・`DEFAULT_MCP_LAUNCH=embedded`。mcpLaunch に `embedded` を追加（loadSettings / CLI / handleMcpSettings）、`NSF2OP_MCP_PORT` で mcpPort 上書き、`/api/state` に `desktop` 追加、起動ログ・`--help` 更新
+    - `src/openpiano-mcp.mjs`: `resolveEmbeddedOpenPianoCli()`（`NSF2OP_EMBEDDED_CLI` → `ROOT_DIR/node_modules/openpiano/dist/cli.js`）、`connectOpenPiano({ launch: 'embedded' })` を追加（`process.execPath` + cli.js、Electron 内では `ELECTRON_RUN_AS_NODE=1`、タイムアウト 30 秒）。エラーメッセージ更新
+    - UI（public/index.html / app.js）: 起動方法セレクトに「同梱の OpenPiano（アプリ内蔵・推奨）= embedded」を追加（先頭）。settingsLaunch / fillSettingsForm / updateSettingsModeFields（embedded ヒント）/ renderSettingsStatus（`stdio (同梱)`）を対応。`pickDir()` は `window.nsf2opDesktop.pickDir` があれば Electron のネイティブダイアログ → `/api/dir` で反映。`applyDirChange` で `saveBaseDir` を通知
+    - README: スタンドアロン版のセクション、ファイル構成、起動方法 embedded の説明を追加
+  - 検証:
+    - 構文チェック OK（gui-server.mjs / src/openpiano-mcp.mjs / public/app.js / electron/main.mjs / electron/preload.cjs / package.json）
+    - embedded 単体（node）: `connectOpenPiano({ launch: 'embedded', port: 4190 })` が 332ms で接続、`get_player_state` 応答、close で正常終了
+    - 開発モード（NSF2OP_DATA_DIR=一時ディレクトリ・NSF2OP_MCP_PORT=4190・`--no-open-browser`）: Electron ウィンドウが `http://127.0.0.1:5181/` を表示。CDP（9223）で document.title「NSF → OpenPiano」、`window.nsf2opDesktop` の isDesktop / pickDir / saveBaseDir、326 ファイル、設定ダイアログの launchValue=`embedded`・選択肢 3 つ・ヒント・状態「接続済み（stdio (同梱)）… OpenPiano のタブが接続されていません」を確認。スクリーンショット `%TEMP%\opencode\electron-gui-shot.png` で見た目確認
+    - 移行: 初回起動で settings.json / favorites.json がデータディレクトリへコピーされ、mcpLaunch が npx→embedded に補正されることを確認（ログ・settings.json）
+    - 再生 API: `/api/play` は「OpenPiano のブラウザタブに接続できませんでした」エラーまで到達（MCP 経由の送信経路は動作。OpenPiano タブはテスト用ポート 4190 に未接続のため）
+    - パッケージ（`pnpm run pack` → `dist-electron\win-unpacked\nsf2openpiano.exe`）: 起動して `/api/state` が desktop=true・launch=embedded・mcp.ready=true・326 ファイル。同梱 node_modules は 94 パッケージ・`openpiano/dist/cli.js` あり・`vendor/piano-velocity` あり・372.9MB。※ 初回ビルドで vendor/piano-velocity が漏れ（files に `vendor/**/*` を追加して修正）
+    - `pnpm run build:win` 完了: `dist-electron\nsf2openpiano Setup 0.1.0.exe`（NSIS・119.8MB）・`dist-electron\nsf2openpiano-0.1.0-portable.exe`（107.2MB）。portable exe は展開に時間がかかるが起動し、`NSF2OP_PORT=5183`・`NSF2OP_MCP_PORT=4193`・`--dir` 指定で `/api/state` が desktop=true・326 ファイル・embedded MCP ready を確認（最新 main.mjs の NSF2OP_PORT 実装も反映済み）
+  - 追加修正（1回目）: Electron 版の NSF ディレクトリ初期値から `Z:\Music\nsf_all` のハードコードを削除（ユーザー指摘）
+  - 追加修正（2回目・ユーザーフィードバック対応）:
+    - 起動中の通知: (a) portable の `portable.splashImage: "build/splash.bmp"` — `make_icon.py` の `make_splash()` で生成する 480x300 RGB BMP（アイコン＋「nsf2openpiano」「起動しています… しばらくお待ちください」「初回起動は展開のため時間がかかることがあります」、日本語フォントを自動検出）。NSIS portable の `BgImage::SetBg` で展開中に表示される。(b) Electron ウィンドウは `start()` で先に `createWindow()` を呼び、`buildLoadingPageDataUrl()`（`data:text/html`、`build/icon.png` を base64 埋め込み＋CSS スピナー＋「起動しています…（GUI サーバーと MCP ブリッジを準備中）」）を表示 → `waitForGuiServer` 後に `win.loadURL(appOrigin)` で GUI 本体へ切り替え。外部リンク処理は `attachNavigationHandlers(win, appOrigin)` に分離。`build.files` に `build/icon.png` を追加
+    - NSF ディレクトリ: 起動時のフォルダ選択ダイアログを廃止。優先順は `--dir` → `nsf-dir.txt`（GUI の「読込」= IPC `save-base-dir` で選んだときだけ保存）→ 環境変数 `NSF_DIR` → **マイドキュメント（`app.getPath('documents')`）** → ホーム。`nsffile_sample` フォールバックは削除（開発時も初期値はマイドキュメント。`--dir nsffile_sample` 等で指定）。NSF が無ければ一覧 0 件のまま GUI が開く
+    - ビルドは自動実行しない: `build-win.bat`（CRLF・UTF-8・chcp 65001）を追加。`pnpm` 確認 → `node_modules\electron\dist\electron.exe` が無ければ `pnpm install`＋`node node_modules\electron\install.js` → `build\icon.ico` 確認 → `call pnpm run build:win %*` → 完了時に `dist-electron\*.exe` を表示して pause。引数は electron-builder にそのまま渡る
+    - 検証: 構文チェック OK。開発モード（ユーザーの portable が単一インスタンスロックを保持していたため `--user-data-dir` を一時ディレクトリに分けて起動）で `--dir` なし → `/api/state` の baseDir=`C:\Users\damis\Documents`・files=0・launch=embedded・ready=true、`nsf-dir.txt` は作られない。CDP で `http://127.0.0.1:5185/`（GUI 本体）を確認。`splash.bmp` は目視確認済み（未ビルドのため portable 実機でのスプラッシュ表示は未確認）
+    - 補足: ユーザーが実行中だった portable（21:19 版、ダイアログ表示あり）が `%APPDATA%\nfs2openpiano\nsf-dir.txt` に `nfs2midi\nsffile_sample` を保存していた（21:28:31。ユーザーがダイアログで選択）ため削除した。実行中の portable は止めていない（旧版のまま）
+    - 未実施: 新コードでのビルド（build-win.bat を用意しただけで実行していない。ユーザー指示）
+  - 追加修正（3回目・ビルド速度）: ユーザー指摘「ビルド遅すぎる。CPU 全然使えてなくない？」の調査と対策
+    - 原因: electron-builder の `compute7zCompressArgs`（app-builder-lib/out/targets/archive.js）は 7z ペイロードに **`-mx=9` をハードコード**（`compression: "normal"` でも 9）。7za は実測 **1.35 コア（28 論理 CPU の 4.8%）**、メモリ 691MB（RAM 95GB 中 51GB 空き）。LZMA 最大圧縮は 250MB の electron.exe を単一ストリームで圧縮するため並列化が効きにくい
+    - electron-builder は環境変数 `ELECTRON_BUILDER_COMPRESSION_LEVEL`（0〜9 の 1 桁、`validateCompressionLevel`）で `-mx=N` を上書きできる（`store` より優先）
+    - ベンチ（`dist-electron\win-unpacked` 373MB を 7za a -bd -mtc=off -mf=BCJ -mtm=off -mta=off で圧縮）: `-mx=9` = 約 4 分・107.5MB（既存実測）、`-mx=1` = **2.1 秒・130.8MB**、`-mx=0` = 0.7 秒・373.3MB
+    - 対策: `build-win.bat` の先頭で `if not defined ELECTRON_BUILDER_COMPRESSION_LEVEL set ELECTRON_BUILDER_COMPRESSION_LEVEL=1`（既定 1。配布用に小さくしたいときは 9 を事前設定、0 は無圧縮）。README に圧縮レベルと `pnpm run pack`（unpacked のみ）の説明を追加
+    - 未確認: 新しい設定での build-win.bat 実行は未実施（ユーザーが次回実行して効果を確認）
+  - 追加修正（4回目・OpenPiano 手動接続）:
+    - Electron 版の起動時自動オープンを削除: `openOpenPianoWhenReady`・`OPENPIANO_WAIT_TIMEOUT_MS`・`NO_OPEN_BROWSER`（`--no-open-browser` / `NSF2OP_NO_OPEN_BROWSER`）を main.mjs から削除。`shell.openExternal` は `attachNavigationHandlers`（ボタンの `<a target="_blank">` クリック時）だけ。ブラウザ版 gui-server の `--open-browser`（start-gui.bat の自動オープン）は従来どおり残した
+    - UI 文言を「OpenPiano と接続」に統一: index.html（右上ボタン「OpenPiano と接続 ↗」、設定ボタン title、見出し「OpenPiano と接続する URL」、「「OpenPiano と接続」ボタンで開くリンク先」）、app.js（未接続時「未接続 — 右上の「OpenPiano と接続」ボタンで OpenPiano を開いてください」、コメント）、gui-server.mjs（「OpenPiano のブラウザタブに接続できませんでした…右上の「OpenPiano と接続」ボタンからページを開いてから…」、--openpiano-url の help、コメント）、start-gui.bat の起動メッセージ、README の「OpenPiano を開く」→「OpenPiano と接続」
+    - 検証: 構文チェック OK。開発モード（`--user-data-dir` で分離、5186/4196）を CDP で確認: `#openpiano-link` の text「OpenPiano と接続 ↗」・href「https://openpiano.net/?mcp=4177」・target `_blank`、設定見出し「OpenPiano と接続する URL」、ラベル、状態カード「未接続 — 右上の「OpenPiano と接続」ボタンで OpenPiano を開いてください」、dirInput `C:\Users\damis\Documents`、起動ログに「OpenPiano をブラウザで開きます」が出ないことを確認。スクリーンショット `%TEMP%\opencode\electron-connect-shot.png`
+    - 未確認: 新コードでのビルドと、ボタンクリックで既定ブラウザに開く実機確認（テストではクリックしていない）
+  - 追加修正（5回目・サイズ）: ユーザー質問「なんで 130MB もあるの」の調査
+    - 実測（portable 131.3MB / NSIS 129.2MB、win-unpacked 計 373MB 時点）: アプリ本体 `resources/app` は 15.7MB のみ（node_modules 13.5MB = zod 5.6MB / @modelcontextprotocol/sdk 3.0MB / ajv 0.9MB / hono 0.9MB / @xromdev/nsf 0.5MB / openpiano 0.2MB ほか、public 1.5MB、src・vendor 0.2MB）。残りは Electron ランタイム: nsf2openpiano.exe（Electron 本体）239.3MB、locales 48.8MB（55 言語）、dxcompiler.dll 24.6MB、resources.pak 12.6MB、icudtl.dat 10.3MB、LICENSES.chromium.html 5.5MB、vk_swiftshader.dll 5.2MB、d3dcompiler_47.dll 4.5MB、ffmpeg.dll 3.0MB 等
+    - 対策: `build.electronLanguages: ["ja", "en-US"]` を package.json に追加（app-builder-lib の `removeUnusedLanguagesIfNeeded` が locales の不要 .pak を削除。ja.pak 0.81MB・en-US.pak 0.56MB のみ残る → 約 47MB 削減、portable は 130MB → 80MB 台の見込み。未ビルド）
+    - 残る大物（Electron 本体 239MB・dxcompiler 24.6MB・vk_swiftshader 5.2MB 等）は Electron のランタイムで、機能数に関係なく同梱される。GUI 表示に必要なため削除は非推奨。抜本的削減は Electron をやめる（既存のブラウザ版 start-gui.bat は配布サイズ 0、Tauri 等は gui-server の移植が必要）しかない
+  - 追加修正（6回目・UI）: ユーザー要望「midi出力ボタンを非表示にしてください」
+    - `public/index.html` の `#midi-export-button` の class に `hidden` を追加（`class="btn ghost hidden"`）。`.hidden { display: none !important }` で非表示。app.js の `updateMidiExportButton` は class を操作しないので hidden のまま維持される。MIDI エクスポート機能（ボタンのイベントハンドラ・`/api/midi`）は残置（class から `hidden` を外せば復帰）。README に非表示の旨を追記
+  - 追加修正（7回目・シャッフル修正）: ユーザー指摘「シャッフルボタンの次の曲のお気に入り内でのシャッフル、効いてない気がする」
+    - 原因: シャッフルは再生開始時（`playSelected` の `buildPlayQueue`）に 1 回だけキューを並べ替える方式だった。再生中にシャッフルボタンを切り替えても既存の `playback.queue` はそのまま（`setAutoAdvance` は設定保存のみ、メッセージは「次の再生から反映されます」）、タブを切り替えてもキューは再生開始時のビューのまま、1 周後も同じ順序を繰り返す（再シャッフルなし）だった
+    - `gui-server.mjs`: `reshuffleQueue(list, previous)`（直前の曲を除いて並べ替え、直前の曲を末尾に置く）を追加。`advanceAutoQueue` で `auto.shuffle && n > 1 && auto.index === n - 1`（末尾 = 1 周）のとき再シャッフルして新しい先頭から進む。`handleStep` の次へでも同様（前へは従来どおり）。`handleQueueUpdate(body)` + `POST /api/queue` を追加: 再生中（ロード中）の曲の位置を新しいキューから探して `playback.queue` と `playback.autoAdvance` の queue/index/shuffle/skipShort/repeats を差し替え（再生中の曲がキューに含まれなければエラー）
+    - `public/app.js`: `buildPlayQueue(originPath, originSong)` に起点を引数化。`refreshQueueForView()` を追加（再生中の曲 `ui.playbackNsf`/`ui.playbackSong` を起点に、現在のビューとシャッフル設定で buildPlayQueue → POST /api/queue → state 再取得）。`setAutoAdvance` 成功後に呼び、反映できたら「再生中のキューにも反映しました。」、できなければ「次の再生から反映されます。」。`switchTab` を async にして切り替え時にも呼ぶ（お気に入りタブへ切り替えるとお気に入り内のキューになる）。`applyState` で `ui.playbackNsf`/`ui.playbackSong` を保存
+    - 検証（テスト用サーバー port 5190・MCP 4198・データ一時・favorites 274 件コピー、ヘッドレス Chrome で https://openpiano.net/?mcp=4198 を開いて接続）:
+      - API: `/api/play`（お気に入り 5 曲、shuffle false）→ `/api/queue` で逆順シャッフル相当に差し替え（ok, index 0, shuffle true）→ `/api/control next` ×4 が差し替え後の並び通り（f4, f2, f1, f3）→ 5 回目（末尾から）で index 0 に戻り再シャッフル分岐を通過
+      - GUI（CDP）: お気に入りタブ（チップ 274 件）→ 自動曲送り ON → お気に入り曲 02 をクリック（queue={index:0,total:193,shuffle:false}）→ シャッフルボタン ON → メッセージ「再生中のキューにも反映しました。」、queue={index:0,total:193,shuffle:true} → 次の曲で Dragon Quest Song 2 → Family Jockey Song 1 → Moero! Pro Yakyu Song 1 とお気に入り内の別曲へ移動
+      - テスト後にテスト用サーバー・ヘッドレス Chrome を停止（5180/4177 の既存サーバーは無影響）
+    - 未確認: 実機（Electron の portable 版）での再ビルド・確認
+  - ハマり: パッケージ版で `--remote-debugging-port` を付けると "DevTools listening" は出るが `http://127.0.0.1:<port>/json` がタイムアウトする（dev モードでは動作）。深追いせず、パッケージ版は API レベルで確認
+  - アイコン: `build/icon.ico`（16/24/32/48/64/128/256）・`build/icon.png`・`build/icon-preview.png` を追加。`build/make_icon.py`（Python + Pillow）で描画: 濃紺の角丸背景＋中央の暖色グロー＋金色の連結八分音符（影・ハイライト付き）＋白黒ピアノ鍵盤（2 オクターブ）＋左上に 8-bit パルス波（シアン）。2048px で描いて LANCZOS 縮小。`package.json` の `build.win.icon` に `build/icon.ico` を指定。画像生成ツール（generate_image）は Invalid credential で失敗したため PIL で自作した
+  - 残る制約: 初回の OpenPiano タブクリック（自動再生制限）と公開サイト → localhost の LNA 許可はブラウザ版と同じ。コード署名なし（SmartScreen 警告）
 
 ## 【未完了のタスク（次に実行するステップ）】
+- **ユーザーにビルドしてもらう**: `nfs2midi\build-win.bat` をダブルクリック（`pnpm run build:win` 相当。splash/ローディング/マイドキュメント初期値/アイコン/手動接続「OpenPiano と接続」の最新版はまだビルドしていない）。完了後 `dist-electron\nsf2openpiano-0.1.0-portable.exe` を起動 → 展開中にスプラッシュ（「起動しています…」）→ Electron ウィンドウにローディング画面 → GUI（NSF 一覧は空、ディレクトリ欄はマイドキュメント、OpenPiano は自動で開かない）→ 「読込」で NSF フォルダを選ぶ → 右上の「OpenPiano と接続」を押すと既定ブラウザで OpenPiano が開き接続される、の流れを確認
+- 開発中の反復は `pnpm run pack`（unpacked のみ、7z なしで数十秒）→ `dist-electron\win-unpacked\nsf2openpiano.exe` が最速。配布用に小さくしたいときは `set ELECTRON_BUILDER_COMPRESSION_LEVEL=9` を設定してから `build-win.bat`
+- **ユーザーに確認してもらう（起動の流れ）**: 実行中の旧 portable（21:19 版）は止めてから新しい portable を起動する。NSIS インストーラでのインストール → 起動テストは未実施
+- アイコン・スプラッシュは `build/make_icon.py` を編集して再実行すれば作り直せる（`python build/make_icon.py` → `build-win.bat`）
+- **ユーザーに確認してもらう（Druaga 曲 1 の修正）**: bat を再起動して GUI タブをリロード → Tower of Druaga の曲 01 をクリックして再生 → 曲 1（約 6 秒）が鳴ってから自動曲送りで曲 2 へ進むことを確認（曲 1・曲 3 のような 10 秒以下の曲も手動で選べば再生され、自動送りではスキップされる）
 - **ユーザーに start-gui.bat で起動してもらう**: bat を実行すると GUI サーバーが起動し、MCP ブリッジ（npx -y openpiano）の起動後に既定ブラウザ（Edge）で `https://openpiano.net/?mcp=4177` が自動で開く。GUI タブ（http://127.0.0.1:5180/）は別途開いてリロードする（必要なら bat で GUI も開くように拡張可能）。OpenPiano を既定ブラウザではなく Chrome で開きたい場合は、Edge ではなく Chrome 側で `https://openpiano.net/?mcp=4177` を開くか、設定の URL を使う
 - **ユーザーに確認してもらう（今回の修正）**: 起動中の GUI サーバー（bat）を Ctrl+C で止め、`start-gui.bat` で起動し直す → GUI タブをリロード → 再生ボタンが「▶ 再生」になっていること、押すと選択中の曲（'89 Dennou 曲 01）が再生され、状態カードの曲名が選択曲に変わることを確認。前の曲（1943 など）が OpenPiano 画面に残っていても、起動直後に一度だけ停止され、再生ボタンから選択曲を再生できる。状態カードの曲名は新しい曲を再生するまで前の曲のまま（OpenPiano にアンロード機能がないため）
 - **ユーザーに確認してもらう**: GUI タブ（http://127.0.0.1:5180/）をリロード → 「⚙ 設定」に「起動方法（stdio）」が追加され `npx -y openpiano` が選ばれていること（リポジトリパス欄は非表示）。状態カードが「接続済み（OpenPiano タブ 1）」なら公開サイトのまま演奏可能。`openpiano` の clone ディレクトリは nfs2midi の動作には不要（ローカルの Vite dev サーバー `http://127.0.0.1:5173/` を使わないなら `pnpm dev` プロセスも停止してよい）

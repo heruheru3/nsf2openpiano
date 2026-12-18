@@ -3,21 +3,95 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "main": "electron/main.mjs",
   "description": "NSF (NES Sound Format) の矩形波1・矩形波2・三角波チャンネルを抽出し、MCP 経由で OpenPiano に送信して再生する中間アプリ",
+  "author": "nsf2openpiano",
   "scripts": {
     "inspect": "node src/inspect-nsf.mjs",
     "dump": "node src/dump-writes.mjs",
     "extract": "node src/extract-notes.mjs",
     "play": "node nsf2openpiano.mjs",
     "gui": "node gui-server.mjs",
+    "start": "electron .",
+    "pack": "electron-builder --dir",
+    "build:win": "electron-builder --win",
     "build:pianoroll": "esbuild node_modules/html-midi-player/dist/esm/index.js --bundle --format=esm --minify --outfile=public/vendor/html-midi-player.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@xromdev/nsf": "^0.4.1",
-    "html-midi-player": "1.6.0"
+    "openpiano": "^1.1.1"
   },
   "devDependencies": {
-    "esbuild": "^0.28.2"
+    "electron": "^45.8.1",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "html-midi-player": "1.6.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "electron",
+      "esbuild"
+    ]
+  },
+  "build": {
+    "appId": "com.nsf2openpiano.desktop",
+    "productName": "nsf2openpiano",
+    "asar": false,
+    "electronLanguages": [
+      "ja",
+      "en-US"
+    ],
+    "directories": {
+      "output": "dist-electron"
+    },
+    "files": [
+      "electron/**/*",
+      "gui-server.mjs",
+      "nsf2openpiano.mjs",
+      "src/**/*",
+      "public/**/*",
+      "vendor/**/*",
+      "build/icon.png",
+      "package.json",
+      "!nsffile_sample/**",
+      "!tool_sample/**",
+      "!out/**",
+      "!dist-electron/**",
+      "!**/*.md",
+      "!**/*.bak",
+      "!start-gui.*",
+      "!settings.json",
+      "!favorites.json"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "nsf2openpiano"
+    },
+    "portable": {
+      "artifactName": "nsf2openpiano-${version}-portable.exe",
+      "splashImage": "build/splash.bmp"
+    }
   }
 }

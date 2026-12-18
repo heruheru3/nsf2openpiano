@@ -13,7 +13,7 @@ if errorlevel 1 (
 
 echo NSF → OpenPiano GUI サーバーを起動します...
 echo   GUI : http://127.0.0.1:5180/  （終了するには Ctrl+C）
-echo   起動後に OpenPiano の URL を既定のブラウザで開きます（設定の「OpenPiano を開く URL」）。
+echo   起動後に OpenPiano の URL を既定のブラウザで開きます（設定の「OpenPiano と接続する URL」）。
 echo.
 
 if not "%~1"=="" goto :run_with_args

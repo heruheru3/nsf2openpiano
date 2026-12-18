@@ -7,7 +7,7 @@
 //   - MCP クライアント（stdio 子プロセス）は起動時に接続し、サーバー終了まで維持する
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
-import { copyFileSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { parseNsf } from '@xromdev/nsf'
 import { parseCliArgs, ROOT_DIR } from './src/lib/args.mjs'
@@ -31,7 +31,7 @@ import {
   clampKeyTranspose,
   transposeOpenPianoNotes,
 } from './src/piano-expression.mjs'
-import { detectNsfLoop, buildLoopedNotes, LOOP_REPEATS } from './src/loop-detect.mjs'
+import { detectNsfLoop, buildLoopedNotes } from './src/loop-detect.mjs'
 import { buildMidiFile, midiExportChannelOrder } from './src/midi-export.mjs'
 import { connectOpenPiano, DEFAULT_OPENPIANO_DIR } from './src/openpiano-mcp.mjs'
 
@@ -49,12 +49,20 @@ const opts = parseCliArgs(process.argv.slice(2), [
 
 const GUI_HOST = '127.0.0.1'
 const GUI_PORT = opts.port != null ? Number(opts.port) : 5180
-/** 既定の OpenPiano Web アプリ URL（ローカル開発サーバー） */
-const DEFAULT_OPENPIANO_URL = 'http://127.0.0.1:5173/'
+/** Electron デスクトップアプリ（NSF2OP_DESKTOP=1）として起動されているか */
+const DESKTOP_MODE = process.env.NSF2OP_DESKTOP === '1'
+/** 既定の OpenPiano Web アプリ URL（通常版はローカル開発サーバー、デスクトップ版は公開サイト） */
+const DEFAULT_OPENPIANO_URL = DESKTOP_MODE ? 'https://openpiano.net/?mcp=4177' : 'http://127.0.0.1:5173/'
 /** 既定の MCP 接続方式（stdio = リポジトリの MCP サーバーを子プロセス起動、http = 既存の HTTP サーバーへ接続） */
 const DEFAULT_MCP_MODE = 'stdio'
-/** 既定の stdio 起動方法（npx = `npx -y openpiano` を子プロセス起動・clone 不要、repo = OpenPiano リポジトリの cli.ts） */
-const DEFAULT_MCP_LAUNCH = 'npx'
+/**
+ * 既定の stdio 起動方法。
+ * npx = `npx -y openpiano` を子プロセス起動（clone 不要）、
+ * embedded = 同梱の openpiano（node_modules/openpiano/dist/cli.js）を起動、
+ * repo = OpenPiano リポジトリの cli.ts。
+ * Electron デスクトップ版は同梱の openpiano を使う（Node.js / npx 不要）
+ */
+const DEFAULT_MCP_LAUNCH = DESKTOP_MODE ? 'embedded' : 'npx'
 /** 既定の MCP Streamable HTTP エンドポイント（npx -y openpiano mcp --http などで起動） */
 const DEFAULT_MCP_HTTP_URL = 'http://127.0.0.1:4177/mcp'
 /** stdio モードで --port 未指定時に MCP サーバーが使うブリッジポート */
@@ -129,7 +137,18 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 // ---------------------------------------------------------------------------
 // 設定（settings.json に永続化）
 // ---------------------------------------------------------------------------
-const SETTINGS_FILE = join(ROOT_DIR, 'settings.json')
+/**
+ * 設定・お気に入りの保存先。
+ * Electron デスクトップ版はユーザーデータディレクトリ（環境変数 NSF2OP_DATA_DIR）、通常版は nfs2midi/ 直下。
+ * インストール先（Program Files など）は書き込めないため、デスクトップ版では DATA_DIR を分ける。
+ */
+const DATA_DIR = process.env.NSF2OP_DATA_DIR ? resolve(process.env.NSF2OP_DATA_DIR) : ROOT_DIR
+try {
+  mkdirSync(DATA_DIR, { recursive: true })
+} catch {
+  // 作れない場合は保存時にエラーを表示する
+}
+const SETTINGS_FILE = join(DATA_DIR, 'settings.json')
 /** エクスポート音量の既定値（velocity に掛ける倍率。ベース／その他とも 70%） */
 const DEFAULT_VOLUME = 0.7
 /** マスター音量の既定値（ベース音量・その他の音量のバランスを保ったまま全体に掛ける倍率。80%） */
@@ -180,21 +199,20 @@ const SILENCE_STOP_SECONDS = 8
 /** 効果音判定のための抽出秒数（10 秒より少し長く見て、音符が 10 秒を超えて続くか判定する） */
 const SHORT_TRACK_CHECK_SECONDS = 12
 /**
- * 自動曲送り時のループ回数の既定値（'auto'）。
- * 'auto' は「2 ループ or 曲が 30 秒以上になるまでループ」: イントロ + ループ本体 × N が
- * AUTO_REPEATS_MIN_TOTAL_SECONDS 秒以上になる最小の N（最低 2）
+ * ループ回数の既定値。通常のループ再生でも自動曲送りでも同じ回数を使い、
+ * 選んだ N 周を再生した後、N+1 周目の冒頭からフェードアウトする
+ * （自動曲送りは次の曲へ、通常のループ再生は停止）。
  */
-const DEFAULT_AUTO_LOOP_REPEATS = 'auto'
-const AUTO_REPEATS_MIN_TOTAL_SECONDS = 30
-const AUTO_REPEATS_VALUES = [1, 2, 3, 5]
-/** 自動で計算するループ回数の上限（1 周が極端に短い曲でも周回しすぎないように） */
-const AUTO_REPEATS_MAX = 20
+const DEFAULT_LOOP_REPEATS = 3
+const LOOP_REPEATS_MIN = 1
+const LOOP_REPEATS_MAX = 20
 
-/** 自動曲送りのループ回数（'auto' または 1/2/3/5）を正規化する。無効なら null */
-function normalizeAutoLoopRepeats(value) {
-  if (value === 'auto' || value == null) return 'auto'
+/** ループ回数（1..20 の整数）を正規化する。無効なら null */
+function normalizeLoopRepeats(value) {
+  if (value == null || value === '') return null
   const n = Number(value)
-  return AUTO_REPEATS_VALUES.includes(n) ? n : null
+  if (!Number.isInteger(n) || n < LOOP_REPEATS_MIN || n > LOOP_REPEATS_MAX) return null
+  return n
 }
 
 function clampFadeOutMs(v, fallback = DEFAULT_FADE_OUT_MS) {
@@ -273,9 +291,13 @@ function loadSettings() {
     if (raw && typeof raw.autoAdvance === 'boolean') out.autoAdvance = raw.autoAdvance
     if (raw && typeof raw.shufflePlay === 'boolean') out.shufflePlay = raw.shufflePlay
     if (raw && typeof raw.skipShortTracks === 'boolean') out.skipShortTracks = raw.skipShortTracks
-    if (raw && raw.autoLoopRepeats != null) {
-      const v = normalizeAutoLoopRepeats(raw.autoLoopRepeats)
-      if (v != null) out.autoLoopRepeats = v
+    // ループ回数。旧設定の autoLoopRepeats は数値のときだけ引き継ぐ（'auto' は既定値へ）
+    if (raw && raw.loopRepeats != null) {
+      const v = normalizeLoopRepeats(raw.loopRepeats)
+      if (v != null) out.loopRepeats = v
+    } else if (raw && raw.autoLoopRepeats != null) {
+      const v = normalizeLoopRepeats(raw.autoLoopRepeats)
+      if (v != null) out.loopRepeats = v
     }
     if (raw && typeof raw.fadeOut === 'boolean') out.fadeOut = raw.fadeOut
     if (raw && Number.isFinite(raw.fadeOutMs)) out.fadeOutMs = clampFadeOutMs(raw.fadeOutMs)
@@ -285,7 +307,9 @@ function loadSettings() {
       out.openpianoUrl = raw.openpianoUrl.trim()
     }
     if (raw && (raw.mcpMode === 'stdio' || raw.mcpMode === 'http')) out.mcpMode = raw.mcpMode
-    if (raw && (raw.mcpLaunch === 'repo' || raw.mcpLaunch === 'npx')) out.mcpLaunch = raw.mcpLaunch
+    if (raw && (raw.mcpLaunch === 'repo' || raw.mcpLaunch === 'npx' || raw.mcpLaunch === 'embedded')) {
+      out.mcpLaunch = raw.mcpLaunch
+    }
     if (raw && typeof raw.openpianoDir === 'string' && raw.openpianoDir.trim()) {
       out.openpianoDir = raw.openpianoDir.trim()
     }
@@ -387,22 +411,23 @@ let exportAutoAdvance = savedSettings.autoAdvance ?? DEFAULT_AUTO_ADVANCE
 let exportShufflePlay = savedSettings.shufflePlay ?? DEFAULT_SHUFFLE_PLAY
 /** 自動曲送りで効果音系（10 秒以下）を除く。settings.json → 既定 有効 */
 let exportSkipShortTracks = savedSettings.skipShortTracks ?? DEFAULT_SKIP_SHORT_TRACKS
-/** 自動曲送り時のループ回数（'auto' または 1/2/3/5）。settings.json → 既定 'auto' */
-let exportAutoLoopRepeats = savedSettings.autoLoopRepeats ?? DEFAULT_AUTO_LOOP_REPEATS
+/** ループ回数（1..20）。通常のループ再生と自動曲送りで共通。settings.json → 既定 3 */
+let exportLoopRepeats = normalizeLoopRepeats(savedSettings.loopRepeats) ?? DEFAULT_LOOP_REPEATS
 
-/** OpenPiano を開く URL。`--openpiano-url` → settings.json → 既定（http://127.0.0.1:5173/） */
+/** OpenPiano と接続する URL。`--openpiano-url` → settings.json → 既定（http://127.0.0.1:5173/） */
 let openpianoUrl = CLI_OPENPIANO_URL ?? savedSettings.openpianoUrl ?? DEFAULT_OPENPIANO_URL
 /** MCP 接続方式（'stdio' | 'http'）。settings.json → 既定（stdio） */
 let mcpMode = savedSettings.mcpMode ?? DEFAULT_MCP_MODE
 /**
  * stdio の起動方法。'npx' = `npx -y openpiano` を子プロセス起動（OpenPiano リポジトリ不要）、
+ * 'embedded' = 同梱の openpiano（node_modules/openpiano/dist/cli.js）を起動（Node.js・npx 不要）、
  * 'repo' = OpenPiano リポジトリの packages/mcp/src/cli.ts を子プロセス起動。
- * `--mcp-launch` → `--openpiano` 指定時は repo → settings.json → 既定（npx）
+ * `--mcp-launch` → `--openpiano` 指定時は repo → settings.json → 既定（デスクトップ版は embedded、通常版は npx）
  */
 const cliMcpLaunch =
   typeof opts['mcp-launch'] === 'string' ? String(opts['mcp-launch']).trim().toLowerCase() : null
 let mcpLaunch =
-  cliMcpLaunch === 'repo' || cliMcpLaunch === 'npx'
+  cliMcpLaunch === 'repo' || cliMcpLaunch === 'npx' || cliMcpLaunch === 'embedded'
     ? cliMcpLaunch
     : CLI_OPENPIANO_DIR != null
       ? 'repo'
@@ -411,8 +436,10 @@ let mcpLaunch =
 let openpianoDir =
   CLI_OPENPIANO_DIR ??
   (savedSettings.openpianoDir ? resolve(savedSettings.openpianoDir) : DEFAULT_OPENPIANO_DIR)
-/** stdio モードで MCP サーバー（WS ブリッジ）に使うポート。null は既定（4177） */
-let mcpPort = savedSettings.mcpPort ?? null
+/** stdio モードで MCP サーバー（WS ブリッジ）に使うポート。NSF2OP_MCP_PORT → settings.json → 既定（4177） */
+const envMcpPort = normalizePort(process.env.NSF2OP_MCP_PORT)
+let mcpPort =
+  envMcpPort.ok && envMcpPort.port != null ? envMcpPort.port : (savedSettings.mcpPort ?? null)
 /** http モードで接続する MCP Streamable HTTP の URL */
 let mcpHttpUrl = savedSettings.mcpHttpUrl ?? DEFAULT_MCP_HTTP_URL
 
@@ -449,7 +476,7 @@ function settingsPayload() {
     autoAdvance: exportAutoAdvance,
     shufflePlay: exportShufflePlay,
     skipShortTracks: exportSkipShortTracks,
-    autoLoopRepeats: exportAutoLoopRepeats,
+    loopRepeats: exportLoopRepeats,
     fadeOut: exportFadeOut,
     fadeOutMs: exportFadeOutMs,
     keyTranspose: exportKeyTranspose,
@@ -500,6 +527,11 @@ let mcpGeneration = 0
 /** 現在の MCP 設定から connectOpenPiano に渡すオプションを作る */
 function mcpConnectOptions() {
   if (mcpMode === 'http') return { httpUrl: mcpHttpUrl }
+  if (mcpLaunch === 'embedded') {
+    const options = { launch: 'embedded' }
+    if (mcpPort != null) options.port = mcpPort
+    return options
+  }
   if (mcpLaunch === 'npx') {
     const options = { launch: 'npx' }
     if (mcpPort != null) options.port = mcpPort
@@ -705,7 +737,7 @@ const playback = {
   autoAdvance: null,
   /** 再生キュー（{ queue, index, shuffle, skipShort, repeats, epoch }）。自動曲送り OFF でも前へ／次へ用に保持する */
   queue: null,
-  /** 自動曲送りでフェードアウトを始める再生位置（秒）。ループ未検出・通常再生では null */
+  /** フェードアウトを始める再生位置（秒。N 周の終わり＝N+1 周目の冒頭）。ループ未検出なら null */
   fadeAtSeconds: null,
   /** 最後の play_music でブラウザの自動再生制限により音声が保留された（playing: false + sound 返却）。再生開始で解除 */
   soundHeld: false,
@@ -733,10 +765,9 @@ function stopWatcher() {
 
 /**
  * ロードした譜面の再生終了を見張るウォッチャーを開始する。
- *   - mode = 'restart-on-end'（通常のループ再生）: 曲末で停止したのを検知したら先頭から再生し直す。
- *     ループ曲はイントロ + ループ本体 × LOOP_REPEATS 周を送信前に連結してあるので、
- *     シークは使わず（seek の 800ms トランジションでつなぎ目が切れるのを避ける）、
- *     曲末で停止したのを検知したら先頭から再生し直す。
+ *   - mode = 'restart-on-end'（通常のループ再生）: 再生位置が fadeAtSeconds（設定したループ回数の終わり＝
+ *     次の周の冒頭）に達したらフェードアウトして停止し、先頭へ戻す。ループ未検出（fadeAtSeconds なし）は
+ *     曲末で停止したのを検知したら先頭から再生し直す（seek の 800ms トランジションを避けるため連結済み）。
  *   - mode = 'next-on-end'（自動曲送り）: 再生位置が fadeAtSeconds（設定したループ回数 + 3 秒）に達したら
  *     フェードアウトして次の曲を再生する。fadeAtSeconds がない曲（ループ未検出）は曲末で停止したら次の曲へ。
  */
@@ -763,19 +794,35 @@ function startWatcher({ title, mode = 'restart-on-end', fadeAtSeconds = null }) 
       if (state.title !== title) break // 別の曲がロードされた
 
       const atEnd = state.position_seconds >= state.duration_seconds - 0.5
-      if (mode === 'next-on-end') {
-        // 自動曲送り: 設定したループ回数 + 3 秒に達したらフェードアウトして次の曲へ進む。
-        // 次の曲の抽出・送信には時間がかかることがあるので、先に再生中の曲をフェードアウトする
-        if (
-          typeof fadeAtSeconds === 'number' &&
-          state.playing &&
-          state.position_seconds >= fadeAtSeconds
-        ) {
-          const fadedVolume = exportFadeOut ? await fadeOutPlayerVolume() : null
-          if (token !== watcher.token) break
+      // フェードアウト位置（N 周の終わり＝N+1 周目の冒頭）に達したらフェードアウトする。
+      // 自動曲送りは次の曲へ進み、通常のループ再生はそこで停止して先頭へ戻す
+      if (
+        typeof fadeAtSeconds === 'number' &&
+        state.playing &&
+        state.position_seconds >= fadeAtSeconds
+      ) {
+        const fadedVolume = exportFadeOut ? await fadeOutPlayerVolume() : null
+        if (token !== watcher.token) break
+        if (mode === 'next-on-end') {
           await advanceAutoQueue({ skipFade: true, restoreVolume: fadedVolume })
-          break
+        } else {
+          try {
+            await callTool('control_playback', { action: 'pause' }, 4000, {
+              retryMs: TAB_RECONNECT_WAIT_MS,
+              retryOnAnyError: true,
+            })
+            // 次に再生したときに続きから鳴らないよう先頭へ戻す
+            await callTool('control_playback', { action: 'seek', seconds: 0 }, 5000, {
+              retryMs: TAB_RECONNECT_WAIT_MS,
+              retryOnAnyError: true,
+            })
+          } catch {
+            // 停止できなくてもループ監視は終了する
+          } finally {
+            await restorePlayerVolume(fadedVolume)
+          }
         }
+        break
       }
       if (!state.playing && atEnd) {
         if (mode === 'next-on-end') {
@@ -822,7 +869,7 @@ function normalizeAutoRequest(auto) {
     index,
     shuffle: !!auto.shuffle,
     skipShort: auto.skipShort !== false,
-    repeats: normalizeAutoLoopRepeats(auto.repeats) ?? 'auto',
+    repeats: normalizeLoopRepeats(auto.repeats) ?? exportLoopRepeats,
     /** 自動曲送りの世代（stop で進む。異なる世代の自動送り再生はキャンセルされる） */
     epoch: Number.isInteger(auto.epoch) ? auto.epoch : autoAdvanceEpoch,
   }
@@ -859,17 +906,40 @@ function measureShortTrack(file, songNo, options) {
 }
 
 /**
+ * シャッフル再生の再シャッフル: 直前の曲を除いた残りを並べ替え、直前の曲を末尾に置く。
+ * 末尾の曲は現在の曲自身なので、次へ（k=1..n-1）では選ばれず、全曲（k=1..n）でも最後にしか出てこない。
+ */
+function reshuffleQueue(list, previous) {
+  const others = list.filter(
+    (it) => !previous || it.path !== previous.path || it.song !== previous.song,
+  )
+  for (let i = others.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    ;[others[i], others[j]] = [others[j], others[i]]
+  }
+  return previous ? [...others, previous] : others
+}
+
+/**
  * 自動曲送り: 現在の曲が終わったら、キューの次の曲（効果音系は除外）を再生する。
  * キューは循環する。全曲が効果音系として除外された場合は自動送りを止める。
+ * シャッフル再生で末尾に来たら 1 周したので、並びを再シャッフルして先頭から進む。
  */
 async function advanceAutoQueue(options = {}) {
   const auto = playback.autoAdvance
   if (!auto || !Array.isArray(auto.queue) || !auto.queue.length) return
   if (playback.sending) return
   const n = auto.queue.length
+  let queue = auto.queue
+  let startIndex = auto.index
+  if (auto.shuffle && n > 1 && auto.index === n - 1) {
+    // 1 周した: 並びを再シャッフルして新しい先頭から進む（直前の曲は末尾に置く）
+    queue = reshuffleQueue(auto.queue, auto.queue[auto.index])
+    startIndex = -1
+  }
   for (let k = 1; k <= n; k++) {
-    const idx = (auto.index + k) % n
-    const item = auto.queue[idx]
+    const idx = (startIndex + k) % n
+    const item = queue[idx]
     const res = await handlePlay({
       path: item.path,
       song: item.song,
@@ -878,7 +948,7 @@ async function advanceAutoQueue(options = {}) {
       skipFade: options.skipFade === true,
       restoreVolume: options.restoreVolume ?? null,
       auto: {
-        queue: auto.queue,
+        queue,
         index: idx,
         shuffle: auto.shuffle,
         skipShort: auto.skipShort,
@@ -961,7 +1031,7 @@ function readNsfInfo(filePath) {
 //   v1（旧形式）: favorites[].path に絶対パスを保存していた。起動時に v2 へ自動移行し、
 //       元ファイルを favorites.json.v1.bak にバックアップする（お気に入りは消さない）。
 // ---------------------------------------------------------------------------
-const FAVORITES_FILE = join(ROOT_DIR, 'favorites.json')
+const FAVORITES_FILE = join(DATA_DIR, 'favorites.json')
 const FAVORITES_VERSION = 2
 
 /** BASE_DIR からの相対パス（/ 区切り）に変換する（保存用インデックス） */
@@ -1187,6 +1257,7 @@ async function collectState() {
 
   return {
     ok: true,
+    desktop: DESKTOP_MODE,
     baseDir: BASE_DIR,
     files,
     favorites: favoritesForClient(files),
@@ -1276,15 +1347,15 @@ async function handleMcpSettings(body) {
     }
     if (body.mcpLaunch != null) {
       const v = String(body.mcpLaunch).trim().toLowerCase()
-      if (v !== 'npx' && v !== 'repo') {
-        return { ok: false, error: 'stdio の起動方法は npx または repo を指定してください。' }
+      if (v !== 'npx' && v !== 'repo' && v !== 'embedded') {
+        return { ok: false, error: 'stdio の起動方法は npx・embedded（同梱）・repo を指定してください。' }
       }
       next.mcpLaunch = v
     }
     if (body.openpianoDir != null) {
       const v = String(body.openpianoDir).trim()
-      if (next.mcpLaunch === 'npx') {
-        // npx 起動ではリポジトリを使わないので、パスが存在しなくても／空でもエラーにしない
+      if (next.mcpLaunch === 'npx' || next.mcpLaunch === 'embedded') {
+        // npx・embedded 起動ではリポジトリを使わないので、パスが存在しなくても／空でもエラーにしない
         if (v) next.openpianoDir = isAbsolute(v) ? resolve(v) : resolve(ROOT_DIR, v)
       } else {
         if (!v) return { ok: false, error: 'OpenPiano リポジトリのパスを指定してください。' }
@@ -1463,12 +1534,14 @@ function handleAutoAdvance(body) {
     changed = true
   }
   let repeats = null
-  if (body.autoLoopRepeats != null) {
-    repeats = normalizeAutoLoopRepeats(body.autoLoopRepeats)
+  // loopRepeats（新）と autoLoopRepeats（旧クライアント互換）の両方を受け付ける
+  const rawRepeats = body.loopRepeats ?? body.autoLoopRepeats
+  if (rawRepeats != null) {
+    repeats = normalizeLoopRepeats(rawRepeats)
     if (repeats == null) {
       return {
         ok: false,
-        error: `autoLoopRepeats は auto / ${AUTO_REPEATS_VALUES.join(' / ')} のいずれかを指定してください。`,
+        error: `ループ回数は ${LOOP_REPEATS_MIN}〜${LOOP_REPEATS_MAX} の整数で指定してください。`,
       }
     }
     changed = true
@@ -1476,13 +1549,13 @@ function handleAutoAdvance(body) {
   if (!changed) {
     return {
       ok: false,
-      error: 'autoAdvance / shufflePlay / skipShortTracks / autoLoopRepeats のいずれかを指定してください。',
+      error: 'autoAdvance / shufflePlay / skipShortTracks / loopRepeats のいずれかを指定してください。',
     }
   }
   if (body.autoAdvance != null) exportAutoAdvance = body.autoAdvance
   if (body.shufflePlay != null) exportShufflePlay = body.shufflePlay
   if (body.skipShortTracks != null) exportSkipShortTracks = body.skipShortTracks
-  if (repeats != null) exportAutoLoopRepeats = repeats
+  if (repeats != null) exportLoopRepeats = repeats
   saveSettings()
   return { ok: true, settings: settingsPayload() }
 }
@@ -1764,6 +1837,7 @@ function buildScore(
   {
     loopMode,
     loopRepeats,
+    fadeToNext,
     seconds,
     masterVolume,
     bassVolume,
@@ -1836,26 +1910,18 @@ function buildScore(
       const firstFrame = raw.notes.length ? raw.notes[0].startFrame : 0
       const introSeconds = Math.max(0, (loopStartFrame - firstFrame) / probe.playHz)
       const periodSeconds = probe.periodFrames / probe.playHz
-      // 周回数: 通常は LOOP_REPEATS（10 周）。自動曲送り（loopRepeats 指定時）は指定値、または 'auto'
-      // （2 ループ or イントロ + 1 周 × N が 30 秒以上になる最小の N）
-      const autoAdvanceMode = loopRepeats != null
-      let repeatsWanted = LOOP_REPEATS
-      if (loopRepeats === 'auto') {
-        const need =
-          periodSeconds > 0
-            ? Math.ceil((AUTO_REPEATS_MIN_TOTAL_SECONDS - introSeconds) / periodSeconds)
-            : 2
-        repeatsWanted = Math.min(AUTO_REPEATS_MAX, Math.max(2, need))
-      } else if (Number.isInteger(loopRepeats) && loopRepeats > 0) {
-        repeatsWanted = loopRepeats
-      }
-      // 自動曲送りでは、設定したループ回数（repeatsWanted 周）を再生した後に「3 秒」続けて再生してから
-      // フェードアウトして次の曲へ進む。フェードアウト中も音が鳴るので、その分も含めて譜面を長めに連結する
+      // 周回数: 通常のループ再生も自動曲送りも同じ「ループ回数」設定（1..20）を使う。
+      // 選んだ N 周を聞かせた後、N+1 周目の冒頭からフェードアウトする
+      const repeatsWanted = normalizeLoopRepeats(loopRepeats) ?? exportLoopRepeats
+      // 自動曲送りは N 周の後に 3 秒続けて再生してからフェードアウトして次の曲へ進む。
+      // 通常のループ再生は N+1 周目の冒頭からフェードアウトして停止する。
+      // どちらもフェードアウト中も音が鳴るので、その分を含めて N+1 周以上を連結する
       const fadeSeconds = exportFadeOut ? Math.max(0, exportFadeOutMs) / 1000 : 0
-      const leadSeconds = autoAdvanceMode ? AUTO_ADVANCE_FADE_LEAD_SECONDS : 0
-      const extraRepeats = autoAdvanceMode
-        ? Math.max(1, Math.ceil((leadSeconds + fadeSeconds + 0.5) / Math.max(periodSeconds, 0.001)))
-        : 0
+      const leadSeconds = fadeToNext ? AUTO_ADVANCE_FADE_LEAD_SECONDS : 0
+      const extraRepeats = Math.max(
+        1,
+        Math.ceil((leadSeconds + fadeSeconds + 0.5) / Math.max(periodSeconds, 0.001)),
+      )
       // 送信前に「イントロ + ループ本体 × (repeatsWanted + extraRepeats) 周」を連結しておく
       // （OpenPiano 側ではシークなしで、つなぎ目もそのまま弾ける）
       const looped = buildLoopedNotes(
@@ -1864,21 +1930,19 @@ function buildScore(
         { repeats: repeatsWanted + extraRepeats, maxNotes: MAX_NOTES },
       )
       const totalSeconds = Math.max(0, (looped.totalFrames - firstFrame) / probe.playHz)
-      // フェードアウトを始める再生位置（イントロ + N 周 + 3 秒）。譜面の終端を超えないようにクランプする
-      let fadeAtSeconds = null
-      if (autoAdvanceMode) {
-        const wanted = introSeconds + periodSeconds * repeatsWanted + leadSeconds
-        const maxFade = totalSeconds - fadeSeconds - 0.3
-        fadeAtSeconds = Math.max(0, Math.min(wanted, maxFade))
-      }
+      // フェードアウトを始める再生位置（イントロ + N 周。自動曲送りはさらに 3 秒後）。
+      // 譜面の終端を超えないようにクランプする
+      const wanted = introSeconds + periodSeconds * repeatsWanted + leadSeconds
+      const maxFade = totalSeconds - fadeSeconds - 0.3
+      const fadeAtSeconds = Math.max(0, Math.min(wanted, maxFade))
       result.loop = {
         periodSeconds,
         loopStartSeconds: introSeconds,
         loopEndSeconds: (loopEndFrame - firstFrame) / probe.playHz,
         matchRate: probe.matchRate,
-        // repeats は「聴かせるループ回数」（自動曲送りでは N 周の後に 3 秒再生してフェードアウト）。
+        // repeats は「聴かせるループ回数」（N 周の後にフェードアウト）。
         // scoreRepeats は実際に連結した周回数（フェードアウト用の余分を含む）
-        repeats: autoAdvanceMode ? repeatsWanted : looped.repeats,
+        repeats: repeatsWanted,
         scoreRepeats: looped.repeats,
         repeatsRequested: repeatsWanted,
         fadeAtSeconds,
@@ -2055,6 +2119,55 @@ function sendMidiResult(res, result) {
 }
 
 /**
+ * 再生中（ロード中）の曲のキューを差し替える（シャッフル再生の切り替え・お気に入りタブへの切り替え時）。
+ * 再生中の曲はそのままに、前へ／次へ・自動曲送りの並びだけを現在のビューに合わせて作り直す。
+ * body: { queue: { queue: [{ path, song }], index, shuffle, skipShort, repeats } }
+ */
+function handleQueueUpdate(body) {
+  if (!playback.nsf || playback.song == null) {
+    return { ok: false, error: '再生中の曲がありません。' }
+  }
+  const q = normalizeAutoRequest(body.queue ?? body)
+  if (!q) return { ok: false, error: '再生キューが不正です。' }
+  // 再生中の曲の位置を新しいキューから探す（見つからなければ差し替えない）
+  let found = -1
+  for (let i = 0; i < q.queue.length; i++) {
+    const item = q.queue[i]
+    if (item.song !== Number(playback.song)) continue
+    try {
+      if (pathKey(resolveNsfFile(item.path)) === pathKey(playback.nsf)) {
+        found = i
+        break
+      }
+    } catch {
+      // 無効なパスは無視
+    }
+  }
+  if (found < 0) {
+    return { ok: false, error: '再生中の曲がキューに含まれていません。' }
+  }
+  q.index = found
+  playback.queue = q
+  if (playback.autoAdvance) {
+    playback.autoAdvance = {
+      ...playback.autoAdvance,
+      queue: q.queue,
+      index: found,
+      shuffle: q.shuffle,
+      skipShort: q.skipShort,
+      repeats: q.repeats,
+    }
+  }
+  return {
+    ok: true,
+    queue: { index: found, total: q.queue.length, shuffle: q.shuffle },
+    autoAdvance: playback.autoAdvance
+      ? { index: found, total: q.queue.length, shuffle: q.shuffle }
+      : null,
+  }
+}
+
+/**
  * 前へ／次へ: 再生キュー（playback.queue）の隣の曲を再生する。
  * 自動曲送りが有効なときは自動送りも継続し（効果音系は除外設定に従ってスキップ）、
  * 無効なときは通常のループ設定（playback.loopMode）で 1 曲だけ再生する。
@@ -2068,11 +2181,19 @@ async function handleStep(direction) {
   }
   const n = q.queue.length
   const auto = playback.autoAdvance
+  // シャッフル再生で「次へ」かつ末尾に来たら 1 周したので、並びを再シャッフルして先頭から進む
+  // （直前の曲は新しい並びの末尾に置く）
+  let queue = q.queue
+  let startIndex = q.index
+  if (direction > 0 && q.shuffle && n > 1 && q.index === n - 1) {
+    queue = reshuffleQueue(q.queue, q.queue[q.index])
+    startIndex = -1
+  }
   for (let k = 1; k < n; k++) {
-    const idx = (((q.index + direction * k) % n) + n) % n
-    const item = q.queue[idx]
+    const idx = (((startIndex + direction * k) % n) + n) % n
+    const item = queue[idx]
     const nextQueue = {
-      queue: q.queue,
+      queue,
       index: idx,
       shuffle: q.shuffle,
       skipShort: q.skipShort,
@@ -2126,6 +2247,9 @@ async function handlePlayQueued(body) {
       path: item.path,
       song: item.song,
       loop: true,
+      // 手動で選んだ起点の曲（k === 0）は、10 秒以下の曲（ジングルなど）でもスキップせずに再生する。
+      // 効果音系のスキップは自動曲送りで次の曲を探すとき（k >= 1）と advanceAutoQueue でだけ適用する
+      ...(k === 0 ? { allowShort: true } : {}),
       auto: { ...auto, index: idx },
       queue: { ...auto, index: idx },
     })
@@ -2177,8 +2301,9 @@ async function handlePlay(body) {
     if (!Number.isInteger(songNo) || songNo < 1 || songNo > 255) {
       throw new Error('曲番号が不正です。')
     }
-    // 自動曲送りで「効果音系を除く（10 秒以下）」が有効なら、再生する前に短い曲をスキップする
-    if (autoCtx && !reapply && autoCtx.skipShort) {
+    // 自動曲送りで「効果音系を除く（10 秒以下）」が有効なら、再生する前に短い曲をスキップする。
+    // ただし手動で選んだ起点の曲（body.allowShort）は、短くてもスキップせずに再生する
+    if (autoCtx && !reapply && autoCtx.skipShort && body.allowShort !== true) {
       const measured = measureShortTrack(file, songNo, {
         removeDelay: exportRemoveDelay,
         removeTomSweeps: exportRemoveTomSweeps,
@@ -2208,7 +2333,12 @@ async function handlePlay(body) {
       : autoCtx
         ? true
         : body.loop !== false
-    const loopRepeats = autoCtx ? autoCtx.repeats : undefined
+    // ループ回数: 自動曲送り中はキューの設定、通常は現在の設定値
+    const loopRepeats = reapply
+      ? (playback.autoAdvance?.repeats ?? exportLoopRepeats)
+      : (autoCtx?.repeats ?? exportLoopRepeats)
+    // フェードアウト後に次の曲へ進むか（自動曲送り）／停止するか（通常のループ再生）
+    const fadeToNext = reapply ? !!playback.autoAdvance : !!autoCtx
     let seconds = reapply
       ? (playback.seconds ?? DEFAULT_SECONDS)
       : Number(body.seconds ?? DEFAULT_SECONDS)
@@ -2293,6 +2423,7 @@ async function handlePlay(body) {
     const built = buildScore(file, info, songNo, {
       loopMode,
       loopRepeats,
+      fadeToNext,
       seconds,
       masterVolume,
       bassVolume,
@@ -2333,7 +2464,7 @@ async function handlePlay(body) {
     }
     if (st.connected === false) {
       throw new Error(
-        'OpenPiano のブラウザタブに接続できませんでした（最大 20 秒ほど再接続を待ちましたが時間切れです）。右上の「OpenPiano を開く」からページを開いてから、もう一度再生してください。',
+        'OpenPiano のブラウザタブに接続できませんでした（最大 20 秒ほど再接続を待ちましたが時間切れです）。右上の「OpenPiano と接続」ボタンからページを開いてから、もう一度再生してください。',
       )
     }
 
@@ -2402,9 +2533,8 @@ async function handlePlay(body) {
     playback.loopMode = autoCtx ? false : loopMode
     playback.autoAdvance = autoCtx ? (reapply ? autoCtx : autoRequest) : null
     playback.queue = queueRequest ?? (reapply ? playback.queue : null)
-    // 自動曲送りでフェードアウトを始める再生位置（イントロ + N 周 + 3 秒）。ループ未検出なら null
-    playback.fadeAtSeconds =
-      autoCtx && built.loop && built.loop.fadeAtSeconds != null ? built.loop.fadeAtSeconds : null
+    // フェードアウトを始める再生位置（イントロ + N 周。自動曲送りはさらに 3 秒後）。ループ未検出なら null
+    playback.fadeAtSeconds = built.loop?.fadeAtSeconds ?? null
     playback.loopFallback = loopMode && !built.loop
     playback.tempo = built.tempo
     playback.bass = built.bass
@@ -2455,7 +2585,9 @@ async function handlePlay(body) {
     playback.lastAction = 'play'
 
     if (autoCtx) startWatcher({ title, mode: 'next-on-end', fadeAtSeconds: playback.fadeAtSeconds })
-    else if (loopMode) startWatcher({ title, mode: 'restart-on-end' })
+    else if (loopMode) {
+      startWatcher({ title, mode: 'restart-on-end', fadeAtSeconds: playback.fadeAtSeconds })
+    }
 
     return {
       ok: true,
@@ -2582,7 +2714,11 @@ async function handleControl(body) {
           fadeAtSeconds: playback.fadeAtSeconds,
         })
       } else if (playback.loopMode) {
-        startWatcher({ title: playback.title, mode: 'restart-on-end' })
+        startWatcher({
+          title: playback.title,
+          mode: 'restart-on-end',
+          fadeAtSeconds: playback.fadeAtSeconds,
+        })
       }
     }
     return { ok: res.ok !== false, ...res }
@@ -2710,6 +2846,9 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/auto-advance') {
       return sendJson(res, handleAutoAdvance(await readBody(req)))
     }
+    if (req.method === 'POST' && pathname === '/api/queue') {
+      return sendJson(res, handleQueueUpdate(await readBody(req)))
+    }
     if (req.method === 'POST' && pathname === '/api/fade') {
       return sendJson(res, handleFade(await readBody(req)))
     }
@@ -2758,9 +2897,11 @@ server.listen(GUI_PORT, GUI_HOST, () => {
     `OpenPiano MCP        :  ${
       mcpMode === 'http'
         ? `http（${mcpHttpUrl}）`
-        : mcpLaunch === 'npx'
-          ? `stdio・npx -y openpiano${mcpPort != null ? `（ブリッジポート ${mcpPort}）` : ''}`
-          : `stdio・リポジトリ（${openpianoDir}${mcpPort != null ? `・ブリッジポート ${mcpPort}` : ''}）`
+        : mcpLaunch === 'embedded'
+          ? `stdio・同梱 openpiano${mcpPort != null ? `（ブリッジポート ${mcpPort}）` : ''}`
+          : mcpLaunch === 'npx'
+            ? `stdio・npx -y openpiano${mcpPort != null ? `（ブリッジポート ${mcpPort}）` : ''}`
+            : `stdio・リポジトリ（${openpianoDir}${mcpPort != null ? `・ブリッジポート ${mcpPort}` : ''}）`
     }`,
   )
   console.log(`マスター音量         :  ${Math.round(exportMasterVolume * 100)}%`)
@@ -2821,10 +2962,10 @@ function printHelp() {
   --dir PATH         NSF を探すディレクトリ（既定: ${resolve(ROOT_DIR, 'nsffile_sample')}）
   --port N            GUI サーバーのポート（既定: 5180）
   --openpiano DIR     OpenPiano リポジトリのパス（stdio の repo 起動用。指定した場合は起動方法を repo にする。既定: ${DEFAULT_OPENPIANO_DIR}）
-  --mcp-launch M      stdio の起動方法: npx（npx -y openpiano・clone 不要・既定）または repo（OpenPiano リポジトリの packages/mcp/src/cli.ts）
-  --openpiano-url U   「OpenPiano を開く」の URL（起動時は settings.json より優先。既定: ${DEFAULT_OPENPIANO_URL}）
+  --mcp-launch M      stdio の起動方法: npx（npx -y openpiano・clone 不要）・embedded（同梱の openpiano・Node.js/npx 不要）・repo（OpenPiano リポジトリの packages/mcp/src/cli.ts）
+  --openpiano-url U   「OpenPiano と接続」ボタンで開く URL（起動時は settings.json より優先。既定: ${DEFAULT_OPENPIANO_URL}）
   --open-browser      起動後（MCP ブリッジの起動待ちの後）に OpenPiano の URL を既定のブラウザで開く
-  ※ URL・MCP 接続（stdio（npx / repo）/ http・リポジトリ・ポート・HTTP URL）は画面右上の「設定」からも変更できます（settings.json に保存）
+  ※ URL・MCP 接続（stdio（npx / embedded / repo）/ http・リポジトリ・ポート・HTTP URL）は画面右上の「設定」からも変更できます（settings.json に保存）
   --bass-volume V     ベース音量 0〜1（既定: 0.5 = 50%。settings.json があればそちらを優先）
   --other-volume V    ベース以外の音量 0〜1（既定: 0.5 = 50%。settings.json があればそちらを優先）
   --volume V          旧オプション: ベース・その他の両方に同じ音量を設定

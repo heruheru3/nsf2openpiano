@@ -13,8 +13,8 @@
 import { parseNsf } from '@xromdev/nsf'
 import { extractNsfNotes } from './extract.mjs'
 
-/** ループ再生用に連結する周回数の既定値 */
-export const LOOP_REPEATS = 10
+/** ループ再生用に連結する周回数の既定値（N 周 + フェードアウト用の 1 周） */
+export const LOOP_REPEATS = 3
 /** OpenPiano の 1 回の play_music に送れる音符数の上限 */
 export const MAX_LOOPED_NOTES = 20000
 

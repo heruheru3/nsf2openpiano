@@ -22,7 +22,7 @@
       <div class="top-actions">
         <button
           id="midi-export-button"
-          class="btn ghost"
+          class="btn ghost hidden"
           type="button"
           disabled
           title="選択中の曲を現在の設定で標準 MIDI ファイル（.mid）として保存"
@@ -31,13 +31,13 @@
           midi💾
         </button>
         <a id="openpiano-link" class="btn ghost" href="http://127.0.0.1:5173/" target="_blank" rel="noopener">
-          OpenPiano を開く ↗
+          OpenPiano と接続 ↗
         </a>
         <button
           id="settings-button"
           class="btn ghost"
           type="button"
-          title="設定（OpenPiano を開く URL・MCP 接続）"
+          title="設定（OpenPiano と接続する URL・MCP 接続）"
           aria-label="設定を開く"
           aria-haspopup="dialog"
           aria-controls="settings-popup"
@@ -192,15 +192,10 @@
                 <input id="skip-short-check" type="checkbox" checked />
                 効果音系を除く（10秒以下）
               </label>
-              <label class="num" title="自動曲送りで 1 曲を何周再生してから次へ進むか。自動は 2 ループ、または 1 周分が 30 秒未満の曲は 30 秒以上になるまでループします。設定したループ回数を再生した後、次のループの 3 秒後にフェードアウトして次の曲へ進みます">
+              <label class="num" title="1 曲を何周再生するか（1〜20 周）。設定した回数を再生した後、次の周の冒頭からフェードアウトします。自動曲送りでは次の曲へ、通常のループ再生では停止します">
                 ループ回数
-                <select id="auto-repeats-select" aria-label="自動曲送り時のループ回数">
-                  <option value="auto" selected>自動（2ループ or 30秒以上）</option>
-                  <option value="1">1</option>
-                  <option value="2">2</option>
-                  <option value="3">3</option>
-                  <option value="5">5</option>
-                </select>
+                <input id="loop-repeats-input" type="number" min="1" max="20" step="1" value="3" aria-label="ループ回数" />
+                周
               </label>
             </div>
             <div class="inline-option">
@@ -508,9 +503,9 @@
       </div>
       <div class="settings-popup-body">
         <section class="settings-section">
-          <h3>OpenPiano を開く URL</h3>
+          <h3>OpenPiano と接続する URL</h3>
           <label class="settings-field" for="settings-openpiano-url">
-            <span>「OpenPiano を開く」ボタンのリンク先</span>
+            <span>「OpenPiano と接続」ボタンで開くリンク先</span>
             <input
               id="settings-openpiano-url"
               type="text"
@@ -547,7 +542,7 @@
             <label>
               <input type="radio" name="settings-mcp-mode" value="stdio" checked />
               <span>
-                <b>stdio</b> — MCP サーバーを子プロセスで起動する（WS ブリッジも同時に立ち上がる。起動方法は下で npx / リポジトリを選択）
+                <b>stdio</b> — MCP サーバーを子プロセスで起動する（WS ブリッジも同時に立ち上がる。起動方法は下で 同梱 / npx / リポジトリを選択）
               </span>
             </label>
             <label>
@@ -562,6 +557,7 @@
             <label class="settings-field" for="settings-mcp-launch">
               <span>起動方法（stdio）</span>
               <select id="settings-mcp-launch" aria-label="stdio の MCP サーバー起動方法">
+                <option value="embedded">同梱の OpenPiano（アプリ内蔵・推奨）</option>
                 <option value="npx">npx -y openpiano（clone 不要・初回のみダウンロード）</option>
                 <option value="repo">OpenPiano リポジトリの MCP サーバー（packages/mcp/src/cli.ts）</option>
               </select>

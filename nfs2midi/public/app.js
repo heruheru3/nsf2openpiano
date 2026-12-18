@@ -5,6 +5,9 @@ const $ = (id) => document.getElementById(id)
 // 設定項目の図解ヘルプ（マウスオーバー／フォーカスで吹き出しを表示）
 // ---------------------------------------------------------------------------
 let helpHideTimer = null
+// マウスオーバーで吹き出しを出すまでの待ち時間（キーボードフォーカスはすぐ表示）
+const HELP_SHOW_DELAY_MS = 500
+let helpShowTimer = null
 let helpCurrent = null
 let helpSuppressed = null
 
@@ -78,13 +81,26 @@ function bindHelp() {
         clearTimeout(helpHideTimer)
         helpHideTimer = null
       }
-      showHelp(target)
+      // マウスオーバーは 0.5 秒待ってから表示する（すぐ動いたときは出さない）
+      if (helpShowTimer) clearTimeout(helpShowTimer)
+      helpShowTimer = setTimeout(() => {
+        helpShowTimer = null
+        showHelp(target)
+      }, HELP_SHOW_DELAY_MS)
     })
     target.addEventListener('mouseleave', () => {
+      if (helpShowTimer) {
+        clearTimeout(helpShowTimer)
+        helpShowTimer = null
+      }
       helpSuppressed = null
       hideHelp()
     })
     target.addEventListener('focusin', () => {
+      if (helpShowTimer) {
+        clearTimeout(helpShowTimer)
+        helpShowTimer = null
+      }
       if (helpSuppressed === target) return
       showHelp(target)
     })
@@ -96,6 +112,10 @@ function bindHelp() {
     })
     // チェック操作やセレクトを開くときは、いったん吹き出しを引っ込める
     target.addEventListener('pointerdown', () => {
+      if (helpShowTimer) {
+        clearTimeout(helpShowTimer)
+        helpShowTimer = null
+      }
       helpSuppressed = target
       hideHelp(true)
     })
@@ -155,6 +175,9 @@ const ui = {
   playing: false,
   /** OpenPiano にロードされている曲のタイトル（player.title）。選択中の曲と一致するか判定する */
   playerTitle: null,
+  /** サーバーで再生中（ロード中）の曲（再生キューを作り直すときの起点） */
+  playbackNsf: null,
+  playbackSong: null,
   /** 音声保留の案内ポップアップをこの保留状態で表示済みか（解除されたらリセット） */
   soundHeldNotified: false,
   seeking: false,
@@ -185,7 +208,7 @@ const ui = {
   autoAdvance: false,
   shufflePlay: false,
   skipShortTracks: true,
-  autoLoopRepeats: 'auto',
+  loopRepeats: 3,
   fadeOut: true,
   fadeOutMs: 800,
   lastPlayKey: null,
@@ -803,12 +826,14 @@ function applyFavorites(list) {
   else updateFavoriteStars()
 }
 
-function switchTab(tab) {
+async function switchTab(tab) {
   if (tab !== 'all' && tab !== 'favorites') return
   ui.tab = tab
   updateTabs()
   if (tab === 'favorites') renderFavorites()
   else renderSongs()
+  // 再生中の曲があれば、切り替え先のビュー（お気に入り内 / 開いている NSF の曲順）にキューを合わせる
+  await refreshQueueForView()
 }
 
 async function setFavorite(path, song, favorite) {
@@ -892,6 +917,14 @@ async function selectNsf(path) {
 /** ディレクトリ変更の結果を UI に反映する（パス入力・ダイアログ選択の共通処理） */
 async function applyDirChange(res) {
   ui.baseDir = res.baseDir
+  if (window.nsf2opDesktop && typeof window.nsf2opDesktop.saveBaseDir === 'function') {
+    // Electron デスクトップ版: 次回起動でもこのディレクトリを使う
+    try {
+      window.nsf2opDesktop.saveBaseDir(res.baseDir)
+    } catch {
+      // 記憶できなくても続行
+    }
+  }
   ui.files = res.files || []
   ui.fileSig = ui.files.map((f) => f.path + ':' + f.bytes).join('|')
   ui.fileSearch = ''
@@ -929,7 +962,7 @@ async function changeDir() {
   await applyDirChange(res)
 }
 
-/** 「読込」ボタン: サーバー側でフォルダ選択ダイアログを開き、選んだディレクトリを読み込む */
+/** 「読込」ボタン: フォルダ選択ダイアログを開き、選んだディレクトリを読み込む */
 async function pickDir() {
   const btn = $('dir-button')
   if (btn.disabled) return
@@ -937,11 +970,23 @@ async function pickDir() {
   btn.textContent = '選択中...'
   let res
   try {
-    res = await api('/api/dir/pick', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: '{}',
-    })
+    const desktop = window.nsf2opDesktop
+    if (desktop && typeof desktop.pickDir === 'function') {
+      // Electron デスクトップ版: ネイティブのフォルダ選択ダイアログを開く
+      const picked = await desktop.pickDir(ui.baseDir || '')
+      if (!picked || picked.canceled || !picked.path) return
+      res = await api('/api/dir', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ dir: picked.path }),
+      })
+    } else {
+      res = await api('/api/dir/pick', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      })
+    }
   } finally {
     btn.disabled = false
     btn.textContent = '読込'
@@ -1730,7 +1775,7 @@ async function togglePlayback() {
  *   - NSF 一覧（タイトル）を開いているとき: その NSF の曲を曲番号順に並べる
  * シャッフル再生がオンのときは、起点の曲を先頭にして残りをシャッフルする。
  */
-function buildPlayQueue() {
+function buildPlayQueue(originPath = ui.selectedPath, originSong = ui.selectedSong) {
   const items = []
   if (ui.tab === 'favorites') {
     for (const group of buildFavoriteGroups(ui.favorites, ui.favSort)) {
@@ -1747,7 +1792,7 @@ function buildPlayQueue() {
   }
   if (!items.length) return null
   let index = items.findIndex(
-    (it) => normPath(it.path) === normPath(ui.selectedPath) && it.song === Number(ui.selectedSong),
+    (it) => normPath(it.path) === normPath(originPath) && it.song === Number(originSong),
   )
   if (index < 0) {
     if (ui.tab !== 'favorites') return null
@@ -1766,6 +1811,38 @@ function buildPlayQueue() {
     index = 0
   }
   return { queue: items, index }
+}
+
+/**
+ * 再生中（ロード中）の曲のキューを、現在のビュー（お気に入りタブ / 開いている NSF）と
+ * シャッフル設定に合わせて作り直す（再生は止めず、前へ／次へ・自動曲送りの並びだけ更新する）。
+ * 更新できたら true。
+ */
+async function refreshQueueForView() {
+  if (ui.busy) return false
+  const originPath = ui.playbackNsf
+  const originSong = ui.playbackSong
+  if (!originPath || originSong == null) return false
+  const plan = buildPlayQueue(originPath, originSong)
+  if (!plan) return false
+  const autoOn = !!ui.autoAdvance
+  const res = await api('/api/queue', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      queue: {
+        queue: plan.queue,
+        index: plan.index,
+        shuffle: autoOn && !!ui.shufflePlay,
+        skipShort: ui.skipShortTracks !== false,
+        repeats: Number(ui.loopRepeats) || 3,
+      },
+    }),
+  })
+  if (!res.ok) return false
+  const s = await fetchState()
+  if (s) await applyState(s)
+  return true
 }
 
 /** 再生パネルのローディング表示（曲の変換・送信待ち）を出す */
@@ -1814,7 +1891,7 @@ async function playSelected() {
       index: plan.index,
       shuffle: autoOn && !!ui.shufflePlay,
       skipShort: ui.skipShortTracks !== false,
-      repeats: ui.autoLoopRepeats === 'auto' ? 'auto' : Number(ui.autoLoopRepeats),
+      repeats: Number(ui.loopRepeats) || 3,
     }
     if (autoOn) playBody.auto = { ...playBody.queue }
   }
@@ -1848,7 +1925,8 @@ async function playSelected() {
       )
       msg += `\nループ検出: 周期 ${res.loop.periodSeconds.toFixed(2)}s（イントロ ${res.loop.loopStartSeconds.toFixed(2)}s）を ${reps} 周再生し、${String(Math.round(lead * 10) / 10)} 秒後にフェードアウトして次の曲へ`
     } else {
-      msg += `\nループ検出: 周期 ${res.loop.periodSeconds.toFixed(2)}s（イントロ ${res.loop.loopStartSeconds.toFixed(2)}s）を ${reps} 周連結`
+      const fade = res.loop.fadeAtSeconds != null ? '、その後フェードアウトして停止' : ''
+      msg += `\nループ検出: 周期 ${res.loop.periodSeconds.toFixed(2)}s（イントロ ${res.loop.loopStartSeconds.toFixed(2)}s）を ${reps} 周連結${fade}`
     }
   } else if (res.loopFallback) {
     msg += res.autoAdvance
@@ -2067,10 +2145,9 @@ async function setNoteEdit(patch) {
   await reapplySettings(messages.join(' '))
 }
 
-/** 自動曲送りのループ回数の表示用ラベル */
+/** ループ回数の表示用ラベル */
 function autoRepeatsLabel(value) {
-  if (value === 'auto') return 'ループ回数: 自動（2ループ or 30秒以上）'
-  return `ループ回数: ${value} ループ`
+  return `ループ回数: ${value} 周`
 }
 
 /** 自動曲送り・シャッフル再生のトグルボタンと、効果音除外・ループ回数の表示を ui の状態に合わせる */
@@ -2080,7 +2157,7 @@ function applyAutoAdvanceControls() {
   const auto = !!ui.autoAdvance
   const shuffleBtn = $('shuffle-play-toggle')
   const skipShortCheck = $('skip-short-check')
-  const repeatsSelect = $('auto-repeats-select')
+  const loopRepeatsInput = $('loop-repeats-input')
   // 自動曲送り・シャッフル再生は再生ボタンの枠のトグルボタン（ON で金色）。
   // 拡大ポップアップの再生ボタン枠にも同じボタンがあるので、両方まとめて更新する
   const autoButtons = [autoBtn, $('pianoroll-popup-auto-advance')].filter(Boolean)
@@ -2099,14 +2176,12 @@ function applyAutoAdvanceControls() {
     btn.disabled = !auto
   }
   skipShortCheck.checked = ui.skipShortTracks !== false
-  repeatsSelect.value = String(ui.autoLoopRepeats ?? 'auto')
-  // 自動曲送り OFF のときは、シャッフルと「その他の設定」内の効果音除外・ループ回数は無効
+  loopRepeatsInput.value = String(ui.loopRepeats ?? 3)
+  // 効果音除外は自動曲送り専用なので、自動曲送り OFF のときは無効。
+  // ループ回数は通常のループ再生でも使うので常に有効
   skipShortCheck.disabled = !auto
-  repeatsSelect.disabled = !auto
-  for (const el of [skipShortCheck, repeatsSelect]) {
-    const label = el.closest('label')
-    if (label) label.classList.toggle('disabled', !auto)
-  }
+  const skipLabel = skipShortCheck.closest('label')
+  if (skipLabel) skipLabel.classList.toggle('disabled', !auto)
   // 自動曲送り ON の間は、流しっぱなしの「ループ再生」チェックと秒数は無効（ループ回数で指定する）
   const loopCheck = $('loop-check')
   const secondsInput = $('seconds-input')
@@ -2123,7 +2198,7 @@ function applyAutoAdvanceControls() {
   }
 }
 
-/** 自動曲送りの設定を変更して保存する（次の再生から反映） */
+/** 自動曲送りの設定を変更して保存する（再生中の曲があれば、そのキューにもすぐ反映する） */
 async function setAutoAdvance(patch) {
   // 自動曲送りを OFF にしたら、シャッフル再生も一緒に OFF にする
   const send = { ...patch }
@@ -2141,12 +2216,37 @@ async function setAutoAdvance(patch) {
   ui.autoAdvance = res.settings.autoAdvance
   ui.shufflePlay = res.settings.shufflePlay
   ui.skipShortTracks = res.settings.skipShortTracks
-  ui.autoLoopRepeats = res.settings.autoLoopRepeats
+  ui.loopRepeats = res.settings.loopRepeats
   applyAutoAdvanceControls()
+  // 再生中の曲があれば、シャッフル/自動送りの切り替えを今のキューへすぐ反映する
+  const updated = await refreshQueueForView()
   showMessage(
     ui.autoAdvance
-      ? `自動曲送りを有効にしました（${ui.shufflePlay ? 'シャッフル再生' : '曲順'}・${ui.skipShortTracks ? '効果音系を除く' : '効果音も再生'}・${autoRepeatsLabel(ui.autoLoopRepeats)}）。次の再生から反映されます。`
-      : '自動曲送りを無効にしました（シャッフル再生もオフ）。次の再生から反映されます。',
+      ? `自動曲送りを有効にしました（${ui.shufflePlay ? 'シャッフル再生' : '曲順'}・${ui.skipShortTracks ? '効果音系を除く' : '効果音も再生'}・${autoRepeatsLabel(ui.loopRepeats)}）。${updated ? '再生中のキューにも反映しました。' : '次の再生から反映されます。'}`
+      : `自動曲送りを無効にしました（シャッフル再生もオフ）。${updated ? '再生中のキューにも反映しました。' : '次の再生から反映されます。'}`,
+    false,
+  )
+}
+
+/** ループ回数を変更して保存する（再生中の曲は次の再生から反映） */
+async function setLoopRepeats(n) {
+  const res = await api('/api/auto-advance', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ loopRepeats: n }),
+  })
+  if (!res.ok) {
+    showMessage(res.error || 'ループ回数を保存できませんでした。', true)
+    applyAutoAdvanceControls()
+    return
+  }
+  ui.loopRepeats = res.settings.loopRepeats
+  applyAutoAdvanceControls()
+  const updated = await refreshQueueForView()
+  showMessage(
+    `ループ回数を ${ui.loopRepeats} 周に設定しました。${
+      updated ? '再生中のキューにも反映しました（再生中の曲は次の再生から）。' : '次の再生から反映されます。'
+    }`,
     false,
   )
 }
@@ -2324,7 +2424,7 @@ function renderStatus(data) {
     conn.title = 'npx の初回ダウンロードは時間がかかることがあります'
   } else {
     conn.className = 'conn bad'
-    conn.textContent = '未接続 — OpenPiano のページを開いてください'
+    conn.textContent = '未接続 — 右上の「OpenPiano と接続」ボタンで OpenPiano を開いてください'
     conn.title = (data.mcp && data.mcp.error) || ''
   }
 
@@ -2393,7 +2493,8 @@ function renderStatus(data) {
     loopText = parts.join('・')
   } else if (pb.loop) {
     const reps = pb.loop.repeats ?? 1
-    loopText = `周期 ${pb.loop.periodSeconds.toFixed(2)}s（イントロ ${pb.loop.loopStartSeconds.toFixed(2)}s）・${reps} 周連結・${w.active ? `リピート ${w.seeks} 回` : '終了'}`
+    const fade = pb.fadeAtSeconds != null ? '・フェードアウト後に停止' : ''
+    loopText = `周期 ${pb.loop.periodSeconds.toFixed(2)}s（イントロ ${pb.loop.loopStartSeconds.toFixed(2)}s）・${reps} 周${fade}・${w.active ? `リピート ${w.seeks} 回` : '終了'}`
   } else if (w.active) {
     loopText = `曲末リピート・${w.seeks} 回`
   } else if (pb.loopFallback) {
@@ -2553,17 +2654,20 @@ function closeSoundHeldPopup() {
 }
 
 // ---------------------------------------------------------------------------
-// 設定ダイアログ（OpenPiano を開く URL・MCP 接続）
+// 設定ダイアログ（OpenPiano と接続する URL・MCP 接続）
 // ---------------------------------------------------------------------------
 function settingsMode() {
   const checked = document.querySelector('input[name="settings-mcp-mode"]:checked')
   return checked ? checked.value : 'stdio'
 }
 
-/** stdio の起動方法（'npx' = npx -y openpiano / 'repo' = OpenPiano リポジトリ） */
+/** stdio の起動方法（'embedded' = 同梱の openpiano / 'npx' = npx -y openpiano / 'repo' = OpenPiano リポジトリ） */
 function settingsLaunch() {
   const select = $('settings-mcp-launch')
-  return select && select.value === 'repo' ? 'repo' : 'npx'
+  if (!select) return 'npx'
+  if (select.value === 'repo') return 'repo'
+  if (select.value === 'embedded') return 'embedded'
+  return 'npx'
 }
 
 /** 接続方式（stdio / http）と stdio の起動方法（npx / repo）に応じて入力欄とヒントの表示を切り替える */
@@ -2583,6 +2687,8 @@ function updateSettingsModeFields() {
   if (mode === 'http') {
     hint.textContent =
       'http 接続では、別途起動しておいた MCP HTTP サーバー（例: npx -y openpiano mcp --http）に GUI サーバーが接続します。OpenPiano のタブは、そのサーバーが立ち上げるブリッジ（既定 ws://127.0.0.1:4177/ws）に接続してください。'
+  } else if (launch === 'embedded') {
+    hint.textContent = `stdio（同梱）では、アプリに同梱された openpiano を子プロセスとして起動し、ブリッジ ws://127.0.0.1:${port}/ws を立ち上げます。Node.js や npx は不要です（デスクトップ版は Electron 内蔵の Node を使用）。OpenPiano のタブはそのブリッジに自動接続します（公開サイトを使う場合は https://openpiano.net/?mcp=${port}。Chrome がローカルネットワークへのアクセス許可を求めたら許可してください）。`
   } else if (launch === 'npx') {
     hint.textContent = `stdio（npx）では、GUI サーバーが子プロセスとして npx -y openpiano（公開 npm パッケージ）を起動し、ブリッジ ws://127.0.0.1:${port}/ws を立ち上げます。OpenPiano のリポジトリ（clone）は不要です。初回のみ npm からダウンロードします（Node.js 22.12+ と npx が必要）。OpenPiano のタブはそのブリッジに自動接続します（公開サイトを使う場合は https://openpiano.net/?mcp=${port}。Chrome がローカルネットワークへのアクセス許可を求めたら許可してください）。`
   } else {
@@ -2600,7 +2706,9 @@ function fillSettingsForm() {
     radio.checked = radio.value === mode
   }
   const launchSelect = $('settings-mcp-launch')
-  if (launchSelect) launchSelect.value = cfg.launch === 'repo' ? 'repo' : 'npx'
+  if (launchSelect) {
+    launchSelect.value = cfg.launch === 'repo' ? 'repo' : cfg.launch === 'embedded' ? 'embedded' : 'npx'
+  }
   const dirInput = $('settings-openpiano-dir')
   if (dirInput) dirInput.value = cfg.openpianoDir || ''
   const portInput = $('settings-mcp-port')
@@ -2645,7 +2753,14 @@ function renderSettingsStatus(data) {
   const el = $('settings-mcp-status')
   if (!el) return
   const m = (data && data.mcp) || {}
-  const modeLabel = m.mode === 'http' ? 'HTTP' : m.launch === 'npx' ? 'stdio (npx)' : 'stdio (リポジトリ)'
+  const modeLabel =
+    m.mode === 'http'
+      ? 'HTTP'
+      : m.launch === 'embedded'
+        ? 'stdio (同梱)'
+        : m.launch === 'npx'
+          ? 'stdio (npx)'
+          : 'stdio (リポジトリ)'
   if (m.connected) {
     el.className = 'settings-status ok'
     el.textContent = `現在の状態: 接続済み（${modeLabel}・OpenPiano タブ ${m.tabs}）`
@@ -2843,13 +2958,17 @@ async function applyState(data) {
   if (typeof settings.autoAdvance === 'boolean') ui.autoAdvance = settings.autoAdvance
   if (typeof settings.shufflePlay === 'boolean') ui.shufflePlay = settings.shufflePlay
   if (typeof settings.skipShortTracks === 'boolean') ui.skipShortTracks = settings.skipShortTracks
-  if (settings.autoLoopRepeats != null) ui.autoLoopRepeats = settings.autoLoopRepeats
+  if (settings.loopRepeats != null) ui.loopRepeats = settings.loopRepeats
   applyAutoAdvanceControls()
 
   // フェードアウトの同期
   if (typeof settings.fadeOut === 'boolean') ui.fadeOut = settings.fadeOut
   if (Number.isFinite(settings.fadeOutMs)) ui.fadeOutMs = settings.fadeOutMs
   applyFadeControls()
+
+  // 再生キューを作り直すときの起点にする、現在サーバーで再生中（ロード中）の曲
+  ui.playbackNsf = data.playback && data.playback.nsf ? data.playback.nsf : null
+  ui.playbackSong = data.playback && data.playback.song != null ? Number(data.playback.song) : null
 
   // 自動曲送り・前へ／次へ・手動再生で再生中の曲が変わったら、選択中の曲とピアノロールを追従させる
   await syncSelectionToPlayback(data.playback)
@@ -2862,7 +2981,7 @@ async function applyState(data) {
 // 初期化
 // ---------------------------------------------------------------------------
 function bindEvents() {
-  // 右上の設定ボタン → 設定ダイアログ（OpenPiano を開く URL・MCP 接続）
+  // 右上の設定ボタン → 設定ダイアログ（OpenPiano と接続する URL・MCP 接続）
   const settingsButton = $('settings-button')
   if (settingsButton) settingsButton.addEventListener('click', openSettingsPopup)
   const settingsPopup = $('settings-popup')
@@ -3085,8 +3204,10 @@ function bindEvents() {
   $('skip-short-check').addEventListener('change', (e) => {
     setAutoAdvance({ skipShortTracks: e.target.checked })
   })
-  $('auto-repeats-select').addEventListener('change', (e) => {
-    setAutoAdvance({ autoLoopRepeats: e.target.value })
+  $('loop-repeats-input').addEventListener('change', (e) => {
+    const n = Math.max(1, Math.min(20, Math.round(Number(e.target.value) || 3)))
+    e.target.value = String(n)
+    setLoopRepeats(n)
   })
 
   // フェードアウト（曲の切り替え・停止時）
