@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>NSF → OpenPiano</title>
+    <title>NSF / GBS → OpenPiano</title>
     <link
       rel="icon"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%231b1611' stroke='%23e6c07a' stroke-width='2'/%3E%3Ctext x='32' y='44' font-size='36' text-anchor='middle' fill='%23ffd991'%3E%E2%99%AA%3C/text%3E%3C/svg%3E"
@@ -15,8 +15,8 @@
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">♪</span>
         <div>
-          <h1>NSF → OpenPiano</h1>
-          <p class="subtitle">NES 音楽（矩形波1・2 ＋ 三角波）をピアノで演奏</p>
+          <h1>NSF / GBS → OpenPiano</h1>
+          <p class="subtitle">ゲーム音楽（NSF・GBS）をピアノで演奏</p>
         </div>
       </div>
       <div class="top-actions">
@@ -29,6 +29,22 @@
           aria-label="選択中の曲を MIDI ファイルとしてエクスポート"
         >
           midi💾
+        </button>
+        <button
+          id="original-button"
+          class="btn ghost"
+          type="button"
+          title="原曲（NSF / GBS の音）を再生"
+          aria-label="原曲を再生または停止"
+          aria-pressed="false"
+          disabled
+        >
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 18V6l10-2v12" />
+            <circle cx="6.5" cy="18" r="2.5" />
+            <circle cx="16.5" cy="16" r="2.5" />
+          </svg>
+          原曲
         </button>
         <a id="openpiano-link" class="btn ghost" href="http://127.0.0.1:5173/" target="_blank" rel="noopener">
           OpenPiano と接続 ↗
@@ -51,9 +67,15 @@
       </div>
     </header>
 
+    <audio id="original-audio" preload="none"></audio>
+
     <main class="layout">
       <section class="panel files-panel">
-        <h2><span class="step">1</span>NSF ファイル</h2>
+        <h2>
+          <span class="step">1</span>
+          <span id="format-tabs" class="format-tabs" role="tablist" aria-label="ファイル形式の切り替え"></span>
+          <span class="file-kind">ファイル</span>
+        </h2>
         <div class="dir-box">
           <label for="dir-input">ディレクトリ</label>
           <div class="dir-row">
@@ -76,7 +98,7 @@
               placeholder="ファイル名で検索（例: dragon）"
               spellcheck="false"
               autocomplete="off"
-              aria-label="NSF ファイル名を検索"
+              aria-label="ファイル名を検索"
             />
             <button
               id="file-search-clear"
@@ -92,7 +114,7 @@
           <div id="file-index" class="file-index" role="group" aria-label="ファイル名の ABC インデックスとランダム選択"></div>
         </div>
         <ul id="file-list" class="list"></ul>
-        <p id="file-empty" class="empty hidden">NSF ファイルが見つかりません。</p>
+        <p id="file-empty" class="empty hidden">ファイルが見つかりません。</p>
       </section>
 
       <section class="panel songs-panel">
@@ -103,7 +125,7 @@
             ★ お気に入り <span id="fav-count" class="tab-count">0</span>
           </button>
         </div>
-        <div id="nsf-info" class="nsf-info empty">左の一覧から NSF ファイルを選択してください。</div>
+        <div id="nsf-info" class="nsf-info empty">左の一覧からファイルを選択してください。</div>
         <ul id="song-list" class="song-list"></ul>
         <div id="favorites-panel" class="favorites-panel hidden">
           <div class="fav-toolbar">
@@ -118,6 +140,61 @@
             お気に入りはまだありません。曲の ☆ をクリックすると追加できます。
           </p>
         </div>
+
+        <div class="pianoroll-box">
+          <div
+            id="pianoroll-resize"
+            class="pianoroll-resize"
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="ピアノロールの高さを変更"
+            title="ドラッグでピアノロールの高さを変更"
+          ></div>
+          <div class="pianoroll-head">
+            <span>ピアノロール</span>
+            <span id="pianoroll-info" class="pianoroll-info">曲を選択してください</span>
+            <div class="pianoroll-tool-group" role="group" aria-label="横方向の拡大縮小">
+              <button
+                id="pianoroll-zoom-out"
+                class="pianoroll-tool"
+                type="button"
+                title="横方向に縮小（ピアノロール上でホイール下）"
+                aria-label="ピアノロールを横方向に縮小"
+                disabled
+              >
+                −
+              </button>
+              <button
+                id="pianoroll-zoom-in"
+                class="pianoroll-tool"
+                type="button"
+                title="横方向に拡大（ピアノロール上でホイール上）"
+                aria-label="ピアノロールを横方向に拡大"
+                disabled
+              >
+                ＋
+              </button>
+            </div>
+            <button
+              id="pianoroll-expand"
+              class="pianoroll-tool"
+              type="button"
+              title="ピアノロールを大きく表示"
+              aria-label="ピアノロールを拡大表示"
+              disabled
+            >
+              ⤢ 拡大
+            </button>
+          </div>
+          <div class="pianoroll-viewport">
+            <midi-visualizer id="pianoroll" type="piano-roll"></midi-visualizer>
+            <!-- ホバー中の曲のプレビュー（元のロールの上に重ねる。離すと隠すだけで即座に戻る） -->
+            <midi-visualizer id="pianoroll-preview" class="pianoroll-preview hidden" type="piano-roll"></midi-visualizer>
+          </div>
+          <div id="pianoroll-pedal-viewport" class="pianoroll-pedal-viewport" aria-hidden="true">
+            <div id="pianoroll-pedal-track" class="pianoroll-pedal-track"></div>
+          </div>
+        </div>
       </section>
 
       <section class="panel play-panel">
@@ -126,8 +203,12 @@
           <button id="prev-button" class="btn icon" type="button" title="前の曲へ（再生キューの順）" aria-label="前の曲へ" disabled>
             <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M3 2.5h2v11H3zM13 2.5v11L6.2 8z"/></svg>
           </button>
-          <button id="play-button" class="btn primary big" type="button" disabled>▶ 再生</button>
-          <button id="stop-button" class="btn" type="button" disabled>⏹ 停止</button>
+          <button id="play-button" class="btn primary" type="button" title="再生／一時停止" aria-label="再生または一時停止" disabled>
+            <svg class="pr-icon" viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path class="pr-icon-path" d="M4 2.5v11L13.5 8z" /></svg>
+          </button>
+          <button id="stop-button" class="btn icon" type="button" title="停止（先頭へ戻る）" aria-label="停止" disabled>
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1" /></svg>
+          </button>
           <button id="next-button" class="btn icon" type="button" title="次の曲へ（再生キューの順）" aria-label="次の曲へ" disabled>
             <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M11 2.5h2v11h-2zM3 2.5v11L9.8 8z"/></svg>
           </button>
@@ -292,6 +373,16 @@
               <input id="other-volume-slider" type="range" min="0" max="100" step="5" value="70" aria-label="ベース以外の音量" />
               <output id="other-volume-value" class="vol-value" for="other-volume-slider">70%</output>
             </label>
+            <label class="vol" title="原曲（NSF の音）全体の音量。ピアノ側の音量とは別です">
+              <span>原曲の音量</span>
+              <input id="original-volume-slider" type="range" min="0" max="100" step="5" value="80" aria-label="原曲の音量" />
+              <output id="original-volume-value" class="vol-value" for="original-volume-slider">80%</output>
+            </label>
+            <label class="vol" title="原曲がピアノより遅れる／早いときに調整します（＋で原曲を進める、−で遅らせる）。±2秒・0.1秒刻み">
+              <span>原曲のずれ</span>
+              <input id="original-offset-slider" type="range" min="-2" max="2" step="0.1" value="0" aria-label="原曲のずれ調整（秒）" />
+              <output id="original-offset-value" class="vol-value" for="original-offset-slider">0.0s</output>
+            </label>
             <label class="vol">
               <span>音の長さ（倍率）</span>
               <input id="duration-slider" type="range" min="10" max="200" step="5" value="50" aria-label="音の長さの倍率" />
@@ -317,49 +408,6 @@
             </div>
           </div>
         </details>
-
-        <div class="pianoroll-box">
-          <div class="pianoroll-head">
-            <span>ピアノロール</span>
-            <span id="pianoroll-info" class="pianoroll-info">曲を選択してください</span>
-            <div class="pianoroll-tool-group" role="group" aria-label="横方向の拡大縮小">
-              <button
-                id="pianoroll-zoom-out"
-                class="pianoroll-tool"
-                type="button"
-                title="横方向に縮小（ピアノロール上でホイール下）"
-                aria-label="ピアノロールを横方向に縮小"
-                disabled
-              >
-                −
-              </button>
-              <button
-                id="pianoroll-zoom-in"
-                class="pianoroll-tool"
-                type="button"
-                title="横方向に拡大（ピアノロール上でホイール上）"
-                aria-label="ピアノロールを横方向に拡大"
-                disabled
-              >
-                ＋
-              </button>
-            </div>
-            <button
-              id="pianoroll-expand"
-              class="pianoroll-tool"
-              type="button"
-              title="ピアノロールを大きく表示"
-              aria-label="ピアノロールを拡大表示"
-              disabled
-            >
-              ⤢ 拡大
-            </button>
-          </div>
-          <midi-visualizer id="pianoroll" type="piano-roll"></midi-visualizer>
-          <div id="pianoroll-pedal-viewport" class="pianoroll-pedal-viewport" aria-hidden="true">
-            <div id="pianoroll-pedal-track" class="pianoroll-pedal-track"></div>
-          </div>
-        </div>
 
         <div class="status-card">
           <h3>OpenPiano の状態</h3>
@@ -412,17 +460,17 @@
               aria-label="再生または一時停止"
               disabled
             >
-              ▶ 再生
+              <svg class="pr-icon" viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path class="pr-icon-path" d="M4 2.5v11L13.5 8z" /></svg>
             </button>
             <button
               id="pianoroll-popup-stop"
-              class="btn"
+              class="btn icon"
               type="button"
               title="停止（先頭へ戻る）"
               aria-label="停止"
               disabled
             >
-              ⏹ 停止
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1" /></svg>
             </button>
             <button id="pianoroll-popup-next" class="btn icon" type="button" title="次の曲へ（再生キューの順）" aria-label="次の曲へ" disabled>
               <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M11 2.5h2v11h-2zM3 2.5v11L9.8 8z"/></svg>

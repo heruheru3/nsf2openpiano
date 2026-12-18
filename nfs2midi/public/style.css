@@ -51,8 +51,8 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 18px 26px 14px;
-  max-width: 1360px;
+  width: 100%;
+  padding: clamp(10px, 1.6vh, 18px) clamp(16px, 2vw, 26px) clamp(8px, 1.2vh, 14px);
   margin: 0 auto;
 }
 
@@ -100,15 +100,16 @@ body {
 /* ---------- レイアウト ---------- */
 .layout {
   display: grid;
-  grid-template-columns: 300px minmax(0, 1fr) 350px;
-  gap: 16px;
+  /* 画面幅に合わせて左右の列もなめらかに伸縮する（16:9 など横長でも余白が偏らない） */
+  grid-template-columns: clamp(240px, 21vw, 320px) minmax(0, 1fr) clamp(300px, 27vw, 400px);
+  gap: clamp(10px, 1.1vw, 16px);
   align-items: start;
-  max-width: 1360px;
+  width: 100%;
   margin: 0 auto;
-  padding: 4px 26px 40px;
+  padding: 4px clamp(14px, 1.8vw, 26px) clamp(10px, 1.5vh, 24px);
 }
 
-@media (max-width: 1080px) {
+@media (max-width: 1079px) {
   .layout {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
@@ -168,6 +169,50 @@ body {
   font-weight: 400;
   letter-spacing: 0.02em;
   white-space: nowrap;
+}
+
+/* ---------- ファイル形式の切替タブ（NSF / GBS ...） ---------- */
+.format-tabs {
+  display: inline-flex;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+}
+
+.format-tab {
+  padding: 2px 10px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1.45;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.format-tab:hover {
+  color: var(--text);
+}
+
+.format-tab.active {
+  background: var(--gold-bg);
+  border-color: rgba(230, 192, 122, 0.45);
+  color: var(--gold-strong);
+}
+
+.format-tab:focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: 1px;
+}
+
+.file-kind {
+  color: var(--gold);
 }
 
 /* ---------- 入力・ボタン ---------- */
@@ -270,6 +315,20 @@ input[type='checkbox'] {
 .btn.ghost:hover {
   background: var(--gold-bg);
 }
+
+/* 原曲ボタン: ON のときは金色で塗りつぶして状態をはっきり示す */
+#original-button.on {
+  background: linear-gradient(180deg, #f3d492, #d3ab62);
+  border-color: #f0d193;
+  color: #1d160d;
+  box-shadow: 0 0 0 3px rgba(230, 192, 122, 0.18);
+}
+
+#original-button.on:hover:not(:disabled) {
+  background: linear-gradient(180deg, #ffe3a8, #dfb76c);
+  border-color: #ffe3a8;
+}
+
 
 .btn.primary {
   background: linear-gradient(180deg, #f3d492, #d3ab62);
@@ -374,17 +433,17 @@ input[type='checkbox'] {
   white-space: nowrap;
 }
 
+/* A-Z（+ ランダム）を 14 個 × 2 段に固定する。幅は画面に合わせて伸縮する */
 .file-index {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px;
+  display: grid;
+  grid-template-columns: repeat(14, minmax(0, 1fr));
+  gap: 1px;
+  max-width: 340px;
 }
 
-/* 300px 幅のファイルパネル（内側 268px）で 27 個が 2 段（14 + 13）に収まる幅 */
 .file-index-btn {
-  flex: none;
-  width: 16px;
-  min-width: 16px;
+  width: 100%;
+  min-width: 0;
   height: 20px;
   padding: 0;
   border-radius: 4px;
@@ -670,6 +729,15 @@ input[type='checkbox'] {
   padding: 2px;
 }
 
+/* お気に入りの A-Z インデックスは幅があるので 1 行に並べる（狭いときは最小 14px で横スクロール） */
+.fav-index {
+  grid-template-columns: none;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(14px, 1fr);
+  max-width: none;
+  overflow-x: auto;
+}
+
 .fav-sort-tabs .song-tab {
   padding: 3px 10px;
   font-size: 11.5px;
@@ -914,41 +982,28 @@ input[type='checkbox'] {
 .play-controls {
   display: flex;
   align-items: stretch;
-  gap: 5px;
+  gap: 6px;
   margin-bottom: 12px;
 }
 
+/* アイコンのみ。再生だけ少し広く、残りは同じ大きさにする */
 .play-controls .btn {
   flex: 1 1 0;
   min-width: 0;
-  padding: 11px 4px;
-  border-radius: 11px;
-  font-size: 14px;
-  white-space: nowrap;
+  height: 40px;
+  padding: 0;
+  border-radius: 10px;
 }
 
 .play-controls #play-button {
-  flex: 1 1 0;
-  font-size: 14.5px;
-  font-weight: 700;
-  padding: 11px 4px;
+  flex: 1.4 1 0;
 }
 
-.play-controls #stop-button {
-  flex: 0 0 auto;
-  padding: 11px 5px;
-}
-
-.play-controls .btn.icon {
-  flex: 0 0 28px;
-  width: 28px;
-  padding: 0;
-}
-
-.play-controls .btn.icon svg {
+.play-controls .btn svg {
   display: block;
   pointer-events: none;
 }
+
 
 /* トグルボタン（自動曲送り・シャッフル再生）: ON のとき金色で強調 */
 .play-controls .btn.toggle {
@@ -970,13 +1025,11 @@ input[type='checkbox'] {
   .play-controls {
     flex-wrap: wrap;
   }
-  .play-controls #play-button {
-    flex: 1 1 90px;
-    font-size: 14px;
+  .play-controls .btn {
+    flex: 1 1 40px;
   }
-  .play-controls .btn.icon {
-    flex: 0 0 32px;
-    width: 32px;
+  .play-controls #play-button {
+    flex: 1.4 1 56px;
   }
 }
 
@@ -984,29 +1037,19 @@ input[type='checkbox'] {
 .pianoroll-popup-play-controls {
   flex: 0 0 auto;
   margin-bottom: 0;
-  gap: 3px;
+  gap: 4px;
 }
 
 .pianoroll-popup-play-controls .btn {
   flex: 0 0 auto;
-  padding: 4px 9px;
-  border-radius: 8px;
-  font-size: 12px;
-}
-
-.pianoroll-popup-play-controls .btn.icon {
-  flex: 0 0 26px;
-  width: 26px;
+  width: 30px;
+  height: 28px;
   padding: 0;
+  border-radius: 8px;
 }
 
 .pianoroll-popup-play-controls #pianoroll-popup-play {
-  font-size: 12.5px;
-  padding: 4px 10px;
-}
-
-.pianoroll-popup-play-controls #pianoroll-popup-stop {
-  padding: 4px 9px;
+  width: 40px;
 }
 
 /* マスター音量・キー（半音）のスライダー */
@@ -1081,6 +1124,34 @@ input[type='checkbox'] {
   text-align: right;
 }
 
+/* ピアノロールの高さ調整ハンドル（ドラッグで伸縮） */
+.pianoroll-resize {
+  position: relative;
+  flex: none;
+  height: 9px;
+  margin: -2px 0 3px;
+  cursor: ns-resize;
+  touch-action: none;
+}
+
+.pianoroll-resize::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 3px;
+  width: 48px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border-strong);
+  transform: translateX(-50%);
+  transition: background 0.12s ease;
+}
+
+.pianoroll-resize:hover::before,
+.pianoroll-resize.dragging::before {
+  background: var(--gold);
+}
+
 /* ピアノロール（html-midi-player の <midi-visualizer>、選択中の曲の先頭プレビュー） */
 .pianoroll-box {
   margin-bottom: 12px;
@@ -1118,9 +1189,36 @@ input[type='checkbox'] {
   font-weight: 400;
 }
 
+.pianoroll-viewport {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
 #pianoroll {
   display: block;
+  flex: 1 1 auto;
+  min-width: 0;
   width: 100%;
+}
+
+/* ホバー中の曲のプレビュー: 元のロールを覆うだけで、戻すときは隠すだけなので即時 */
+.pianoroll-preview {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: block;
+  width: 100%;
+  background: var(--panel-2);
+  overflow: hidden;
+}
+
+#pianoroll-preview .piano-roll-visualizer {
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(230, 192, 122, 0.5) rgba(255, 255, 255, 0.04);
 }
 
 /* ピアノロール上部のツールボタン（− / ＋ / ⤢ 拡大） */
@@ -1171,6 +1269,7 @@ input[type='checkbox'] {
 }
 
 #pianoroll svg,
+#pianoroll-preview svg,
 #pianoroll-large svg {
   display: block;
   cursor: pointer;
@@ -1758,20 +1857,28 @@ input[type='checkbox'] {
   color: #f4c7ba;
 }
 
-/* スクロールバー */
-.list::-webkit-scrollbar,
-.song-list::-webkit-scrollbar {
-  width: 8px;
+/* スクロールバー（ダークテーマで統一。お気に入り・再生パネル・ポップアップなど全体） */
+html {
+  scrollbar-width: thin;
+  scrollbar-color: #3a3227 transparent;
 }
 
-.list::-webkit-scrollbar-thumb,
-.song-list::-webkit-scrollbar-thumb {
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-thumb {
   background: #3a3227;
   border-radius: 8px;
 }
 
-.list::-webkit-scrollbar-track,
-.song-list::-webkit-scrollbar-track {
+::-webkit-scrollbar-thumb:hover {
+  background: #4d4333;
+}
+
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
   background: transparent;
 }
 
@@ -1942,5 +2049,168 @@ input[type='checkbox'] {
   .help-dot,
   .help-tooltip {
     transition: none;
+  }
+}
+
+/* ---------- 画面サイズへの追従 ---------- */
+/* 広い画面（3 列が並ぶ幅）は、1 画面に収まるアプリ型レイアウトにする。
+   ページ自体はスクロールさせず、各パネルの中身（一覧・再生パネル）だけスクロールする。 */
+@media (min-width: 1080px) {
+  html,
+  body {
+    height: 100%;
+  }
+
+  body {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .topbar {
+    flex: none;
+  }
+
+  .layout {
+    flex: 1 1 auto;
+    min-height: 0;
+    align-items: stretch;
+    grid-template-rows: minmax(0, 1fr);
+    overflow: hidden;
+  }
+
+  .panel {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  /* 再生パネルは中身が入りきらないときだけ、パネル内で縦スクロールする */
+  .play-panel {
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(230, 192, 122, 0.5) rgba(255, 255, 255, 0.04);
+  }
+
+  .play-panel > * {
+    flex: 0 0 auto;
+  }
+
+  .files-panel .list,
+  .songs-panel .song-list,
+  .favorites-panel .favorite-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: none;
+    overflow-y: auto;
+  }
+
+  .favorites-panel {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* ピアノロールは曲一覧の下で、画面の高さに合わせて縦にも伸びる */
+  .songs-panel .pianoroll-box {
+    flex: 1 1 0;
+    min-height: 130px;
+    max-height: 45%;
+    margin: 10px 0 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .songs-panel .pianoroll-viewport {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  .songs-panel #pianoroll .piano-roll-visualizer {
+    height: 100%;
+    overflow-y: auto;
+  }
+}
+
+/* 縦が短い画面（16:9 の 720p など）は、上下の余白とヘッダーを詰めて収まりを良くする */
+@media (max-height: 760px) {
+  .topbar {
+    padding-top: 9px;
+    padding-bottom: 7px;
+  }
+
+  .brand-mark {
+    width: 34px;
+    height: 34px;
+    font-size: 17px;
+  }
+
+  .brand h1 {
+    font-size: 20px;
+  }
+
+  .subtitle {
+    display: none;
+  }
+
+  .panel {
+    padding: 12px 13px;
+  }
+
+  .panel h2 {
+    margin-bottom: 9px;
+  }
+
+  .status-card {
+    margin-top: 10px;
+  }
+
+  /* 720p でも再生パネルがスクロールせずに収まるよう、縦の間隔を少し詰める */
+  .play-controls,
+  .pianoroll-box,
+  .more-options {
+    margin-bottom: 8px;
+  }
+
+  .options {
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+
+  .seek-row {
+    margin-top: 8px;
+  }
+
+  /* 状態カードとピアノロールを少し詰めて、720p でも下端まではみ出しにくくする */
+  .status-card {
+    padding: 8px 10px;
+  }
+
+  .status-card h3 {
+    margin-bottom: 4px;
+  }
+
+  .conn {
+    margin-bottom: 5px;
+  }
+
+  .kv {
+    gap: 2px 8px;
+    font-size: 11.5px;
+  }
+
+  .pianoroll-box {
+    padding: 6px 8px 8px;
+  }
+
+  .pianoroll-head {
+    margin-bottom: 4px;
+  }
+
+  .message {
+    margin-top: 8px;
   }
 }

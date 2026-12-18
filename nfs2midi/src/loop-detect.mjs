@@ -154,14 +154,96 @@ export function detectNsfLoop(file, options = {}) {
       riseSplitMode: options.riseSplitMode,
       stopOnSilenceFrames: options.stopOnSilenceFrames,
       delayOptions: options.delayOptions,
+      skipTempo: true,
     })
     // 無音が続いて早期に打ち切った場合は、実際に観測した最後のフレームでループを探す
     const effectiveMaxFrame = Number.isFinite(extracted.frames) ? extracted.frames : maxFrame
     const loop = detectLoopFromNotes(extracted.notes, playHz, effectiveMaxFrame, options)
-    result = { info, song, seconds, playHz, maxFrame: effectiveMaxFrame, ...loop }
+    result = { info, song, seconds, playHz, maxFrame: effectiveMaxFrame, ...loop, extracted }
     if (loop.found) return result
   }
   return result
+}
+
+
+/**
+ * 音符の「イベント列（チャンネル:音程 を開始順に並べたもの）」からループを検出する（GBS 向け）。
+ * detectLoopFromNotes はフレームごとのオンセットグループを完全一致で比べるため、
+ * GB のドライバでループ周期がフレーム境界からずれて音符の開始フレームが ±1 揺れると
+ * グループが分裂して一致しなくなる。イベント列なら開始フレームの揺れに影響されにくい。
+ * 周期はイベント数 M で探し、フレーム長は一致したイベントの frame 差から求める。
+ */
+export function detectLoopFromEventSequence(notes, playHz, maxFrame, options = {}) {
+  const checkSeconds = options.checkSeconds ?? 30
+  const minMatchRate = options.minMatchRate ?? 0.98
+  const minTailEvents = options.minTailEvents ?? 24
+  const minPeriodSeconds = options.minPeriodSeconds ?? 1
+  const minPeriodEvents = options.minPeriodEvents ?? 8
+
+  const events = notes
+    .map((n, i) => ({ frame: n.startFrame, key: `${n.ch}:${n.midi}`, i }))
+    .sort((a, b) => a.frame - b.frame || a.i - b.i)
+  const E = events.length
+  if (E < minTailEvents * 2) return emptyLoop()
+  const keys = events.map((e) => e.key)
+  const frames = events.map((e) => e.frame)
+
+  const lastFrame = Math.min(frames[E - 1], maxFrame)
+  const tailStartFrame = lastFrame - Math.round(checkSeconds * playHz)
+  let T0 = 0
+  while (T0 < E && frames[T0] < tailStartFrame) T0++
+  const N = E - T0
+  if (N < minTailEvents) return emptyLoop()
+  const allowedMiss = Math.floor(N * (1 - minMatchRate) + 1e-9)
+
+  let best = null
+  for (let M = minPeriodEvents; M <= T0; M++) {
+    let miss = 0
+    let failed = false
+    for (let i = T0; i < E; i++) {
+      if (keys[i] !== keys[i - M]) {
+        miss++
+        if (miss > allowedMiss) {
+          failed = true
+          break
+        }
+      }
+    }
+    if (failed) continue
+    let sum = 0
+    let cnt = 0
+    for (let i = T0; i < E; i++) {
+      if (keys[i] === keys[i - M]) {
+        sum += frames[i] - frames[i - M]
+        cnt++
+      }
+    }
+    if (!cnt) continue
+    const periodAvg = sum / cnt
+    if (periodAvg < minPeriodSeconds * playHz) continue
+    best = { M, miss, rate: (N - miss) / N }
+    break
+  }
+  if (!best) return emptyLoop()
+
+  const M = best.M
+  let iStart = T0 - M
+  while (iStart - 1 >= 0 && keys[iStart - 1] === keys[iStart - 1 + M]) iStart--
+  const cycles = Math.max(1, Math.floor((T0 - iStart) / M))
+  const periodFramesExact = (frames[iStart + cycles * M] - frames[iStart]) / cycles
+  const loopStartFrame = frames[iStart]
+  return {
+    found: true,
+    periodFrames: Math.round(periodFramesExact),
+    loopStartFrame,
+    periodSeconds: periodFramesExact / playHz,
+    loopStartSeconds: loopStartFrame / playHz,
+    matchRate: best.rate,
+    periodEvents: M,
+    tailGroups: N,
+    misses: best.miss,
+    cycles,
+  }
 }
 
 /**

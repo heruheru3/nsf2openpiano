@@ -9,12 +9,13 @@ import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { extname, isAbsolute, join, relative, resolve } from 'node:path'
-import { parseNsf } from '@xromdev/nsf'
+import { parseNsf, NsfPlayer } from '@xromdev/nsf'
 import { parseCliArgs, ROOT_DIR } from './src/lib/args.mjs'
 import {
   extractNsfNotes,
   toOpenPianoNotes,
   recalculateStats,
+  estimateTempo,
   RISE_SPLIT_MODES,
   DEFAULT_RISE_SPLIT_MODE,
   normalizeRiseSplitMode,
@@ -32,6 +33,8 @@ import {
   transposeOpenPianoNotes,
 } from './src/piano-expression.mjs'
 import { detectNsfLoop, buildLoopedNotes } from './src/loop-detect.mjs'
+import { extractGbsNotes, detectGbsLoop, parseGbsHeader } from './src/gbs-extract.mjs'
+import { loadGbsCore } from './src/gbs-core.mjs'
 import { buildMidiFile, midiExportChannelOrder } from './src/midi-export.mjs'
 import { connectOpenPiano, DEFAULT_OPENPIANO_DIR } from './src/openpiano-mcp.mjs'
 
@@ -130,7 +133,56 @@ const PROBE_SECONDS = Math.max(...PROBE_LENGTHS)
 const MAX_NOTES = 20000
 
 /** NSF を探すディレクトリ（--dir で変更可能。既定は nfs2midi/nsffile_sample） */
-let BASE_DIR = resolve(ROOT_DIR, typeof opts.dir === 'string' ? opts.dir : 'nsffile_sample')
+// ---------------------------------------------------------------------------
+// 対応フォーマット（NSF / GBS。将来追加するときは FORMATS に 1 項目足す）
+//   一覧の拡張子・ヘッダ解析・音符抽出・ループ検出・既定ディレクトリをフォーマットごとに持つ。
+//   一覧・曲選択・再生・ループ・お気に入り・MIDI 書き出しなどはフォーマット共通のルートを使う。
+// ---------------------------------------------------------------------------
+const DEFAULT_GBS_DIR = 'Z:\\Music\\Gameboy'
+const FORMAT_DEFS = [
+  {
+    id: 'nsf',
+    label: 'NSF',
+    ext: '.nsf',
+    defaultDir: () => resolve(ROOT_DIR, typeof opts.dir === 'string' ? opts.dir : 'nsffile_sample'),
+    parseFile: (file) => parseNsf(file),
+    extract: extractNsfNotes,
+    detectLoop: detectNsfLoop,
+  },
+  {
+    id: 'gbs',
+    label: 'GBS',
+    ext: '.gbs',
+    defaultDir: () =>
+      typeof opts['gbs-dir'] === 'string'
+        ? resolve(String(opts['gbs-dir']))
+        : existsSync(DEFAULT_GBS_DIR)
+          ? DEFAULT_GBS_DIR
+          : resolve(ROOT_DIR, 'gbsfile_sample'),
+    parseFile: (file) => parseGbsHeader(file),
+    extract: extractGbsNotes,
+    detectLoop: detectGbsLoop,
+  },
+]
+const FORMATS = Object.fromEntries(FORMAT_DEFS.map((f) => [f.id, f]))
+const FORMAT_LIST = FORMAT_DEFS.map((f) => ({ id: f.id, label: f.label, ext: f.ext }))
+const DEFAULT_FORMAT = 'nsf'
+
+/** フォーマット ID を正規化する（未指定・不明なら既定 = NSF） */
+function normalizeFormat(value) {
+  const id = String(value ?? '').trim().toLowerCase()
+  return FORMATS[id] ? id : DEFAULT_FORMAT
+}
+
+/** パスの拡張子からフォーマットを推定する（該当なしなら fallback） */
+function formatFromPath(filePath, fallback = DEFAULT_FORMAT) {
+  const ext = extname(String(filePath ?? '')).toLowerCase()
+  const found = FORMAT_DEFS.find((f) => f.ext === ext)
+  return found ? found.id : fallback
+}
+
+/** フォーマット別に NSF / GBS などを探すディレクトリ */
+const BASE_DIRS = Object.fromEntries(FORMAT_DEFS.map((f) => [f.id, f.defaultDir()]))
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -151,6 +203,8 @@ try {
 const SETTINGS_FILE = join(DATA_DIR, 'settings.json')
 /** エクスポート音量の既定値（velocity に掛ける倍率。ベース／その他とも 70%） */
 const DEFAULT_VOLUME = 0.7
+/** 原曲（NSF の音）の音量の既定値（80%） */
+const DEFAULT_ORIGINAL_VOLUME = 0.8
 /** マスター音量の既定値（ベース音量・その他の音量のバランスを保ったまま全体に掛ける倍率。80%） */
 const DEFAULT_MASTER_VOLUME = 0.8
 /** 音の長さ倍率の既定値（duration に掛ける倍率。50% = 音の区切りを付ける） */
@@ -257,52 +311,79 @@ function normalizePort(value) {
   return { ok: true, port: n }
 }
 
+/** settings.json のフォーマット別設定（フラットな旧形式も同じ関数で読む）を正規化して読み込む */
+function parseFormatSettings(raw) {
+  const out = {}
+  if (!raw || typeof raw !== 'object') return out
+  // 旧形式（volume 1 本）は bassVolume / otherVolume の初期値として移行
+  if (Number.isFinite(raw.volume)) out.legacyVolume = clampVolume(raw.volume)
+  if (Number.isFinite(raw.masterVolume)) out.masterVolume = clampVolume(raw.masterVolume)
+  if (Number.isFinite(raw.bassVolume)) out.bassVolume = clampVolume(raw.bassVolume)
+  if (Number.isFinite(raw.otherVolume)) out.otherVolume = clampVolume(raw.otherVolume)
+  if (Number.isFinite(raw.durationScale)) out.durationScale = clampDurationScale(raw.durationScale)
+  if (Number.isFinite(raw.lengthThreshold)) {
+    out.lengthThreshold = clampLengthThreshold(raw.lengthThreshold)
+  }
+  if (typeof raw.pianoExpression === 'boolean') out.pianoExpression = raw.pianoExpression
+  if (PIANO_DYNAMICS.includes(raw.pianoDynamic)) out.pianoDynamic = raw.pianoDynamic
+  if (typeof raw.sustainPedal === 'boolean') out.sustainPedal = raw.sustainPedal
+  if (PEDAL_STYLES.includes(raw.pedalStyle)) out.pedalStyle = raw.pedalStyle
+  if (Number.isFinite(raw.timingHumanizeMs)) {
+    out.timingHumanizeMs = clampTimingHumanizeMs(raw.timingHumanizeMs)
+  }
+  if (typeof raw.removeDelay === 'boolean') out.removeDelay = raw.removeDelay
+  if (typeof raw.removeTomSweeps === 'boolean') out.removeTomSweeps = raw.removeTomSweeps
+  if (typeof raw.mergeMicroNotes === 'boolean') out.mergeMicroNotes = raw.mergeMicroNotes
+  if (typeof raw.splitReattacks === 'boolean') out.splitReattacks = raw.splitReattacks
+  if (typeof raw.riseSplit === 'boolean') out.riseSplit = raw.riseSplit
+  if (typeof raw.riseSplitMode === 'string' && RISE_SPLIT_MODES.includes(raw.riseSplitMode.toUpperCase())) {
+    out.riseSplitMode = raw.riseSplitMode.toUpperCase()
+  }
+  if (typeof raw.autoAdvance === 'boolean') out.autoAdvance = raw.autoAdvance
+  if (typeof raw.shufflePlay === 'boolean') out.shufflePlay = raw.shufflePlay
+  if (typeof raw.skipShortTracks === 'boolean') out.skipShortTracks = raw.skipShortTracks
+  // ループ回数。旧設定の autoLoopRepeats は数値のときだけ引き継ぐ（'auto' は既定値へ）
+  if (raw.loopRepeats != null) {
+    const v = normalizeLoopRepeats(raw.loopRepeats)
+    if (v != null) out.loopRepeats = v
+  } else if (raw.autoLoopRepeats != null) {
+    const v = normalizeLoopRepeats(raw.autoLoopRepeats)
+    if (v != null) out.loopRepeats = v
+  }
+  if (typeof raw.fadeOut === 'boolean') out.fadeOut = raw.fadeOut
+  if (Number.isFinite(raw.fadeOutMs)) out.fadeOutMs = clampFadeOutMs(raw.fadeOutMs)
+  if (Number.isFinite(raw.originalVolume)) out.originalVolume = clampVolume(raw.originalVolume)
+  if (Number.isFinite(raw.keyTranspose)) out.keyTranspose = clampKeyTranspose(raw.keyTranspose)
+  return out
+}
+
+/**
+ * settings.json を読み込む。
+ * フォーマット別の再生設定は `formats.<id>`（NSF / GBS ...）に分けて保存する。
+ * 旧形式（フラットに再生設定が並ぶ形）は NSF の設定として読み込み、まだ無いフォーマットには
+ * 初回だけ同じ値をコピーして引き継ぐ。接続設定（OpenPiano URL / MCP）は全フォーマット共通。
+ */
 function loadSettings() {
   try {
     if (!existsSync(SETTINGS_FILE)) return {}
     const raw = JSON.parse(readFileSync(SETTINGS_FILE, 'utf8'))
     const out = {}
-    // 旧形式（volume 1 本）は bassVolume / otherVolume の初期値として移行
-    if (raw && Number.isFinite(raw.volume)) out.legacyVolume = clampVolume(raw.volume)
-    if (raw && Number.isFinite(raw.masterVolume)) out.masterVolume = clampVolume(raw.masterVolume)
-    if (raw && Number.isFinite(raw.bassVolume)) out.bassVolume = clampVolume(raw.bassVolume)
-    if (raw && Number.isFinite(raw.otherVolume)) out.otherVolume = clampVolume(raw.otherVolume)
-    if (raw && Number.isFinite(raw.durationScale)) {
-      out.durationScale = clampDurationScale(raw.durationScale)
+    const formats = {}
+    if (raw && raw.formats && typeof raw.formats === 'object') {
+      for (const f of FORMAT_DEFS) {
+        if (raw.formats[f.id] && typeof raw.formats[f.id] === 'object') {
+          formats[f.id] = parseFormatSettings(raw.formats[f.id])
+        }
+      }
+    } else if (raw) {
+      formats.nsf = parseFormatSettings(raw)
     }
-    if (raw && Number.isFinite(raw.lengthThreshold)) {
-      out.lengthThreshold = clampLengthThreshold(raw.lengthThreshold)
+    const base = formats.nsf ?? {}
+    for (const f of FORMAT_DEFS) {
+      if (!formats[f.id]) formats[f.id] = { ...base }
     }
-    if (raw && typeof raw.pianoExpression === 'boolean') out.pianoExpression = raw.pianoExpression
-    if (raw && PIANO_DYNAMICS.includes(raw.pianoDynamic)) out.pianoDynamic = raw.pianoDynamic
-    if (raw && typeof raw.sustainPedal === 'boolean') out.sustainPedal = raw.sustainPedal
-    if (raw && PEDAL_STYLES.includes(raw.pedalStyle)) out.pedalStyle = raw.pedalStyle
-    if (raw && Number.isFinite(raw.timingHumanizeMs)) {
-      out.timingHumanizeMs = clampTimingHumanizeMs(raw.timingHumanizeMs)
-    }
-    if (raw && typeof raw.removeDelay === 'boolean') out.removeDelay = raw.removeDelay
-    if (raw && typeof raw.removeTomSweeps === 'boolean') out.removeTomSweeps = raw.removeTomSweeps
-    if (raw && typeof raw.mergeMicroNotes === 'boolean') out.mergeMicroNotes = raw.mergeMicroNotes
-    if (raw && typeof raw.splitReattacks === 'boolean') out.splitReattacks = raw.splitReattacks
-    if (raw && typeof raw.riseSplit === 'boolean') out.riseSplit = raw.riseSplit
-    if (raw && typeof raw.riseSplitMode === 'string' && RISE_SPLIT_MODES.includes(raw.riseSplitMode.toUpperCase())) {
-      out.riseSplitMode = raw.riseSplitMode.toUpperCase()
-    }
-    if (raw && typeof raw.autoAdvance === 'boolean') out.autoAdvance = raw.autoAdvance
-    if (raw && typeof raw.shufflePlay === 'boolean') out.shufflePlay = raw.shufflePlay
-    if (raw && typeof raw.skipShortTracks === 'boolean') out.skipShortTracks = raw.skipShortTracks
-    // ループ回数。旧設定の autoLoopRepeats は数値のときだけ引き継ぐ（'auto' は既定値へ）
-    if (raw && raw.loopRepeats != null) {
-      const v = normalizeLoopRepeats(raw.loopRepeats)
-      if (v != null) out.loopRepeats = v
-    } else if (raw && raw.autoLoopRepeats != null) {
-      const v = normalizeLoopRepeats(raw.autoLoopRepeats)
-      if (v != null) out.loopRepeats = v
-    }
-    if (raw && typeof raw.fadeOut === 'boolean') out.fadeOut = raw.fadeOut
-    if (raw && Number.isFinite(raw.fadeOutMs)) out.fadeOutMs = clampFadeOutMs(raw.fadeOutMs)
-    if (raw && Number.isFinite(raw.keyTranspose)) out.keyTranspose = clampKeyTranspose(raw.keyTranspose)
-    // OpenPiano の URL・MCP 接続設定
+    out.formats = formats
+    // OpenPiano の URL・MCP 接続設定（共通）
     if (raw && typeof raw.openpianoUrl === 'string' && isValidHttpUrl(raw.openpianoUrl)) {
       out.openpianoUrl = raw.openpianoUrl.trim()
     }
@@ -328,91 +409,222 @@ const savedSettings = loadSettings()
 const optVolume =
   opts.volume != null && Number.isFinite(Number(opts.volume)) ? clampVolume(opts.volume) : null
 
-/** マスター音量。`--master-volume` → settings.json → 既定 80% */
-let exportMasterVolume =
-  opts['master-volume'] != null && Number.isFinite(Number(opts['master-volume']))
-    ? clampVolume(opts['master-volume'])
-    : (savedSettings.masterVolume ?? DEFAULT_MASTER_VOLUME)
+/** フォーマット別設定の既定値（settings.json の formats.<id> と同じキー） */
+function defaultFormatSettings() {
+  return {
+    masterVolume: DEFAULT_MASTER_VOLUME,
+    bassVolume: DEFAULT_VOLUME,
+    otherVolume: DEFAULT_VOLUME,
+    durationScale: DEFAULT_DURATION_SCALE,
+    lengthThreshold: DEFAULT_LENGTH_THRESHOLD,
+    pianoExpression: DEFAULT_PIANO_EXPRESSION,
+    pianoDynamic: DEFAULT_PIANO_DYNAMIC,
+    sustainPedal: DEFAULT_SUSTAIN_PEDAL,
+    pedalStyle: DEFAULT_PEDAL_STYLE,
+    timingHumanizeMs: DEFAULT_TIMING_HUMANIZE_MS,
+    removeDelay: DEFAULT_REMOVE_DELAY,
+    removeTomSweeps: DEFAULT_REMOVE_TOM_SWEEPS,
+    mergeMicroNotes: DEFAULT_MERGE_MICRO_NOTES,
+    splitReattacks: DEFAULT_SPLIT_REATTACKS,
+    riseSplit: DEFAULT_RISE_SPLIT,
+    riseSplitMode: DEFAULT_RISE_SPLIT_MODE,
+    autoAdvance: DEFAULT_AUTO_ADVANCE,
+    shufflePlay: DEFAULT_SHUFFLE_PLAY,
+    skipShortTracks: DEFAULT_SKIP_SHORT_TRACKS,
+    loopRepeats: DEFAULT_LOOP_REPEATS,
+    fadeOut: DEFAULT_FADE_OUT,
+    fadeOutMs: DEFAULT_FADE_OUT_MS,
+    keyTranspose: DEFAULT_KEY_TRANSPOSE,
+    originalVolume: DEFAULT_ORIGINAL_VOLUME,
+  }
+}
 
-/** ベース音符のエクスポート音量。`--bass-volume`（旧 `--volume`）→ settings.json → 既定 70% */
-let exportBassVolume =
-  opts['bass-volume'] != null && Number.isFinite(Number(opts['bass-volume']))
-    ? clampVolume(opts['bass-volume'])
-    : (savedSettings.bassVolume ?? optVolume ?? savedSettings.legacyVolume ?? DEFAULT_VOLUME)
+/**
+ * フォーマット別の再生・音設定（NSF / GBS で別々に保存する）。
+ * 各項目は settingsPayload() の同名キーと対応する。
+ * グローバル変数（export...）は操作中のフォーマットの設定を保持する作業用コピーで、
+ * 操作の冒頭で loadFormatSettings(formatId) を呼んで読み込む。
+ */
+const formatSettings = {}
+for (const f of FORMAT_DEFS) {
+  const saved = savedSettings.formats?.[f.id] ?? {}
+  const defaults = defaultFormatSettings()
+  formatSettings[f.id] = {
+    masterVolume: saved.masterVolume ?? defaults.masterVolume,
+    bassVolume: saved.bassVolume ?? optVolume ?? saved.legacyVolume ?? defaults.bassVolume,
+    otherVolume: saved.otherVolume ?? optVolume ?? saved.legacyVolume ?? defaults.otherVolume,
+    durationScale: saved.durationScale ?? defaults.durationScale,
+    lengthThreshold: saved.lengthThreshold ?? defaults.lengthThreshold,
+    pianoExpression: saved.pianoExpression ?? defaults.pianoExpression,
+    pianoDynamic: saved.pianoDynamic ?? defaults.pianoDynamic,
+    sustainPedal: saved.sustainPedal ?? defaults.sustainPedal,
+    pedalStyle: saved.pedalStyle ?? defaults.pedalStyle,
+    timingHumanizeMs: saved.timingHumanizeMs ?? defaults.timingHumanizeMs,
+    removeDelay: saved.removeDelay ?? defaults.removeDelay,
+    removeTomSweeps: saved.removeTomSweeps ?? defaults.removeTomSweeps,
+    mergeMicroNotes: saved.mergeMicroNotes ?? defaults.mergeMicroNotes,
+    splitReattacks: saved.splitReattacks ?? defaults.splitReattacks,
+    riseSplit: saved.riseSplit ?? defaults.riseSplit,
+    riseSplitMode: normalizeRiseSplitMode(saved.riseSplitMode ?? defaults.riseSplitMode),
+    autoAdvance: saved.autoAdvance ?? defaults.autoAdvance,
+    shufflePlay: saved.shufflePlay ?? defaults.shufflePlay,
+    skipShortTracks: saved.skipShortTracks ?? defaults.skipShortTracks,
+    loopRepeats: normalizeLoopRepeats(saved.loopRepeats) ?? defaults.loopRepeats,
+    fadeOut: saved.fadeOut ?? defaults.fadeOut,
+    fadeOutMs: saved.fadeOutMs ?? defaults.fadeOutMs,
+    keyTranspose: saved.keyTranspose ?? defaults.keyTranspose,
+    originalVolume: clampVolume(saved.originalVolume ?? defaults.originalVolume),
+  }
+}
+// 起動オプションの上書きは全フォーマットに適用する（セッション起動時の指定）
+const cliFormatOverrides = {
+  masterVolume:
+    opts['master-volume'] != null && Number.isFinite(Number(opts['master-volume']))
+      ? clampVolume(opts['master-volume'])
+      : null,
+  bassVolume:
+    opts['bass-volume'] != null && Number.isFinite(Number(opts['bass-volume']))
+      ? clampVolume(opts['bass-volume'])
+      : null,
+  otherVolume:
+    opts['other-volume'] != null && Number.isFinite(Number(opts['other-volume']))
+      ? clampVolume(opts['other-volume'])
+      : null,
+  durationScale:
+    opts['duration-scale'] != null && Number.isFinite(Number(opts['duration-scale']))
+      ? clampDurationScale(opts['duration-scale'])
+      : null,
+  lengthThreshold:
+    opts['length-threshold'] != null && Number.isFinite(Number(opts['length-threshold']))
+      ? clampLengthThreshold(opts['length-threshold'])
+      : null,
+  timingHumanizeMs:
+    opts['timing-humanize'] != null && Number.isFinite(Number(opts['timing-humanize']))
+      ? clampTimingHumanizeMs(opts['timing-humanize'])
+      : null,
+  riseSplitMode: opts['rise-split-mode'] != null ? normalizeRiseSplitMode(opts['rise-split-mode']) : null,
+  fadeOutMs:
+    opts['fade-out-ms'] != null && Number.isFinite(Number(opts['fade-out-ms']))
+      ? clampFadeOutMs(opts['fade-out-ms'])
+      : null,
+  keyTranspose:
+    opts.key != null && Number.isFinite(Number(opts.key)) ? clampKeyTranspose(opts.key) : null,
+  removeDelay: opts['no-remove-delay'] === true ? false : null,
+  removeTomSweeps: opts['no-remove-tom-sweeps'] === true ? false : null,
+  mergeMicroNotes: opts['no-merge-micro-notes'] === true ? false : null,
+  splitReattacks: opts['no-split-reattacks'] === true ? false : null,
+  riseSplit: opts['no-rise-split'] === true ? false : null,
+  fadeOut: opts['no-fade-out'] === true ? false : null,
+}
+for (const f of FORMAT_DEFS) {
+  const fs = formatSettings[f.id]
+  if (opts.volume != null && Number.isFinite(Number(opts.volume))) {
+    fs.bassVolume = optVolume
+    fs.otherVolume = optVolume
+  }
+  for (const [k, v] of Object.entries(cliFormatOverrides)) {
+    if (v != null) fs[k] = v
+  }
+}
+let activeFormat = DEFAULT_FORMAT
 
-/** ベース以外の音符のエクスポート音量。`--other-volume`（旧 `--volume`）→ settings.json → 既定 70% */
-let exportOtherVolume =
-  opts['other-volume'] != null && Number.isFinite(Number(opts['other-volume']))
-    ? clampVolume(opts['other-volume'])
-    : (savedSettings.otherVolume ?? optVolume ?? savedSettings.legacyVolume ?? DEFAULT_VOLUME)
+// 作業用コピー（操作中のフォーマットの設定）。初期値は既定フォーマット（NSF）の設定
+let exportMasterVolume = formatSettings[DEFAULT_FORMAT].masterVolume
+let exportBassVolume = formatSettings[DEFAULT_FORMAT].bassVolume
+let exportOtherVolume = formatSettings[DEFAULT_FORMAT].otherVolume
+let exportDurationScale = formatSettings[DEFAULT_FORMAT].durationScale
+let exportLengthThreshold = formatSettings[DEFAULT_FORMAT].lengthThreshold
+let exportPianoExpression = formatSettings[DEFAULT_FORMAT].pianoExpression
+let exportPianoDynamic = formatSettings[DEFAULT_FORMAT].pianoDynamic
+let exportSustainPedal = formatSettings[DEFAULT_FORMAT].sustainPedal
+let exportPedalStyle = formatSettings[DEFAULT_FORMAT].pedalStyle
+let exportTimingHumanizeMs = formatSettings[DEFAULT_FORMAT].timingHumanizeMs
+let exportRemoveDelay = formatSettings[DEFAULT_FORMAT].removeDelay
+let exportRemoveTomSweeps = formatSettings[DEFAULT_FORMAT].removeTomSweeps
+let exportMergeMicroNotes = formatSettings[DEFAULT_FORMAT].mergeMicroNotes
+let exportSplitReattacks = formatSettings[DEFAULT_FORMAT].splitReattacks
+let exportRiseSplit = formatSettings[DEFAULT_FORMAT].riseSplit
+let exportRiseSplitMode = formatSettings[DEFAULT_FORMAT].riseSplitMode
+let exportFadeOut = formatSettings[DEFAULT_FORMAT].fadeOut
+let exportFadeOutMs = formatSettings[DEFAULT_FORMAT].fadeOutMs
+let exportOriginalVolume = formatSettings[DEFAULT_FORMAT].originalVolume
+let exportKeyTranspose = formatSettings[DEFAULT_FORMAT].keyTranspose
+let exportAutoAdvance = formatSettings[DEFAULT_FORMAT].autoAdvance
+let exportShufflePlay = formatSettings[DEFAULT_FORMAT].shufflePlay
+let exportSkipShortTracks = formatSettings[DEFAULT_FORMAT].skipShortTracks
+let exportLoopRepeats = formatSettings[DEFAULT_FORMAT].loopRepeats
 
-/** 音の長さ倍率。`--duration-scale` 指定があればそれを優先し、なければ settings.json → 既定 50% */
-let exportDurationScale =
-  opts['duration-scale'] != null && Number.isFinite(Number(opts['duration-scale']))
-    ? clampDurationScale(opts['duration-scale'])
-    : (savedSettings.durationScale ?? DEFAULT_DURATION_SCALE)
+/**
+ * 指定フォーマットの設定をグローバル作業変数に読み込む。
+ * セッション・再生・MIDI 書き出しなど、設定を読む処理の冒頭で対象フォーマットを指定して呼ぶ。
+ */
+function loadFormatSettings(formatId) {
+  const id = normalizeFormat(formatId)
+  const fs = formatSettings[id]
+  exportMasterVolume = fs.masterVolume
+  exportBassVolume = fs.bassVolume
+  exportOtherVolume = fs.otherVolume
+  exportDurationScale = fs.durationScale
+  exportLengthThreshold = fs.lengthThreshold
+  exportPianoExpression = fs.pianoExpression
+  exportPianoDynamic = fs.pianoDynamic
+  exportSustainPedal = fs.sustainPedal
+  exportPedalStyle = fs.pedalStyle
+  exportTimingHumanizeMs = fs.timingHumanizeMs
+  exportRemoveDelay = fs.removeDelay
+  exportRemoveTomSweeps = fs.removeTomSweeps
+  exportMergeMicroNotes = fs.mergeMicroNotes
+  exportSplitReattacks = fs.splitReattacks
+  exportRiseSplit = fs.riseSplit
+  exportRiseSplitMode = fs.riseSplitMode
+  exportFadeOut = fs.fadeOut
+  exportFadeOutMs = fs.fadeOutMs
+  exportOriginalVolume = fs.originalVolume
+  exportKeyTranspose = fs.keyTranspose
+  exportAutoAdvance = fs.autoAdvance
+  exportShufflePlay = fs.shufflePlay
+  exportSkipShortTracks = fs.skipShortTracks
+  exportLoopRepeats = fs.loopRepeats
+  activeFormat = id
+  return fs
+}
 
-/** レガートカット対象外のしきい値（拍。4分音符 = 1）。`--length-threshold` → settings.json → 既定 0.75 */
-let exportLengthThreshold =
-  opts['length-threshold'] != null && Number.isFinite(Number(opts['length-threshold']))
-    ? clampLengthThreshold(opts['length-threshold'])
-    : (savedSettings.lengthThreshold ?? DEFAULT_LENGTH_THRESHOLD)
+/** グローバル作業変数の内容を、指定フォーマットの設定へ書き戻す */
+function captureFormatSettings(formatId = activeFormat) {
+  const id = normalizeFormat(formatId)
+  const fs = formatSettings[id]
+  fs.masterVolume = exportMasterVolume
+  fs.bassVolume = exportBassVolume
+  fs.otherVolume = exportOtherVolume
+  fs.durationScale = exportDurationScale
+  fs.lengthThreshold = exportLengthThreshold
+  fs.pianoExpression = exportPianoExpression
+  fs.pianoDynamic = exportPianoDynamic
+  fs.sustainPedal = exportSustainPedal
+  fs.pedalStyle = exportPedalStyle
+  fs.timingHumanizeMs = exportTimingHumanizeMs
+  fs.removeDelay = exportRemoveDelay
+  fs.removeTomSweeps = exportRemoveTomSweeps
+  fs.mergeMicroNotes = exportMergeMicroNotes
+  fs.splitReattacks = exportSplitReattacks
+  fs.riseSplit = exportRiseSplit
+  fs.riseSplitMode = exportRiseSplitMode
+  fs.fadeOut = exportFadeOut
+  fs.fadeOutMs = exportFadeOutMs
+  fs.originalVolume = exportOriginalVolume
+  fs.keyTranspose = exportKeyTranspose
+  fs.autoAdvance = exportAutoAdvance
+  fs.shufflePlay = exportShufflePlay
+  fs.skipShortTracks = exportSkipShortTracks
+  fs.loopRepeats = exportLoopRepeats
+  return fs
+}
 
-/** ピアノ表現（自動強弱・サスティンペダル）。settings.json → 既定（有効 / mf / ペダルなし / dry） */
-let exportPianoExpression = savedSettings.pianoExpression ?? DEFAULT_PIANO_EXPRESSION
-let exportPianoDynamic = savedSettings.pianoDynamic ?? DEFAULT_PIANO_DYNAMIC
-let exportSustainPedal = savedSettings.sustainPedal ?? DEFAULT_SUSTAIN_PEDAL
-let exportPedalStyle = savedSettings.pedalStyle ?? DEFAULT_PEDAL_STYLE
-/** アタック揺らぎ（ヒューマナイズ、ms 0..100）。`--timing-humanize` → settings.json → 既定 10ms */
-let exportTimingHumanizeMs =
-  opts['timing-humanize'] != null && Number.isFinite(Number(opts['timing-humanize']))
-    ? clampTimingHumanizeMs(opts['timing-humanize'])
-    : (savedSettings.timingHumanizeMs ?? DEFAULT_TIMING_HUMANIZE_MS)
-/** ディレイ（エコー）音符の自動除去。`--no-remove-delay` → settings.json → 既定 有効 */
-let exportRemoveDelay =
-  opts['no-remove-delay'] === true ? false : (savedSettings.removeDelay ?? DEFAULT_REMOVE_DELAY)
-/** 矩形波1・2・三角波の下降スイープ（タム・バスドラ等のドラム／効果音）の自動除去。`--no-remove-tom-sweeps` → settings.json → 既定 有効 */
-let exportRemoveTomSweeps =
-  opts['no-remove-tom-sweeps'] === true
-    ? false
-    : (savedSettings.removeTomSweeps ?? DEFAULT_REMOVE_TOM_SWEEPS)
-/** 微小な同音ノートの融合。`--no-merge-micro-notes` → settings.json → 既定 有効 */
-let exportMergeMicroNotes =
-  opts['no-merge-micro-notes'] === true
-    ? false
-    : (savedSettings.mergeMicroNotes ?? DEFAULT_MERGE_MICRO_NOTES)
-/** 同音の再アタックの分割（ゼルダ等の同音連打）。`--no-split-reattacks` → settings.json → 既定 有効 */
-let exportSplitReattacks =
-  opts['no-split-reattacks'] === true
-    ? false
-    : (savedSettings.splitReattacks ?? DEFAULT_SPLIT_REATTACKS)
-/** 音量の段階上昇による同音分割（rise 分割・FF1 のスウェル誤分割対策）。`--no-rise-split` → settings.json → 既定 有効 */
-let exportRiseSplit =
-  opts['no-rise-split'] === true ? false : (savedSettings.riseSplit ?? DEFAULT_RISE_SPLIT)
-/** rise 分割の方式（A/B/C）。`--rise-split-mode` → settings.json → 既定 C */
-let exportRiseSplitMode =
-  opts['rise-split-mode'] != null
-    ? normalizeRiseSplitMode(opts['rise-split-mode'])
-    : normalizeRiseSplitMode(savedSettings.riseSplitMode ?? DEFAULT_RISE_SPLIT_MODE)
-/** 曲の切り替え・停止時のフェードアウト。`--no-fade-out` / `--fade-out-ms` → settings.json → 既定 有効 / 800ms */
-let exportFadeOut = opts['no-fade-out'] === true ? false : (savedSettings.fadeOut ?? DEFAULT_FADE_OUT)
-let exportFadeOutMs =
-  opts['fade-out-ms'] != null && Number.isFinite(Number(opts['fade-out-ms']))
-    ? clampFadeOutMs(opts['fade-out-ms'])
-    : (savedSettings.fadeOutMs ?? DEFAULT_FADE_OUT_MS)
-/** キーの上下（半音 -12..12）。`--key` → settings.json → 既定 0（原調） */
-let exportKeyTranspose =
-  opts.key != null && Number.isFinite(Number(opts.key))
-    ? clampKeyTranspose(opts.key)
-    : (savedSettings.keyTranspose ?? DEFAULT_KEY_TRANSPOSE)
-/** 自動曲送り（曲末で次の曲へ）。settings.json → 既定 無効 */
-let exportAutoAdvance = savedSettings.autoAdvance ?? DEFAULT_AUTO_ADVANCE
-/** 自動曲送り時のシャッフル再生。settings.json → 既定 無効 */
-let exportShufflePlay = savedSettings.shufflePlay ?? DEFAULT_SHUFFLE_PLAY
-/** 自動曲送りで効果音系（10 秒以下）を除く。settings.json → 既定 有効 */
-let exportSkipShortTracks = savedSettings.skipShortTracks ?? DEFAULT_SKIP_SHORT_TRACKS
-/** ループ回数（1..20）。通常のループ再生と自動曲送りで共通。settings.json → 既定 3 */
-let exportLoopRepeats = normalizeLoopRepeats(savedSettings.loopRepeats) ?? DEFAULT_LOOP_REPEATS
+/** 変更したフォーマットの設定を作業変数から書き戻して settings.json に保存する */
+function saveFormatSettings(formatId = activeFormat) {
+  captureFormatSettings(formatId)
+  saveSettings()
+}
 
 /** OpenPiano と接続する URL。`--openpiano-url` → settings.json → 既定（http://127.0.0.1:5173/） */
 let openpianoUrl = CLI_OPENPIANO_URL ?? savedSettings.openpianoUrl ?? DEFAULT_OPENPIANO_URL
@@ -455,31 +667,14 @@ function riseSplitModeLabel(mode) {
   }
 }
 
-function settingsPayload() {
+/**
+ * クライアントへ返す設定。指定フォーマット（省略時は activeFormat）の再生設定と、
+ * 全フォーマット共通の接続設定をまとめて返す。
+ */
+function settingsPayload(formatId = activeFormat) {
+  const fs = formatSettings[normalizeFormat(formatId)] ?? formatSettings[DEFAULT_FORMAT]
   return {
-    masterVolume: exportMasterVolume,
-    bassVolume: exportBassVolume,
-    otherVolume: exportOtherVolume,
-    durationScale: exportDurationScale,
-    lengthThreshold: exportLengthThreshold,
-    pianoExpression: exportPianoExpression,
-    pianoDynamic: exportPianoDynamic,
-    sustainPedal: exportSustainPedal,
-    pedalStyle: exportPedalStyle,
-    timingHumanizeMs: exportTimingHumanizeMs,
-    removeDelay: exportRemoveDelay,
-    removeTomSweeps: exportRemoveTomSweeps,
-    mergeMicroNotes: exportMergeMicroNotes,
-    splitReattacks: exportSplitReattacks,
-    riseSplit: exportRiseSplit,
-    riseSplitMode: exportRiseSplitMode,
-    autoAdvance: exportAutoAdvance,
-    shufflePlay: exportShufflePlay,
-    skipShortTracks: exportSkipShortTracks,
-    loopRepeats: exportLoopRepeats,
-    fadeOut: exportFadeOut,
-    fadeOutMs: exportFadeOutMs,
-    keyTranspose: exportKeyTranspose,
+    ...fs,
     openpianoUrl,
     mcpMode,
     mcpLaunch,
@@ -507,9 +702,28 @@ function defaultsPayload() {
   }
 }
 
+/**
+ * settings.json を書き出す（接続設定は共通、再生設定は formats.<id> にフォーマット別で保存）。
+ * 再生設定を変更したときは、事前に captureFormatSettings / saveFormatSettings で書き戻すこと。
+ */
 function saveSettings() {
   try {
-    writeFileSync(SETTINGS_FILE, JSON.stringify(settingsPayload(), null, 2))
+    writeFileSync(
+      SETTINGS_FILE,
+      JSON.stringify(
+        {
+          openpianoUrl,
+          mcpMode,
+          mcpLaunch,
+          openpianoDir,
+          mcpPort,
+          mcpHttpUrl,
+          formats: formatSettings,
+        },
+        null,
+        2,
+      ),
+    )
   } catch (err) {
     console.error('設定の保存に失敗しました:', err instanceof Error ? err.message : err)
   }
@@ -657,8 +871,12 @@ let fadeOutToken = 0
  * （instrument.setVolume は setTargetAtTime の時定数 9ms なので、細かく設定すると滑らかに消える）。
  * @returns {Promise<number|null>} 元の音量（復帰用）。フェードアウトしなかった場合は null
  */
-async function fadeOutPlayerVolume() {
-  if (!exportFadeOut) return null
+async function fadeOutPlayerVolume(fadeSettings = null) {
+  // 呼び出し元のフォーマットの設定（未指定なら作業変数）を使う。
+  // 非同期処理（ウォッチャー等）から呼ぶときは、フォーマットの設定オブジェクトを渡して混線を防ぐ
+  const fadeOn = fadeSettings ? fadeSettings.fadeOut : exportFadeOut
+  const fadeMs = fadeSettings ? fadeSettings.fadeOutMs : exportFadeOutMs
+  if (!fadeOn) return null
   let volume = null
   try {
     const st = await callTool('get_player_state', {}, 1500)
@@ -670,7 +888,7 @@ async function fadeOutPlayerVolume() {
   }
   if (volume == null || volume <= 0) return null
   const token = ++fadeOutToken
-  const duration = exportFadeOutMs
+  const duration = fadeMs
   // 0ms なら即座に 0 にする
   if (duration <= 0) {
     try {
@@ -717,6 +935,7 @@ async function restorePlayerVolume(volume) {
 // ---------------------------------------------------------------------------
 const playback = {
   title: null,
+  format: null,
   nsf: null,
   song: null,
   loop: null,
@@ -739,6 +958,8 @@ const playback = {
   queue: null,
   /** フェードアウトを始める再生位置（秒。N 周の終わり＝N+1 周目の冒頭）。ループ未検出なら null */
   fadeAtSeconds: null,
+  /** 原曲に切り替えている間のミュート前の音量（null ならミュートしていない） */
+  mutedVolume: null,
   /** 最後の play_music でブラウザの自動再生制限により音声が保留された（playing: false + sound 返却）。再生開始で解除 */
   soundHeld: false,
 }
@@ -771,7 +992,9 @@ function stopWatcher() {
  *   - mode = 'next-on-end'（自動曲送り）: 再生位置が fadeAtSeconds（設定したループ回数 + 3 秒）に達したら
  *     フェードアウトして次の曲を再生する。fadeAtSeconds がない曲（ループ未検出）は曲末で停止したら次の曲へ。
  */
-function startWatcher({ title, mode = 'restart-on-end', fadeAtSeconds = null }) {
+function startWatcher({ title, mode = 'restart-on-end', fadeAtSeconds = null, formatId = null }) {
+  // 非同期ループ中もフォーマット別設定が混ざらないよう、開始時点のフォーマット設定を固定して使う
+  const watchSettings = formatSettings[normalizeFormat(formatId ?? activeFormat)]
   const token = ++watcher.token
   watcher.active = true
   watcher.seeks = 0
@@ -801,7 +1024,9 @@ function startWatcher({ title, mode = 'restart-on-end', fadeAtSeconds = null }) 
         state.playing &&
         state.position_seconds >= fadeAtSeconds
       ) {
-        const fadedVolume = exportFadeOut ? await fadeOutPlayerVolume() : null
+        const fadedVolume = watchSettings.fadeOut
+          ? await fadeOutPlayerVolume(watchSettings)
+          : null
         if (token !== watcher.token) break
         if (mode === 'next-on-end') {
           await advanceAutoQueue({ skipFade: true, restoreVolume: fadedVolume })
@@ -852,7 +1077,7 @@ function startWatcher({ title, mode = 'restart-on-end', fadeAtSeconds = null }) 
 // 自動曲送り
 // ---------------------------------------------------------------------------
 /** 自動曲送りのリクエスト（body.auto）を検証して正規化する。無効なら null */
-function normalizeAutoRequest(auto) {
+function normalizeAutoRequest(auto, defaultRepeats = exportLoopRepeats) {
   if (!auto || !Array.isArray(auto.queue) || !auto.queue.length) return null
   const queue = []
   for (const item of auto.queue) {
@@ -869,7 +1094,7 @@ function normalizeAutoRequest(auto) {
     index,
     shuffle: !!auto.shuffle,
     skipShort: auto.skipShort !== false,
-    repeats: normalizeLoopRepeats(auto.repeats) ?? exportLoopRepeats,
+    repeats: normalizeLoopRepeats(auto.repeats) ?? defaultRepeats,
     /** 自動曲送りの世代（stop で進む。異なる世代の自動送り再生はキャンセルされる） */
     epoch: Number.isInteger(auto.epoch) ? auto.epoch : autoAdvanceEpoch,
   }
@@ -881,7 +1106,8 @@ function normalizeAutoRequest(auto) {
  */
 function measureShortTrack(file, songNo, options) {
   try {
-    const r = extractNsfNotes(file, {
+    const format = FORMATS[normalizeFormat(options.format)]
+    const r = format.extract(file, {
       song: songNo,
       seconds: SHORT_TRACK_CHECK_SECONDS,
       removeDelay: options.removeDelay,
@@ -977,7 +1203,8 @@ async function advanceAutoQueue(options = {}) {
 // ---------------------------------------------------------------------------
 // ファイル・NSF 関連
 // ---------------------------------------------------------------------------
-function scanDir(dir) {
+function scanDir(dir, formatId = DEFAULT_FORMAT) {
+  const format = FORMATS[normalizeFormat(formatId)]
   if (!existsSync(dir)) return []
   let entries
   try {
@@ -986,7 +1213,7 @@ function scanDir(dir) {
     return []
   }
   return entries
-    .filter((d) => d.isFile() && d.name.toLowerCase().endsWith('.nsf'))
+    .filter((d) => d.isFile() && d.name.toLowerCase().endsWith(format.ext))
     .map((d) => {
       const p = join(dir, d.name)
       let bytes = 0
@@ -1005,21 +1232,177 @@ function isInside(base, target) {
   return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
 }
 
-/** リクエストのパスを BASE_DIR 内の NSF ファイルに解決する */
-function resolveNsfFile(inputPath) {
+/**
+ * リクエストのパスを、そのフォーマットのベースディレクトリ内のファイルに解決する。
+ * formatId を省略すると拡張子からフォーマットを推定する。
+ */
+function resolveFormatFile(inputPath, formatId = null) {
   const raw = String(inputPath ?? '')
-  if (!raw) throw new Error('NSF ファイルが指定されていません。')
-  const abs = isAbsolute(raw) ? resolve(raw) : resolve(BASE_DIR, raw)
-  if (!abs.toLowerCase().endsWith('.nsf')) throw new Error('NSF ファイルではありません。')
-  if (!isInside(BASE_DIR, abs)) throw new Error('選択中のディレクトリ内の NSF のみ指定できます。')
-  if (!existsSync(abs) || !statSync(abs).isFile()) throw new Error(`NSF ファイルが見つかりません: ${abs}`)
+  const format = FORMATS[formatId != null ? normalizeFormat(formatId) : formatFromPath(raw)]
+  const base = BASE_DIRS[format.id]
+  if (!raw) throw new Error(`${format.label} ファイルが指定されていません。`)
+  const abs = isAbsolute(raw) ? resolve(raw) : resolve(base, raw)
+  if (!abs.toLowerCase().endsWith(format.ext)) throw new Error(`${format.label} ファイルではありません。`)
+  if (!isInside(base, abs)) throw new Error(`選択中のディレクトリ内の ${format.label} のみ指定できます。`)
+  if (!existsSync(abs) || !statSync(abs).isFile()) {
+    throw new Error(`${format.label} ファイルが見つかりません: ${abs}`)
+  }
   return abs
 }
 
-function readNsfInfo(filePath) {
+/** ファイルを読み、拡張子に応じたヘッダ解析結果を返す（NSF / GBS 共通） */
+function readFileInfo(filePath) {
+  const formatId = formatFromPath(filePath)
+  const format = FORMATS[formatId]
   const file = new Uint8Array(readFileSync(filePath))
-  const info = parseNsf(file)
-  return { file, info }
+  const info = format.parseFile(file)
+  return { file, info, formatId, format }
+}
+
+// ---------------------------------------------------------------------------
+// 原曲（NSF の音）のレンダリング
+// 同梱の NSF エミュレータ（@xromdev/nsf）で波形を作り、WAV（16bit PCM）として返す。
+// 外部の NSF プレイヤーや追加のバイナリは不要。
+const ORIGINAL_AUDIO_SAMPLE_RATE = 44100
+/** 原曲をレンダリングする既定の長さ（秒）。曲が短ければ末尾の無音は切り落とす */
+const ORIGINAL_AUDIO_DEFAULT_SECONDS = 300
+const ORIGINAL_AUDIO_MAX_SECONDS = 600
+/** 末尾の無音とみなす振幅（これ以下が続いたら曲の終わり） */
+const ORIGINAL_AUDIO_SILENCE = 0.003
+/** 曲の終わりの後に残す余韻（秒） */
+const ORIGINAL_AUDIO_TAIL_SECONDS = 2
+
+/** Float32 のモノラル波形を 16bit PCM の WAV バイト列にする */
+function encodeWav16(samples, sampleRate) {
+  const dataBytes = samples.length * 2
+  const buf = Buffer.alloc(44 + dataBytes)
+  buf.write('RIFF', 0)
+  buf.writeUInt32LE(36 + dataBytes, 4)
+  buf.write('WAVE', 8)
+  buf.write('fmt ', 12)
+  buf.writeUInt32LE(16, 16) // fmt チャンクサイズ
+  buf.writeUInt16LE(1, 20) // PCM
+  buf.writeUInt16LE(1, 22) // モノラル
+  buf.writeUInt32LE(sampleRate, 24)
+  buf.writeUInt32LE(sampleRate * 2, 28) // 1 秒あたりのバイト数
+  buf.writeUInt16LE(2, 32) // ブロックサイズ
+  buf.writeUInt16LE(16, 34) // ビット深度
+  buf.write('data', 36)
+  buf.writeUInt32LE(dataBytes, 40)
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]))
+    buf.writeInt16LE(Math.round(s * 32767), 44 + i * 2)
+  }
+  return buf
+}
+
+/** 2A03 の周期レジスタ（周波数 = 基準 / (period + 1)）。キー追従で周期を補正する */
+const PERIOD_REGISTERS = {
+  0x4002: { channel: 'pulse1', part: 'low' },
+  0x4003: { channel: 'pulse1', part: 'high' },
+  0x4006: { channel: 'pulse2', part: 'low' },
+  0x4007: { channel: 'pulse2', part: 'high' },
+  0x400a: { channel: 'triangle', part: 'low' },
+  0x400b: { channel: 'triangle', part: 'high' },
+}
+/** APU のチャンネル周期を直接設定する（レジスタ経由の副作用なしで正しい周期にする） */
+function setChannelPeriod(apu, channel, period) {
+  if (channel === 'triangle') {
+    apu.triangle.period = period
+    apu.retuneTriangle()
+    return
+  }
+  const p = apu.pulses[channel === 'pulse1' ? 0 : 1]
+  p.period = period
+  apu.retunePulse(p)
+}
+
+/**
+ * 原曲をレンダリングする。semitones はキーの上下（半音）。
+ * キーは音程レジスタの周期を補正して変える（テンポは変えない。ノイズ・DMC は対象外）。
+ */
+function renderOriginalSamples(file, song, seconds, { sampleRate, semitones = 0 }) {
+  const ratio = Math.pow(2, semitones / 12)
+  const periods = {
+    pulse1: { low: 0, high: 0 },
+    pulse2: { low: 0, high: 0 },
+    triangle: { low: 0, high: 0 },
+  }
+  let player = null
+  const onWrite = (w) => {
+    if (!player || semitones === 0) return
+    const reg = PERIOD_REGISTERS[w.address]
+    if (!reg) return
+    const st = periods[reg.channel]
+    if (reg.part === 'low') st.low = w.value
+    else st.high = w.value & 0x07
+    const period = (st.high << 8) | st.low
+    // 周波数を ratio 倍にする → 周期は (period + 1) / ratio - 1
+    const corrected = Math.max(0, Math.min(0x7ff, Math.round((period + 1) / ratio) - 1))
+    // レジスタを書き直すと長さカウンタ・エンベロープ・位相もリセットされるため、
+    // APU 内部の周期だけを差し替える
+    setChannelPeriod(player.apu, reg.channel, corrected)
+  }
+  player = new NsfPlayer(file, { sampleRate, onWrite })
+  player.start(song)
+  const out = new Float32Array(Math.round(seconds * sampleRate))
+  player.render(out)
+  return out
+}
+
+/** 最後にレンダリングした原曲の WAV（シーク時の Range リクエストで再レンダリングしないための 1 件キャッシュ） */
+let originalAudioCache = { key: null, wav: null }
+
+/** GBS の原曲を song 番の曲として seconds 秒レンダリングする（モノラル Float32） */
+function renderGbsOriginalSamples(file, song, seconds, { sampleRate }) {
+  const core = loadGbsCore()
+  return core.renderPcm(file, song - 1, seconds, sampleRate)
+}
+
+/**
+ * 原曲（NSF / GBS）を song 番の曲として seconds 秒レンダリングし、WAV を返す。
+ * ドライバが止まった後の無音は切り落として、曲が短いときの待ち時間・転送量を減らす。
+ */
+function handleOriginalAudio(query) {
+  const cacheKey = query.toString()
+  if (originalAudioCache.key === cacheKey && originalAudioCache.wav) {
+    return originalAudioCache.wav
+  }
+  const rawPath = query.get('path')
+  const formatId = formatFromPath(rawPath)
+  const abs = resolveFormatFile(rawPath, formatId)
+  const { file, info } = readFileInfo(abs)
+  const songNo = Number(query.get('song') ?? info.startSong)
+  if (!Number.isInteger(songNo) || songNo < 1 || songNo > 255) {
+    throw new Error('曲番号が不正です。')
+  }
+  if (songNo > info.songs) {
+    throw new Error(`曲番号 ${songNo} は範囲外です（この曲集は全 ${info.songs} 曲）。`)
+  }
+  // seconds 未指定（null）を Number(null)=0 として扱わないよう、空のときは既定値にする
+  const rawSeconds = query.get('seconds')
+  const requested = rawSeconds == null || rawSeconds === '' ? NaN : Number(rawSeconds)
+  const seconds = Math.min(
+    ORIGINAL_AUDIO_MAX_SECONDS,
+    Math.max(1, Number.isFinite(requested) ? requested : ORIGINAL_AUDIO_DEFAULT_SECONDS),
+  )
+  // キー（半音）は URL から。省略時は原調（GBS は原曲プレビューのキー変更に対応していない）
+  const semitones = formatId === 'nsf' ? clampKeyTranspose(query.get('key') ?? 0) : 0
+  const samples =
+    formatId === 'gbs'
+      ? renderGbsOriginalSamples(file, songNo, seconds, { sampleRate: ORIGINAL_AUDIO_SAMPLE_RATE })
+      : renderOriginalSamples(file, songNo, seconds, {
+          sampleRate: ORIGINAL_AUDIO_SAMPLE_RATE,
+          semitones,
+        })
+  // 末尾の無音を探す
+  let last = samples.length - 1
+  while (last > 0 && Math.abs(samples[last]) < ORIGINAL_AUDIO_SILENCE) last--
+  const tail = Math.round(ORIGINAL_AUDIO_SAMPLE_RATE * ORIGINAL_AUDIO_TAIL_SECONDS)
+  const length = Math.min(samples.length, last + 1 + tail)
+  const wav = encodeWav16(samples.subarray(0, length), ORIGINAL_AUDIO_SAMPLE_RATE)
+  originalAudioCache = { key: cacheKey, wav }
+  return wav
 }
 
 // ---------------------------------------------------------------------------
@@ -1034,14 +1417,14 @@ function readNsfInfo(filePath) {
 const FAVORITES_FILE = join(DATA_DIR, 'favorites.json')
 const FAVORITES_VERSION = 2
 
-/** BASE_DIR からの相対パス（/ 区切り）に変換する（保存用インデックス） */
-function toRelativeFile(absPath) {
-  return relative(BASE_DIR, absPath).split(/[\\/]+/).join('/')
+/** そのフォーマットのベースディレクトリからの相対パス（/ 区切り）に変換する（保存用インデックス） */
+function toRelativeFile(absPath, formatId = DEFAULT_FORMAT) {
+  return relative(BASE_DIRS[normalizeFormat(formatId)], absPath).split(/[\\/]+/).join('/')
 }
 
-/** 保存用の相対パスを現在の BASE_DIR 内の絶対パスに解決する */
-function toAbsoluteFile(file) {
-  return resolve(BASE_DIR, ...String(file).split('/'))
+/** 保存用の相対パスを、そのフォーマットの現在のベースディレクトリ内の絶対パスに解決する */
+function toAbsoluteFile(file, formatId = DEFAULT_FORMAT) {
+  return resolve(BASE_DIRS[normalizeFormat(formatId)], ...String(file).split('/'))
 }
 
 /**
@@ -1060,21 +1443,25 @@ function loadFavorites() {
     const out = []
     for (const f of list) {
       if (!f || !Number.isInteger(f.song) || f.song < 1) continue
+      // フォーマットは旧形式（未指定）なら NSF として扱う
+      const formatId = FORMATS[f.format] ? f.format : 'nsf'
       let file = null
       if (typeof f.file === 'string' && f.file.trim()) {
         // v2 の相対パス（\ 区切りで書かれていても受け付ける）
         file = f.file.trim().replace(/\\/g, '/')
       } else if (typeof f.path === 'string' && f.path.trim()) {
-        // v1 の絶対パス → BASE_DIR からの相対パスへ移行（BASE_DIR 外ならファイル名のみ）
+        // v1 の絶対パス → そのフォーマットの BASE_DIR からの相対パスへ移行（BASE_DIR 外ならファイル名のみ）
         const abs = resolve(f.path)
-        file = isInside(BASE_DIR, abs) ? toRelativeFile(abs) : f.path.split(/[\\/]/).pop()
+        const base = BASE_DIRS[formatId]
+        file = isInside(base, abs) ? toRelativeFile(abs, formatId) : f.path.split(/[\\/]/).pop()
         migrated = true
       }
       if (!file) continue
-      const key = pathKey(file) + '#' + Number(f.song)
+      const key = favoriteKey(file, Number(f.song), formatId)
       if (seen.has(key)) continue // 移行で同じ曲が重複した場合は最初の 1 件を残す
       seen.add(key)
       out.push({
+        format: formatId,
         file,
         song: f.song,
         nsfTitle: typeof f.nsfTitle === 'string' ? f.nsfTitle : '',
@@ -1114,8 +1501,8 @@ function pathKey(p) {
   return String(p).toLowerCase()
 }
 
-function favoriteKey(file, song) {
-  return pathKey(file) + '#' + Number(song)
+function favoriteKey(file, song, formatId = DEFAULT_FORMAT) {
+  return normalizeFormat(formatId) + '#' + pathKey(file) + '#' + Number(song)
 }
 
 function saveFavorites() {
@@ -1129,25 +1516,29 @@ function saveFavorites() {
   }
 }
 
-/** クライアント向けに、現在の BASE_DIR での絶対パス・ファイル名・有無を付けて返す */
-function favoritesForClient(files) {
+/** クライアント向けに、そのフォーマットの現在の BASE_DIR での絶対パス・ファイル名・有無を付けて返す */
+function favoritesForClient(files, formatId = DEFAULT_FORMAT) {
+  const fmt = normalizeFormat(formatId)
   const byFile = new Map()
-  for (const f of files) byFile.set(pathKey(toRelativeFile(f.path)), f)
-  return favorites.map((f) => {
-    const found = byFile.get(pathKey(f.file))
-    return {
-      ...f,
-      path: found ? found.path : toAbsoluteFile(f.file),
-      name: f.file.split('/').pop(),
-      available: !!found,
-    }
-  })
+  for (const f of files) byFile.set(pathKey(toRelativeFile(f.path, fmt)), f)
+  return favorites
+    .filter((f) => f.format === fmt)
+    .map((f) => {
+      const found = byFile.get(pathKey(f.file))
+      return {
+        ...f,
+        path: found ? found.path : toAbsoluteFile(f.file, fmt),
+        name: f.file.split('/').pop(),
+        available: !!found,
+      }
+    })
 }
 
 function handleFavorite(body) {
   let abs
+  const formatId = normalizeFormat(body.format ?? formatFromPath(body.path))
   try {
-    abs = resolveNsfFile(body.path)
+    abs = resolveFormatFile(body.path, formatId)
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) }
   }
@@ -1155,10 +1546,10 @@ function handleFavorite(body) {
   if (!Number.isInteger(songNo) || songNo < 1 || songNo > 255) {
     return { ok: false, error: '曲番号が不正です。' }
   }
-  // 保存するインデックスは BASE_DIR からの相対パス（v2）
-  const file = toRelativeFile(abs)
-  const key = favoriteKey(file, songNo)
-  const index = favorites.findIndex((f) => favoriteKey(f.file, f.song) === key)
+  // 保存するインデックスはそのフォーマットの BASE_DIR からの相対パス（v2）
+  const file = toRelativeFile(abs, formatId)
+  const key = favoriteKey(file, songNo, formatId)
+  const index = favorites.findIndex((f) => favoriteKey(f.file, f.song, f.format) === key)
   const want = typeof body.favorite === 'boolean' ? body.favorite : index < 0
 
   let changed = false
@@ -1166,26 +1557,36 @@ function handleFavorite(body) {
     let nsfTitle = ''
     let artist = ''
     try {
-      const { info } = readNsfInfo(abs)
+      const { info } = readFileInfo(abs)
       nsfTitle = info.title || ''
       artist = info.artist || ''
     } catch {
       // タイトルが取れなくても登録はできる
     }
-    favorites.push({ file, song: songNo, nsfTitle, artist, addedAt: new Date().toISOString() })
+    favorites.push({
+      format: formatId,
+      file,
+      song: songNo,
+      nsfTitle,
+      artist,
+      addedAt: new Date().toISOString(),
+    })
     changed = true
   } else if (!want && index >= 0) {
     favorites.splice(index, 1)
     changed = true
   }
   if (changed) saveFavorites()
-  return { ok: true, favorites: favoritesForClient(scanDir(BASE_DIR)) }
+  return {
+    ok: true,
+    favorites: favoritesForClient(scanDir(BASE_DIRS[formatId], formatId), formatId),
+  }
 }
 
 // ---------------------------------------------------------------------------
 // API ハンドラー
 // ---------------------------------------------------------------------------
-async function collectState() {
+async function collectState(formatId = DEFAULT_FORMAT) {
   let player = null
   let connected = false
   let tabs = 0
@@ -1253,14 +1654,20 @@ async function collectState() {
     }
   }
 
-  const files = scanDir(BASE_DIR)
+  const fmt = normalizeFormat(formatId)
+  // 最後に表示を要求されたフォーマット（format 未指定の旧 API 呼び出しの既定に使う）
+  activeFormat = fmt
+  const files = scanDir(BASE_DIRS[fmt], fmt)
 
   return {
     ok: true,
     desktop: DESKTOP_MODE,
-    baseDir: BASE_DIR,
+    format: fmt,
+    formats: FORMAT_LIST,
+    baseDir: BASE_DIRS[fmt],
+    dirs: BASE_DIRS,
     files,
-    favorites: favoritesForClient(files),
+    favorites: favoritesForClient(files, fmt),
     mcp: {
       ready: !!mcp,
       mode: mcp?.mode ?? null,
@@ -1273,6 +1680,7 @@ async function collectState() {
     player,
     playback: {
       title: playback.title,
+      format: playback.format,
       nsf: playback.nsf,
       song: playback.song,
       loop: playback.loop,
@@ -1309,7 +1717,7 @@ async function collectState() {
     watcher: { active: watcher.active, seeks: watcher.seeks, mode: watcher.mode },
     openpianoUrl,
     mcpConfig: mcpConfigPayload(),
-    settings: settingsPayload(),
+    settings: settingsPayload(fmt),
     defaults: defaultsPayload(),
   }
 }
@@ -1319,6 +1727,7 @@ async function collectState() {
  * body: { openpianoUrl?, mcpMode?: 'stdio'|'http', mcpLaunch?: 'npx'|'repo', openpianoDir?, mcpPort?: number|null, mcpHttpUrl?, reconnect?: boolean, reset?: true }
  */
 async function handleMcpSettings(body) {
+  const formatId = normalizeFormat(body.format ?? activeFormat)
   const next = { openpianoUrl, mcpMode, mcpLaunch, openpianoDir, mcpPort, mcpHttpUrl }
   if (body.reset === true) {
     next.openpianoUrl = DEFAULT_OPENPIANO_URL
@@ -1436,7 +1845,7 @@ async function handleMcpSettings(body) {
     openpianoUrl,
     mcpConfig: mcpConfigPayload(),
     defaults: defaultsPayload(),
-    settings: settingsPayload(),
+    settings: settingsPayload(formatId),
     reconnect: shouldReconnect,
     reconnectError,
   }
@@ -1444,6 +1853,8 @@ async function handleMcpSettings(body) {
 
 /** マスター音量・ベース／その他のエクスポート音量（0..1）を変更して保存する */
 function handleVolumes(body) {
+  const formatId = normalizeFormat(body.format ?? activeFormat)
+  loadFormatSettings(formatId)
   let masterVolume = null
   let bassVolume = null
   let otherVolume = null
@@ -1468,6 +1879,14 @@ function handleVolumes(body) {
     }
     otherVolume = Math.round(v * 1000) / 1000
   }
+  let originalVolume = null
+  if (body.originalVolume != null) {
+    const v = Number(body.originalVolume)
+    if (!Number.isFinite(v) || v < 0 || v > 1) {
+      return { ok: false, error: '原曲の音量は 0〜1 の数値で指定してください。' }
+    }
+    originalVolume = Math.round(v * 1000) / 1000
+  }
   if (body.volume != null) {
     // 旧 API 互換: 全体音量としてベース・その他の両方に設定
     const v = Number(body.volume)
@@ -1476,40 +1895,50 @@ function handleVolumes(body) {
     }
     bassVolume = otherVolume = Math.round(v * 1000) / 1000
   }
-  if (masterVolume == null && bassVolume == null && otherVolume == null) {
-    return { ok: false, error: 'masterVolume・bassVolume・otherVolume のいずれかを指定してください。' }
+  if (masterVolume == null && bassVolume == null && otherVolume == null && originalVolume == null) {
+    return {
+      ok: false,
+      error: 'masterVolume・bassVolume・otherVolume・originalVolume のいずれかを指定してください。',
+    }
   }
   if (masterVolume != null) exportMasterVolume = masterVolume
   if (bassVolume != null) exportBassVolume = bassVolume
   if (otherVolume != null) exportOtherVolume = otherVolume
-  saveSettings()
-  return { ok: true, settings: settingsPayload() }
+  if (originalVolume != null) exportOriginalVolume = originalVolume
+  saveFormatSettings(formatId)
+  return { ok: true, settings: settingsPayload(formatId) }
 }
 
 /** 音の長さ倍率（0.1〜2）を変更して保存する */
 function handleDuration(body) {
+  const formatId = normalizeFormat(body.format ?? activeFormat)
+  loadFormatSettings(formatId)
   const v = Number(body.durationScale ?? body.scale)
   if (!Number.isFinite(v) || v < 0.1 || v > 2) {
     return { ok: false, error: '音の長さ倍率は 0.1〜2 の数値で指定してください。' }
   }
   exportDurationScale = clampDurationScale(v)
-  saveSettings()
-  return { ok: true, settings: settingsPayload() }
+  saveFormatSettings(formatId)
+  return { ok: true, settings: settingsPayload(formatId) }
 }
 
 /** レガートカット対象外のしきい値（0.5〜4 拍。4分音符 = 1）を変更して保存する */
 function handleThreshold(body) {
+  const formatId = normalizeFormat(body.format ?? activeFormat)
+  loadFormatSettings(formatId)
   const v = Number(body.lengthThreshold ?? body.threshold)
   if (!Number.isFinite(v) || v < 0.5 || v > 4) {
     return { ok: false, error: 'しきい値は 0.5〜4 の数値で指定してください（4分音符 = 1）。' }
   }
   exportLengthThreshold = clampLengthThreshold(v)
-  saveSettings()
-  return { ok: true, settings: settingsPayload() }
+  saveFormatSettings(formatId)
+  return { ok: true, settings: settingsPayload(formatId) }
 }
 
 /** キーの上下（半音、-12〜12 の整数）を変更して保存する */
 function handleKey(body) {
+  const formatId = normalizeFormat(body.format ?? activeFormat)
+  loadFormatSettings(formatId)
   if (body.keyTranspose == null) {
     return { ok: false, error: 'keyTranspose を指定してください。' }
   }
@@ -1518,12 +1947,14 @@ function handleKey(body) {
     return { ok: false, error: 'キーの上下は -12〜12 の整数（半音）で指定してください。' }
   }
   exportKeyTranspose = clampKeyTranspose(v)
-  saveSettings()
-  return { ok: true, settings: settingsPayload() }
+  saveFormatSettings(formatId)
+  return { ok: true, settings: settingsPayload(formatId) }
 }
 
 /** 自動曲送り・シャッフル再生・効果音除外・ループ回数の設定を変更して保存する */
 function handleAutoAdvance(body) {
+  const formatId = normalizeFormat(body.format ?? activeFormat)
+  loadFormatSettings(formatId)
   const boolKeys = ['autoAdvance', 'shufflePlay', 'skipShortTracks']
   let changed = false
   for (const key of boolKeys) {
@@ -1556,8 +1987,8 @@ function handleAutoAdvance(body) {
   if (body.shufflePlay != null) exportShufflePlay = body.shufflePlay
   if (body.skipShortTracks != null) exportSkipShortTracks = body.skipShortTracks
   if (repeats != null) exportLoopRepeats = repeats
-  saveSettings()
-  return { ok: true, settings: settingsPayload() }
+  saveFormatSettings(formatId)
+  return { ok: true, settings: settingsPayload(formatId) }
 }
 
 /**
@@ -1566,6 +1997,8 @@ function handleAutoAdvance(body) {
  * うち指定されたもの（複数可）を更新する。
  */
 function handleNoteEdit(body) {
+  const formatId = normalizeFormat(body.format ?? activeFormat)
+  loadFormatSettings(formatId)
   const boolKeys = ['removeDelay', 'removeTomSweeps', 'mergeMicroNotes', 'splitReattacks', 'riseSplit']
   let changed = false
   for (const key of boolKeys) {
@@ -1599,12 +2032,14 @@ function handleNoteEdit(body) {
   if (body.splitReattacks != null) exportSplitReattacks = body.splitReattacks
   if (body.riseSplit != null) exportRiseSplit = body.riseSplit
   if (riseMode != null) exportRiseSplitMode = riseMode
-  saveSettings()
-  return { ok: true, settings: settingsPayload() }
+  saveFormatSettings(formatId)
+  return { ok: true, settings: settingsPayload(formatId) }
 }
 
 /** ピアノ表現（piano-velocity による自動強弱・サスティンペダル）の設定を変更して保存する */
 function handleExpression(body) {
+  const formatId = normalizeFormat(body.format ?? activeFormat)
+  loadFormatSettings(formatId)
   if (body.pianoExpression != null) {
     if (typeof body.pianoExpression !== 'boolean') {
       return { ok: false, error: 'pianoExpression は true または false で指定してください。' }
@@ -1647,12 +2082,14 @@ function handleExpression(body) {
     }
     exportTimingHumanizeMs = clampTimingHumanizeMs(v)
   }
-  saveSettings()
-  return { ok: true, settings: settingsPayload() }
+  saveFormatSettings(formatId)
+  return { ok: true, settings: settingsPayload(formatId) }
 }
 
 /** 曲の切り替え・停止時のフェードアウト設定を変更して保存する（次の切り替え・停止から反映） */
 function handleFade(body) {
+  const formatId = normalizeFormat(body.format ?? activeFormat)
+  loadFormatSettings(formatId)
   if (body.fadeOut == null && body.fadeOutMs == null) {
     return { ok: false, error: 'fadeOut または fadeOutMs を指定してください。' }
   }
@@ -1669,21 +2106,26 @@ function handleFade(body) {
     }
     exportFadeOutMs = clampFadeOutMs(v)
   }
-  saveSettings()
-  return { ok: true, settings: settingsPayload() }
+  saveFormatSettings(formatId)
+  return { ok: true, settings: settingsPayload(formatId) }
 }
 
 function handleNsfInfo(query) {
   try {
-    const abs = resolveNsfFile(query.get('path'))
-    const { info } = readNsfInfo(abs)
+    const formatHint = query.get('format')
+    const abs = resolveFormatFile(
+      query.get('path'),
+      formatHint != null && formatHint !== '' ? normalizeFormat(formatHint) : null,
+    )
+    const { info, formatId } = readFileInfo(abs)
     return {
       ok: true,
+      format: formatId,
       path: abs,
       name: abs.split(/[\\/]/).pop(),
-      title: info.title,
-      artist: info.artist,
-      copyright: info.copyright,
+      title: info.title || '',
+      artist: info.artist || '',
+      copyright: info.copyright || '',
       songs: info.songs,
       startSong: info.startSong,
       playHz: info.playHz,
@@ -1691,7 +2133,7 @@ function handleNsfInfo(query) {
       loadAddress: '0x' + info.loadAddress.toString(16).toUpperCase(),
       initAddress: '0x' + info.initAddress.toString(16).toUpperCase(),
       playAddress: '0x' + info.playAddress.toString(16).toUpperCase(),
-      expansion: info.expansion,
+      expansion: info.expansion ?? [],
     }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -1700,13 +2142,14 @@ function handleNsfInfo(query) {
 
 function handleDir(body) {
   const raw = String(body.dir ?? '').trim()
+  const formatId = normalizeFormat(body.format)
   if (!raw) return { ok: false, error: 'ディレクトリを入力してください。' }
   const dir = isAbsolute(raw) ? resolve(raw) : resolve(ROOT_DIR, raw)
   if (!existsSync(dir) || !statSync(dir).isDirectory()) {
     return { ok: false, error: `ディレクトリが見つかりません: ${dir}` }
   }
-  BASE_DIR = dir
-  return { ok: true, baseDir: BASE_DIR, files: scanDir(BASE_DIR) }
+  BASE_DIRS[formatId] = dir
+  return { ok: true, format: formatId, baseDir: dir, files: scanDir(dir, formatId) }
 }
 
 // ---------------------------------------------------------------------------
@@ -1803,8 +2246,9 @@ function pickDirectoryOnWindows(initialDir) {
 }
 
 /** POST /api/dir/pick: フォルダ選択ダイアログを開き、選ばれたディレクトリへ BASE_DIR を変更する */
-async function handlePickDir() {
+async function handlePickDir(formatId = DEFAULT_FORMAT) {
   if (dirPickPromise) return { ok: false, error: 'フォルダ選択ダイアログを開いています。' }
+  const fmt = normalizeFormat(formatId)
   if (process.platform !== 'win32') {
     return {
       ok: false,
@@ -1812,16 +2256,16 @@ async function handlePickDir() {
         'フォルダ選択ダイアログは Windows でのみ利用できます。ディレクトリ欄にパスを直接入力してください。',
     }
   }
-  dirPickPromise = pickDirectoryOnWindows(BASE_DIR)
+  dirPickPromise = pickDirectoryOnWindows(BASE_DIRS[fmt])
   try {
     const picked = await dirPickPromise
-    if (!picked) return { ok: true, canceled: true }
+    if (!picked) return { ok: true, canceled: true, format: fmt }
     const dir = resolve(picked)
     if (!existsSync(dir) || !statSync(dir).isDirectory()) {
       return { ok: false, error: `ディレクトリが見つかりません: ${dir}` }
     }
-    BASE_DIR = dir
-    return { ok: true, baseDir: BASE_DIR, files: scanDir(BASE_DIR) }
+    BASE_DIRS[fmt] = dir
+    return { ok: true, format: fmt, baseDir: dir, files: scanDir(dir, fmt) }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) }
   } finally {
@@ -1835,6 +2279,7 @@ function buildScore(
   info,
   songNo,
   {
+    format: formatId,
     loopMode,
     loopRepeats,
     fadeToNext,
@@ -1858,19 +2303,23 @@ function buildScore(
   },
 ) {
   const result = { extracted: null, opNotes: null, pedals: [], loop: null, tempo: null, bass: null, delay: null }
+  const format = FORMATS[normalizeFormat(formatId)]
+  // ループ回数・フェード・揺らぎは、出力先フォーマットの設定を直接参照する
+  const scoreSettings = formatSettings[normalizeFormat(formatId)]
 
   // OpenPiano 形式へ変換した音符に、ピアノ表現（自動強弱・サスティンペダル）を付ける
   const finalize = (opNotes, sourceNotes, tempo) => {
     // ピアノ表現がオンのときは piano-velocity の強弱（1..127→0..1）にマスター音量を掛ける。
     // ベース／その他の音量（bassVolume / otherVolume）はオフのときだけ有効
+    // ピアノ表現がオンのときは piano-velocity の強弱（1..127→0..1）をそのまま使い、
+    // 音量スライダー（masterVolume / bassVolume / otherVolume）の倍率は掛けない（OFF のときだけ有効）
     const expr = applyPianoExpression(opNotes, sourceNotes, {
       enabled: pianoExpression,
       dynamic: pianoDynamic,
       pedal: sustainPedal,
       pedalStyle,
       beatSeconds: tempo?.beatSeconds ?? 0.5,
-      masterVolume,
-      timingHumanizeMs: exportTimingHumanizeMs,
+      timingHumanizeMs: scoreSettings.timingHumanizeMs,
     })
     // キーの上下は強弱・ペダルを元のキーで計算した後に送信音符の pitch だけをシフトする
     // （範囲外の音は OpenPiano に送れないため除外される）
@@ -1881,7 +2330,7 @@ function buildScore(
   if (loopMode) {
     // ループ検出のプローブでも、単発曲は曲の終わり（無音が続くまで）で打ち切る（プローブを最後まで回さない）
     const stopOnSilenceFrames = Math.max(1, Math.round(SILENCE_STOP_SECONDS * info.playHz))
-    const probe = detectNsfLoop(file, {
+    const probe = format.detectLoop(file, {
       song: songNo,
       probeLengths: PROBE_LENGTHS,
       removeDelay,
@@ -1896,27 +2345,45 @@ function buildScore(
       const loopStartFrame = probe.loopStartFrame
       const loopEndFrame = loopStartFrame + probe.periodFrames
       const endSeconds = Math.min(probe.seconds, (loopEndFrame + 1) / probe.playHz)
-      const raw = extractNsfNotes(file, {
-        song: probe.song,
-        seconds: endSeconds,
-        removeDelay,
-        removeTomSweeps,
-        mergeMicroNotes,
-        splitReattacks,
-        splitRise,
-        riseSplitMode,
-      })
+      // ループ検出のプローブで既に抽出した音符を再利用する（同じ範囲をもう一度エミュレーションしない）。
+      // プローブは長い（120〜240 秒）ので、ループ終端で音符の終端をクリップして使う。
+      // プローブ結果がない場合だけ、ループ 1 周分を改めて抽出する。
+      let raw
+      if (probe.extracted && Array.isArray(probe.extracted.notes)) {
+        const endFrame = loopEndFrame + 1
+        const trimmed = []
+        for (const n of probe.extracted.notes) {
+          if (n.startFrame >= endFrame) continue
+          trimmed.push(n.endFrame > endFrame ? { ...n, endFrame } : n)
+        }
+        raw = {
+          ...probe.extracted,
+          notes: trimmed,
+          tempo: estimateTempo(trimmed, probe.playHz),
+        }
+      } else {
+        raw = format.extract(file, {
+          song: probe.song,
+          seconds: endSeconds,
+          removeDelay,
+          removeTomSweeps,
+          mergeMicroNotes,
+          splitReattacks,
+          splitRise,
+          riseSplitMode,
+        })
+      }
       result.delay = raw.delay
       const firstFrame = raw.notes.length ? raw.notes[0].startFrame : 0
       const introSeconds = Math.max(0, (loopStartFrame - firstFrame) / probe.playHz)
       const periodSeconds = probe.periodFrames / probe.playHz
       // 周回数: 通常のループ再生も自動曲送りも同じ「ループ回数」設定（1..20）を使う。
       // 選んだ N 周を聞かせた後、N+1 周目の冒頭からフェードアウトする
-      const repeatsWanted = normalizeLoopRepeats(loopRepeats) ?? exportLoopRepeats
+      const repeatsWanted = normalizeLoopRepeats(loopRepeats) ?? scoreSettings.loopRepeats
       // 自動曲送りは N 周の後に 3 秒続けて再生してからフェードアウトして次の曲へ進む。
       // 通常のループ再生は N+1 周目の冒頭からフェードアウトして停止する。
       // どちらもフェードアウト中も音が鳴るので、その分を含めて N+1 周以上を連結する
-      const fadeSeconds = exportFadeOut ? Math.max(0, exportFadeOutMs) / 1000 : 0
+      const fadeSeconds = scoreSettings.fadeOut ? Math.max(0, scoreSettings.fadeOutMs) / 1000 : 0
       const leadSeconds = fadeToNext ? AUTO_ADVANCE_FADE_LEAD_SECONDS : 0
       const extraRepeats = Math.max(
         1,
@@ -1938,6 +2405,8 @@ function buildScore(
       result.loop = {
         periodSeconds,
         loopStartSeconds: introSeconds,
+        // 譜面の 0 秒は最初の音符。原曲（NSF）の 0 秒とのずれ（最初の音符の位置）
+        sourceOffsetSeconds: firstFrame / probe.playHz,
         loopEndSeconds: (loopEndFrame - firstFrame) / probe.playHz,
         matchRate: probe.matchRate,
         // repeats は「聴かせるループ回数」（N 周の後にフェードアウト）。
@@ -1981,7 +2450,7 @@ function buildScore(
   const fallbackStopFrames = looplessLong
     ? Math.max(1, Math.round(SILENCE_STOP_SECONDS * info.playHz))
     : 0
-  const extracted = extractNsfNotes(file, {
+  const extracted = format.extract(file, {
     song: songNo,
     seconds: fallbackSeconds,
     stopOnSilenceFrames: fallbackStopFrames,
@@ -2028,8 +2497,10 @@ function safeMidiFileName(title) {
  */
 function handleMidiExport(body) {
   try {
-    const abs = resolveNsfFile(body.path)
-    const { file, info } = readNsfInfo(abs)
+    const abs = resolveFormatFile(body.path)
+    const { file, info, formatId } = readFileInfo(abs)
+    // MIDI 書き出しは選択中フォーマットの設定（音量・長さ・強弱・音符整理など）を使う
+    loadFormatSettings(formatId)
     const songNo = Number(body.song ?? info.startSong)
     if (!Number.isInteger(songNo) || songNo < 1 || songNo > 255) {
       return { ok: false, error: '曲番号が不正です。' }
@@ -2039,6 +2510,7 @@ function handleMidiExport(body) {
     if (!Number.isFinite(seconds)) seconds = DEFAULT_SECONDS
     seconds = Math.min(600, Math.max(1, seconds))
     const built = buildScore(file, info, songNo, {
+      format: formatId,
       loopMode,
       seconds,
       masterVolume: exportMasterVolume,
@@ -2127,7 +2599,10 @@ function handleQueueUpdate(body) {
   if (!playback.nsf || playback.song == null) {
     return { ok: false, error: '再生中の曲がありません。' }
   }
-  const q = normalizeAutoRequest(body.queue ?? body)
+  const q = normalizeAutoRequest(
+    body.queue ?? body,
+    formatSettings[normalizeFormat(playback.format ?? activeFormat)].loopRepeats,
+  )
   if (!q) return { ok: false, error: '再生キューが不正です。' }
   // 再生中の曲の位置を新しいキューから探す（見つからなければ差し替えない）
   let found = -1
@@ -2135,7 +2610,7 @@ function handleQueueUpdate(body) {
     const item = q.queue[i]
     if (item.song !== Number(playback.song)) continue
     try {
-      if (pathKey(resolveNsfFile(item.path)) === pathKey(playback.nsf)) {
+      if (pathKey(resolveFormatFile(item.path)) === pathKey(playback.nsf)) {
         found = i
         break
       }
@@ -2220,17 +2695,18 @@ async function handleStep(direction) {
  * 効果音系（10 秒以下）を飛ばし、最初に再生できる曲を再生する。
  */
 async function handlePlayQueued(body) {
-  const auto = normalizeAutoRequest(body.auto)
+  const queueFormat = normalizeFormat(body.format ?? formatFromPath(body.path))
+  const auto = normalizeAutoRequest(body.auto, formatSettings[queueFormat].loopRepeats)
   if (!auto) return handlePlay(body)
   // 起点: body の曲がキューにあればその位置、なければ auto.index
   let start = auto.index
   try {
-    const abs = resolveNsfFile(body.path)
+    const abs = resolveFormatFile(body.path)
     const song = Number(body.song)
     const found = auto.queue.findIndex((q) => {
       if (q.song !== song) return false
       try {
-        return pathKey(resolveNsfFile(q.path)) === pathKey(abs)
+        return pathKey(resolveFormatFile(q.path)) === pathKey(abs)
       } catch {
         return false
       }
@@ -2268,11 +2744,6 @@ async function handlePlay(body) {
   if (playback.sending) return { ok: false, error: '別の曲を送信中です。少し待ってください。' }
   // reapply: 設定変更を再生中の曲へ即時適用する（同じ曲を現在の設定で送り直す）
   const reapply = body.reapply === true
-  // 自動曲送りのコンテキスト: キュー再生のリクエスト、または再生中の自動送り（再適用時は維持）
-  const autoRequest = !reapply ? normalizeAutoRequest(body.auto) : null
-  const autoCtx = autoRequest ?? (reapply ? playback.autoAdvance : null)
-  // 再生キュー（前へ／次へ用）: 自動曲送り OFF でも、再生開始時にクライアントが送った曲順を保持する
-  const queueRequest = !reapply ? normalizeAutoRequest(body.queue ?? body.auto) : null
   let abs
   if (reapply) {
     if (!playback.nsf || playback.song == null) {
@@ -2281,12 +2752,22 @@ async function handlePlay(body) {
     abs = playback.nsf
   } else {
     try {
-      abs = resolveNsfFile(body.path)
+      abs = resolveFormatFile(body.path)
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
     }
   }
+  // 再生する曲のフォーマット（NSF / GBS ...）の設定を作業変数に読み込む
+  const formatId = reapply ? normalizeFormat(playback.format ?? formatFromPath(abs)) : formatFromPath(abs)
+  const playedSettings = loadFormatSettings(formatId)
+  const defaultRepeats = formatSettings[formatId].loopRepeats
+  // 自動曲送りのコンテキスト: キュー再生のリクエスト、または再生中の自動送り（再適用時は維持）
+  const autoRequest = !reapply ? normalizeAutoRequest(body.auto, defaultRepeats) : null
+  const autoCtx = autoRequest ?? (reapply ? playback.autoAdvance : null)
+  // 再生キュー（前へ／次へ用）: 自動曲送り OFF でも、再生開始時にクライアントが送った曲順を保持する
+  const queueRequest = !reapply ? normalizeAutoRequest(body.queue ?? body.auto, defaultRepeats) : null
 
+  const playStartedAt = Date.now()
   stopWatcher()
   playback.sending = true
   playback.error = null
@@ -2296,7 +2777,7 @@ async function handlePlay(body) {
       await restorePlayerVolume(body.restoreVolume ?? null)
       return { ok: true, canceled: true, path: abs, song: Number(body.song ?? 0) }
     }
-    const { file, info } = readNsfInfo(abs)
+    const { file, info } = readFileInfo(abs)
     const songNo = reapply ? playback.song : Number(body.song ?? info.startSong)
     if (!Number.isInteger(songNo) || songNo < 1 || songNo > 255) {
       throw new Error('曲番号が不正です。')
@@ -2305,6 +2786,7 @@ async function handlePlay(body) {
     // ただし手動で選んだ起点の曲（body.allowShort）は、短くてもスキップせずに再生する
     if (autoCtx && !reapply && autoCtx.skipShort && body.allowShort !== true) {
       const measured = measureShortTrack(file, songNo, {
+        format: formatId,
         removeDelay: exportRemoveDelay,
         removeTomSweeps: exportRemoveTomSweeps,
         mergeMicroNotes: exportMergeMicroNotes,
@@ -2351,7 +2833,7 @@ async function handlePlay(body) {
       const v = clampVolume(body.masterVolume)
       if (v !== exportMasterVolume) {
         exportMasterVolume = v
-        saveSettings()
+        saveFormatSettings(formatId)
       }
       masterVolume = v
     }
@@ -2363,7 +2845,7 @@ async function handlePlay(body) {
       const v = clampVolume(body.bassVolume)
       if (v !== exportBassVolume) {
         exportBassVolume = v
-        saveSettings()
+        saveFormatSettings(formatId)
       }
       bassVolume = v
     }
@@ -2371,7 +2853,7 @@ async function handlePlay(body) {
       const v = clampVolume(body.otherVolume)
       if (v !== exportOtherVolume) {
         exportOtherVolume = v
-        saveSettings()
+        saveFormatSettings(formatId)
       }
       otherVolume = v
     }
@@ -2381,7 +2863,7 @@ async function handlePlay(body) {
       if (v !== exportBassVolume || v !== exportOtherVolume) {
         exportBassVolume = v
         exportOtherVolume = v
-        saveSettings()
+        saveFormatSettings(formatId)
       }
       bassVolume = v
       otherVolume = v
@@ -2393,7 +2875,7 @@ async function handlePlay(body) {
       const v = clampDurationScale(body.durationScale)
       if (v !== exportDurationScale) {
         exportDurationScale = v
-        saveSettings()
+        saveFormatSettings(formatId)
       }
       durationScale = v
     }
@@ -2404,7 +2886,7 @@ async function handlePlay(body) {
       const v = clampLengthThreshold(body.lengthThreshold)
       if (v !== exportLengthThreshold) {
         exportLengthThreshold = v
-        saveSettings()
+        saveFormatSettings(formatId)
       }
       lengthThreshold = v
     }
@@ -2415,12 +2897,13 @@ async function handlePlay(body) {
       const v = clampKeyTranspose(body.keyTranspose)
       if (v !== exportKeyTranspose) {
         exportKeyTranspose = v
-        saveSettings()
+        saveFormatSettings(formatId)
       }
       keyTranspose = v
     }
 
     const built = buildScore(file, info, songNo, {
+      format: formatId,
       loopMode,
       loopRepeats,
       fadeToNext,
@@ -2442,9 +2925,10 @@ async function handlePlay(body) {
       riseSplitMode: exportRiseSplitMode,
       keyTranspose,
     })
+    const convertMs = Date.now() - playStartedAt
     const opNotes = built.opNotes
     if (!opNotes || !opNotes.length) {
-      throw new Error('この曲には矩形波1・矩形波2・三角波の音符がありません（効果音トラックの可能性があります）。')
+      throw new Error('この曲には演奏できる音符がありません（効果音トラックの可能性があります）。')
     }
     if (opNotes.length > MAX_NOTES) {
       throw new Error(`音符が多すぎます（${opNotes.length} 音、上限は ${MAX_NOTES} 音）。長さを短くしてください。`)
@@ -2475,7 +2959,8 @@ async function handlePlay(body) {
     // 曲の切り替え時は、前の曲の音量をフェードアウトしてから新しい譜面を送る（再適用時は除く）。
     // 自動曲送りで 3 秒後にフェードする場合は watcher が先にフェードし、restoreVolume に元の音量を入れてくる
     const skippedFade = reapply || body.skipFade === true
-    const fadedVolume = skippedFade ? null : await fadeOutPlayerVolume()
+    const fadedVolume = skippedFade ? null : await fadeOutPlayerVolume(playedSettings)
+    const sendStartedAt = Date.now()
     let res
     try {
       res = await callTool('play_music', playInput, 30000, {
@@ -2486,7 +2971,13 @@ async function handlePlay(body) {
       // 成功・失敗にかかわらず OpenPiano の音量を元に戻す
       await restorePlayerVolume(body.restoreVolume ?? fadedVolume)
     }
+    const sendMs = Date.now() - sendStartedAt
     if (!res.ok) throw new Error(res.error ?? 'play_music に失敗しました。')
+    if (!reapply) {
+      console.log(
+        `[play] ${title}: 変換 ${convertMs}ms / 送信 ${sendMs}ms / 音符 ${opNotes.length}${built.loop ? ` / ループ周期 ${built.loop.periodSeconds.toFixed(2)}s` : ''}`,
+      )
+    }
 
     // ブラウザの自動再生制限で音声が保留されたか（play_music が playing: false + sound を返す）。
     // OpenPiano のタブで一度クリック／再生すると解除される
@@ -2526,7 +3017,14 @@ async function handlePlay(body) {
       return { ok: true, canceled: true, path: abs, song: songNo }
     }
 
+    // 原曲に切り替えていた（ピアノをミュートしていた）場合は、新しい曲では音量を戻す
+    if (!reapply && playback.mutedVolume != null) {
+      const muted = playback.mutedVolume
+      playback.mutedVolume = null
+      await restorePlayerVolume(muted)
+    }
     playback.title = title
+    playback.format = formatId
     playback.nsf = abs
     playback.song = songNo
     playback.loop = built.loop
@@ -2570,12 +3068,12 @@ async function handlePlay(body) {
           })),
         }
       : null
-    playback.expression = exportPianoExpression
+    playback.expression = playedSettings.pianoExpression
       ? {
           enabled: true,
-          dynamic: exportPianoDynamic,
-          pedal: exportSustainPedal,
-          pedalStyle: exportSustainPedal ? exportPedalStyle : null,
+          dynamic: playedSettings.pianoDynamic,
+          pedal: playedSettings.sustainPedal,
+          pedalStyle: playedSettings.sustainPedal ? playedSettings.pedalStyle : null,
           pedals: built.pedals.length,
         }
       : { enabled: false, dynamic: null, pedal: false, pedalStyle: null, pedals: 0 }
@@ -2584,9 +3082,10 @@ async function handlePlay(body) {
     playback.error = null
     playback.lastAction = 'play'
 
-    if (autoCtx) startWatcher({ title, mode: 'next-on-end', fadeAtSeconds: playback.fadeAtSeconds })
-    else if (loopMode) {
-      startWatcher({ title, mode: 'restart-on-end', fadeAtSeconds: playback.fadeAtSeconds })
+    if (autoCtx) {
+      startWatcher({ title, mode: 'next-on-end', fadeAtSeconds: playback.fadeAtSeconds, formatId })
+    } else if (loopMode) {
+      startWatcher({ title, mode: 'restart-on-end', fadeAtSeconds: playback.fadeAtSeconds, formatId })
     }
 
     return {
@@ -2630,10 +3129,22 @@ async function handlePlay(body) {
 }
 
 /** 設定変更を再生中の曲へ即時適用する（同じ曲を新しい設定で送り直し、現在位置から再開） */
-async function handleReapply() {
+async function handleReapply(formatId = null) {
   if (playback.sending) return { ok: false, error: '別の曲を送信中です。少し待ってください。' }
   if (!playback.nsf || playback.song == null || !playback.title) {
     return { ok: true, skipped: true, reason: '再生中の曲がありません。' }
+  }
+  // 設定はフォーマット別なので、表示中（変更した）フォーマットと再生中の曲のフォーマットが違う場合は
+  // 再生中の曲へは適用しない（再生中の曲はその曲のフォーマットの設定のまま）
+  const changedFormat = formatId != null ? normalizeFormat(formatId) : activeFormat
+  const playingFormat = normalizeFormat(playback.format ?? formatFromPath(playback.nsf))
+  if (changedFormat !== playingFormat) {
+    const label = FORMATS[playingFormat]?.label ?? playingFormat
+    return {
+      ok: true,
+      skipped: true,
+      reason: `再生中の曲は ${label} のため、表示中の形式の設定変更は適用しません。`,
+    }
   }
   let st
   try {
@@ -2652,13 +3163,37 @@ async function handleReapply() {
 
 async function handleControl(body) {
   const action = String(body.action ?? '')
-  if (!['pause', 'play', 'restart', 'stop', 'seek', 'next', 'prev'].includes(action)) {
+  if (!['pause', 'play', 'restart', 'stop', 'seek', 'next', 'prev', 'mute', 'unmute'].includes(action)) {
     return { ok: false, error: '不明な操作です。' }
   }
   if (action === 'next' || action === 'prev') {
     return await handleStep(action === 'next' ? 1 : -1)
   }
   try {
+    // 原曲に切り替える間だけピアノをミュートする（再生は止めず、位置を合わせたまま戻せるようにする）
+    if (action === 'mute' || action === 'unmute') {
+      if (action === 'mute') {
+        try {
+          const st = await callTool('get_player_state', {}, 1500)
+          // すでにミュート済み（音量 0）なら、前に覚えた音量を上書きしない
+          if (st && st.ok !== false && Number.isFinite(st.volume) && st.volume > 0) {
+            playback.mutedVolume = st.volume
+          }
+        } catch {
+          // 音量が読めなくてもミュートはする
+        }
+        try {
+          await callTool('configure_player', { volume: 0 }, 1500)
+        } catch {
+          // 接続していないときは何もしない
+        }
+      } else {
+        const v = playback.mutedVolume
+        playback.mutedVolume = null
+        if (v != null) await restorePlayerVolume(v)
+      }
+      return { ok: true, muted: action === 'mute' }
+    }
     if (action === 'stop') {
       stopWatcher()
       // 自動曲送りも停止する（次回の再生では新しくキューが作られる）。
@@ -2666,7 +3201,8 @@ async function handleControl(body) {
       autoAdvanceEpoch++
       playback.autoAdvance = null
       // 停止時は音量をフェードアウトしてから一時停止し、音量を元に戻す（次回の再生に備える）
-      const fadedVolume = await fadeOutPlayerVolume()
+      const stopSettings = formatSettings[normalizeFormat(playback.format ?? activeFormat)]
+      const fadedVolume = await fadeOutPlayerVolume(stopSettings)
       try {
         await callTool('control_playback', { action: 'pause' }, 4000, {
           retryMs: TAB_RECONNECT_WAIT_MS,
@@ -2707,17 +3243,20 @@ async function handleControl(body) {
     }
     // 停止後に「再開」「先頭へ」を押したときも、自動曲送り・ループ設定が生きていれば監視を再開する
     if ((action === 'play' || action === 'restart') && playback.title && !watcher.active) {
+      const watchFormatId = normalizeFormat(playback.format ?? activeFormat)
       if (playback.autoAdvance) {
         startWatcher({
           title: playback.title,
           mode: 'next-on-end',
           fadeAtSeconds: playback.fadeAtSeconds,
+          formatId: watchFormatId,
         })
       } else if (playback.loopMode) {
         startWatcher({
           title: playback.title,
           mode: 'restart-on-end',
           fadeAtSeconds: playback.fadeAtSeconds,
+          formatId: watchFormatId,
         })
       }
     }
@@ -2799,24 +3338,66 @@ const server = createServer(async (req, res) => {
     const pathname = url.pathname
 
     if (req.method === 'GET' && pathname === '/api/state') {
-      return sendJson(res, await collectState())
+      return sendJson(res, await collectState(normalizeFormat(url.searchParams.get('format'))))
     }
     if (req.method === 'GET' && pathname === '/api/nsf') {
       return sendJson(res, handleNsfInfo(url.searchParams))
+    }
+    if (req.method === 'GET' && pathname === '/api/audio') {
+      // 原曲（NSF の音）を WAV で返す（ブラウザの <audio> で再生する）。
+      // シークできるように Range リクエストに対応する
+      const wav = handleOriginalAudio(url.searchParams)
+      const range = req.headers.range
+      const m = range ? /^bytes=(\d*)-(\d*)$/.exec(range) : null
+      if (m && (m[1] || m[2])) {
+        let start
+        let end
+        if (m[1] === '') {
+          // bytes=-N: 末尾から N バイト
+          start = Math.max(0, wav.length - Number(m[2]))
+          end = wav.length - 1
+        } else {
+          start = Number(m[1])
+          end = m[2] === '' ? wav.length - 1 : Math.min(Number(m[2]), wav.length - 1)
+        }
+        if (start > end || start >= wav.length) {
+          res.writeHead(416, { 'content-range': `bytes */${wav.length}` })
+          res.end()
+          return
+        }
+        const chunk = wav.subarray(start, end + 1)
+        res.writeHead(206, {
+          'content-type': 'audio/wav',
+          'content-length': String(chunk.length),
+          'content-range': `bytes ${start}-${end}/${wav.length}`,
+          'accept-ranges': 'bytes',
+          'cache-control': 'no-store',
+        })
+        res.end(chunk)
+        return
+      }
+      res.writeHead(200, {
+        'content-type': 'audio/wav',
+        'content-length': String(wav.length),
+        'accept-ranges': 'bytes',
+        'cache-control': 'no-store',
+      })
+      res.end(wav)
+      return
     }
     if (req.method === 'POST' && pathname === '/api/play') {
       return sendJson(res, await handlePlayQueued(await readBody(req)))
     }
     if (req.method === 'POST' && pathname === '/api/reapply') {
-      await readBody(req)
-      return sendJson(res, await handleReapply())
+      const body = await readBody(req)
+      return sendJson(res, await handleReapply(body.format))
     }
     if (req.method === 'POST' && pathname === '/api/control') {
       return sendJson(res, await handleControl(await readBody(req)))
     }
     if (req.method === 'POST' && pathname === '/api/dir/pick') {
-      await readBody(req)
-      return sendJson(res, await handlePickDir())
+      const body = await readBody(req)
+      return sendJson(res, await handlePickDir(normalizeFormat(body.format)))
     }
     if (req.method === 'POST' && pathname === '/api/dir') {
       return sendJson(res, handleDir(await readBody(req)))
@@ -2891,7 +3472,9 @@ server.on('error', (err) => {
 
 server.listen(GUI_PORT, GUI_HOST, () => {
   console.log(`NSF → OpenPiano GUI:  http://${GUI_HOST}:${GUI_PORT}/`)
-  console.log(`NSF ディレクトリ     :  ${BASE_DIR}`)
+  for (const f of FORMAT_DEFS) {
+    console.log(`${f.label} ディレクトリ      :  ${BASE_DIRS[f.id]}`)
+  }
   console.log(`OpenPiano URL        :  ${openpianoUrl}`)
   console.log(
     `OpenPiano MCP        :  ${
@@ -2904,31 +3487,24 @@ server.listen(GUI_PORT, GUI_HOST, () => {
             : `stdio・リポジトリ（${openpianoDir}${mcpPort != null ? `・ブリッジポート ${mcpPort}` : ''}）`
     }`,
   )
-  console.log(`マスター音量         :  ${Math.round(exportMasterVolume * 100)}%`)
-  console.log(`ベース音量           :  ${Math.round(exportBassVolume * 100)}%`)
-  console.log(`その他の音量         :  ${Math.round(exportOtherVolume * 100)}%`)
-  console.log(`音の長さ倍率         :  ${Math.round(exportDurationScale * 100)}%`)
-  console.log(`カット対象外しきい値 :  ${exportLengthThreshold} 拍（4分音符 = 1）`)
-  console.log(
-    `ピアノ表現           :  ${exportPianoExpression ? `有効（強弱 ${exportPianoDynamic} / ペダル ${exportSustainPedal ? exportPedalStyle : 'なし'} / 揺らぎ +0〜${exportTimingHumanizeMs}ms）` : '無効'}`,
-  )
-  console.log(`ディレイ除去         :  ${exportRemoveDelay ? '有効（矩形波2chの遅延重複を除去）' : '無効'}`)
-  console.log(
-    `下降スイープ除去     :  ${exportRemoveTomSweeps ? '有効（矩形波1・2・三角波のタム・バスドラ等の下降スイープを除去）' : '無効'}`,
-  )
-  console.log(
-    `同音再アタックの分割 :  ${exportSplitReattacks ? '有効（ゼルダ等の同音連打を別の音符に分割）' : '無効'}`,
-  )
-  console.log(
-    `音量上昇の同音分割   :  ${exportRiseSplit ? `有効（方式 ${riseSplitModeLabel(exportRiseSplitMode)}）` : '無効'}`,
-  )
-  console.log(
-    `微小音符の融合       :  ${exportMergeMicroNotes ? '有効（前後どちらか 5 フレーム以下の同音継続を 1 音に融合）' : '無効'}`,
-  )
-  console.log(`フェードアウト       :  ${exportFadeOut ? `有効（曲の切り替え・停止時に ${exportFadeOutMs}ms）` : '無効'}`)
-  console.log(
-    `キーの上下           :  ${exportKeyTranspose === 0 ? '原調（0 半音）' : `${exportKeyTranspose > 0 ? '+' : ''}${exportKeyTranspose} 半音`}`,
-  )
+  // 再生・音の設定はフォーマット別（NSF / GBS ...）に保存されている
+  console.log('設定（フォーマット別）:')
+  for (const f of FORMAT_DEFS) {
+    const fs = formatSettings[f.id]
+    const keyLabel =
+      fs.keyTranspose === 0
+        ? '原調'
+        : `${fs.keyTranspose > 0 ? '+' : ''}${fs.keyTranspose} 半音`
+    console.log(
+      `  [${f.label}] マスター ${Math.round(fs.masterVolume * 100)}% / ベース ${Math.round(fs.bassVolume * 100)}% / その他 ${Math.round(fs.otherVolume * 100)}% / 長さ ${Math.round(fs.durationScale * 100)}% / しきい値 ${fs.lengthThreshold} 拍 / キー ${keyLabel} / 原曲 ${Math.round(fs.originalVolume * 100)}%`,
+    )
+    console.log(
+      `         ピアノ表現 ${fs.pianoExpression ? `有効（${fs.pianoDynamic} / ペダル ${fs.sustainPedal ? fs.pedalStyle : 'なし'} / 揺らぎ +0〜${fs.timingHumanizeMs}ms）` : '無効'} / ディレイ除去 ${fs.removeDelay ? '有効' : '無効'} / 下降スイープ除去 ${fs.removeTomSweeps ? '有効' : '無効'} / 同音再アタック分割 ${fs.splitReattacks ? '有効' : '無効'} / 音量上昇分割 ${fs.riseSplit ? `有効（方式 ${fs.riseSplitMode}）` : '無効'} / 微小音符融合 ${fs.mergeMicroNotes ? '有効' : '無効'}`,
+    )
+    console.log(
+      `         自動曲送り ${fs.autoAdvance ? `有効（シャッフル ${fs.shufflePlay ? '有効' : '無効'} / 効果音除外 ${fs.skipShortTracks ? '有効' : '無効'} / ループ ${fs.loopRepeats} 周）` : '無効'} / フェードアウト ${fs.fadeOut ? `有効（${fs.fadeOutMs}ms）` : '無効'}`,
+    )
+  }
   // 起動時に MCP サーバー（と WS ブリッジ 4177）を立ち上げておく
   ensureMcp()
     .then(() => console.log(`MCP サーバー起動済み（モード: ${mcp?.mode}）`))
@@ -2960,12 +3536,14 @@ function printHelp() {
 
 オプション:
   --dir PATH         NSF を探すディレクトリ（既定: ${resolve(ROOT_DIR, 'nsffile_sample')}）
+  --gbs-dir PATH     GBS を探すディレクトリ（既定: ${DEFAULT_GBS_DIR}）
   --port N            GUI サーバーのポート（既定: 5180）
   --openpiano DIR     OpenPiano リポジトリのパス（stdio の repo 起動用。指定した場合は起動方法を repo にする。既定: ${DEFAULT_OPENPIANO_DIR}）
   --mcp-launch M      stdio の起動方法: npx（npx -y openpiano・clone 不要）・embedded（同梱の openpiano・Node.js/npx 不要）・repo（OpenPiano リポジトリの packages/mcp/src/cli.ts）
   --openpiano-url U   「OpenPiano と接続」ボタンで開く URL（起動時は settings.json より優先。既定: ${DEFAULT_OPENPIANO_URL}）
   --open-browser      起動後（MCP ブリッジの起動待ちの後）に OpenPiano の URL を既定のブラウザで開く
   ※ URL・MCP 接続（stdio（npx / embedded / repo）/ http・リポジトリ・ポート・HTTP URL）は画面右上の「設定」からも変更できます（settings.json に保存）
+  ※ 音量・音の長さ・ピアノ表現・音符整理・自動曲送り・フェード・キーなどの再生設定はファイル形式（NSF / GBS 等）ごとに別々に保存されます
   --bass-volume V     ベース音量 0〜1（既定: 0.5 = 50%。settings.json があればそちらを優先）
   --other-volume V    ベース以外の音量 0〜1（既定: 0.5 = 50%。settings.json があればそちらを優先）
   --volume V          旧オプション: ベース・その他の両方に同じ音量を設定

@@ -3,3 +3,4 @@ node_modules/
 out/
 favorites.json
 settings.json
+gbs-core/build/

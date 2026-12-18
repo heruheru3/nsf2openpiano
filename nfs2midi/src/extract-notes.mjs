@@ -1,9 +1,10 @@
-// NSF から 3 チャンネルの音符を抽出して表示・JSON 保存する CLI
-// 使い方: node src/extract-notes.mjs [nsf] [--song N] [--seconds 30] [--json out.json] [--limit 30]
+// NSF / GBS から音符を抽出して表示・JSON 保存する CLI
+// 使い方: node src/extract-notes.mjs [nsf/gbs] [--song N] [--seconds 30] [--json out.json] [--limit 30]
 import { readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { parseCliArgs, resolveNsfPath } from './lib/args.mjs'
 import { extractNsfNotes, midiToName, toOpenPianoNotes } from './extract.mjs'
+import { extractGbsNotes } from './gbs-extract.mjs'
 
 const opts = parseCliArgs(process.argv.slice(2))
 const nsfPath = resolveNsfPath(opts)
@@ -12,11 +13,12 @@ const song = opts.song != null ? Number(opts.song) : undefined
 const seconds = opts.seconds != null ? Number(opts.seconds) : 30
 const limit = opts.limit != null ? Number(opts.limit) : 30
 
-const result = extractNsfNotes(file, { song, seconds })
+const isGbs = nsfPath.toLowerCase().endsWith('.gbs')
+const result = isGbs ? extractGbsNotes(file, { song, seconds }) : extractNsfNotes(file, { song, seconds })
 const { info, playHz, notes, stats } = result
 const opNotes = toOpenPianoNotes(notes, playHz)
 
-console.log(`NSF: ${nsfPath}`)
+console.log(`${isGbs ? 'GBS' : 'NSF'}: ${nsfPath}`)
 console.log(`曲: ${info.title} / ${info.artist} / song ${result.song}（全 ${info.songs} 曲）`)
 console.log(`抽出時間: ${result.seconds}s  playHz: ${playHz.toFixed(4)}  フレーム数: ${stats.frames}`)
 console.log('\nチャンネル別:')
@@ -49,6 +51,7 @@ console.log(`\n最大同時発音数（全チャンネル合計）: ${maxPolypho
 if (opts.json) {
   const outPath = resolve(String(opts.json))
   const payload = {
+    format: isGbs ? 'gbs' : 'nsf',
     source: nsfPath,
     title: info.title,
     artist: info.artist,

@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// NSF → OpenPiano 中間アプリ
-// NSF の矩形波1・矩形波2・三角波チャンネルを抽出し、MCP 経由で OpenPiano に送って再生する。
+// NSF / GBS → OpenPiano 中間アプリ
+// NSF（NES 音楽）の矩形波1・矩形波2・三角波、GBS（ゲームボーイ音楽）の矩形波1・矩形波2・ウェーブを抽出し、
+// MCP 経由で OpenPiano に送って再生する。
 //
-// --loop を付けると、NSF のループ周期を自動検出して、MCP 接続を維持したまま流しっぱなし再生する。
+// --loop を付けると、曲のループ周期を自動検出して、MCP 接続を維持したまま流しっぱなし再生する。
 //
 // 使い方:
-//   node nsf2openpiano.mjs [NSFファイル] [オプション]
+//   node nsf2openpiano.mjs [NSF/GBSファイル] [オプション]
 import { readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { parseCliArgs, resolveNsfPath } from './src/lib/args.mjs'
@@ -13,10 +14,13 @@ import {
   extractNsfNotes,
   toOpenPianoNotes,
   recalculateStats,
+  dropExtremeLowNotes,
   DEFAULT_RISE_SPLIT_MODE,
   normalizeRiseSplitMode,
 } from './src/extract.mjs'
 import { detectNsfLoop, buildLoopedNotes, LOOP_REPEATS } from './src/loop-detect.mjs'
+import { parseGbsHeader, extractGbsNotes, detectGbsLoop } from './src/gbs-extract.mjs'
+import { parseNsf } from '@xromdev/nsf'
 import {
   applyPianoExpression,
   PIANO_DYNAMICS,
@@ -71,6 +75,11 @@ try {
   process.exit(1)
 }
 const file = new Uint8Array(readFileSync(nsfPath))
+// 拡張子でフォーマットを判定する（NSF / GBS。将来 GBS 以外も増やす場合はここに追加）
+const isGbs = nsfPath.toLowerCase().endsWith('.gbs')
+const formatApi = isGbs
+  ? { id: 'gbs', label: 'GBS', parseFile: parseGbsHeader, extract: extractGbsNotes, detectLoop: detectGbsLoop }
+  : { id: 'nsf', label: 'NSF', parseFile: parseNsf, extract: extractNsfNotes, detectLoop: detectNsfLoop }
 const song = opts.song != null ? Number(opts.song) : undefined
 const seconds = opts.seconds != null ? Number(opts.seconds) : 30
 const loopMode = Boolean(opts.loop)
@@ -135,9 +144,8 @@ const riseSplitMode =
 const keyTranspose = opts.key != null ? clampKeyTranspose(opts.key) : 0
 
 if (opts.list) {
-  const { parseNsf } = await import('@xromdev/nsf')
-  const info = parseNsf(file)
-  console.log(`${info.title} / ${info.artist}（全 ${info.songs} 曲、開始曲 ${info.startSong}）`)
+  const info = formatApi.parseFile(file)
+  console.log(`${formatApi.label}: ${info.title} / ${info.artist}（全 ${info.songs} 曲、開始曲 ${info.startSong}）`)
   for (let s = 1; s <= info.songs; s++) console.log(`  song ${s}`)
   process.exit(0)
 }
@@ -151,6 +159,10 @@ let pedals = []
 
 /** OpenPiano 形式の音符にピアノ表現（自動強弱・サスティンペダル）を付ける */
 function finalizeNotes(notesForOpenPiano, sourceNotes, tempo) {
+  // 極端に低い音（ピアノで意味のある音にならない）は送信しない
+  const low = dropExtremeLowNotes(notesForOpenPiano, sourceNotes)
+  notesForOpenPiano = low.opNotes
+  sourceNotes = low.sourceNotes
   // ピアノ表現がオンのときは piano-velocity の強弱（1..127→0..1）にマスター音量を掛ける。
   // ベース／その他の音量（bassVolume / otherVolume）はオフのときだけ有効
   const expr = applyPianoExpression(notesForOpenPiano, sourceNotes, {
@@ -173,7 +185,7 @@ if (loopMode) {
   )
   let probe
   try {
-    probe = detectNsfLoop(file, {
+    probe = formatApi.detectLoop(file, {
       song,
       probeLengths,
       removeDelay,
@@ -184,7 +196,7 @@ if (loopMode) {
       riseSplitMode,
     })
   } catch (err) {
-    console.error('NSF の解析に失敗しました:', err instanceof Error ? err.message : err)
+    console.error(`${formatApi.label} の解析に失敗しました:`, err instanceof Error ? err.message : err)
     process.exit(1)
   }
   if (probe.found) {
@@ -192,7 +204,7 @@ if (loopMode) {
     const loopEndFrame = probe.loopStartFrame + probe.periodFrames
     const endSeconds = Math.min(probe.seconds, (loopEndFrame + 1) / probe.playHz)
     // 検出したループに合わせて、イントロ + ループ 1 周分の音符を取り出す
-    const raw = extractNsfNotes(file, {
+    const raw = formatApi.extract(file, {
       song: probe.song,
       seconds: endSeconds,
       removeDelay,
@@ -240,7 +252,7 @@ if (loopMode) {
     )
   } else {
     console.log('ループを検出できませんでした。先頭から曲末まで再生し、終わったら最初から繰り返します。')
-    extracted = extractNsfNotes(file, {
+    extracted = formatApi.extract(file, {
       song,
       seconds,
       removeDelay,
@@ -265,7 +277,7 @@ if (loopMode) {
   }
 } else {
   try {
-    extracted = extractNsfNotes(file, {
+    extracted = formatApi.extract(file, {
       song,
       seconds,
       removeDelay,
@@ -276,7 +288,7 @@ if (loopMode) {
       riseSplitMode,
     })
   } catch (err) {
-    console.error('NSF の抽出に失敗しました:', err instanceof Error ? err.message : err)
+    console.error(`${formatApi.label} の抽出に失敗しました:`, err instanceof Error ? err.message : err)
     process.exit(1)
   }
   opNotes = finalizeNotes(
@@ -295,7 +307,7 @@ if (loopMode) {
 
 const { info, playHz, stats } = extracted
 
-console.log(`NSF: ${nsfPath}`)
+console.log(`${formatApi.label}: ${nsfPath}`)
 console.log(`曲: ${info.title} / ${info.artist} / song ${extracted.song}（全 ${info.songs} 曲）`)
 console.log(
   `テンポ: ${extracted.tempo?.bpm != null ? `${extracted.tempo.bpm} BPM（4分音符 ${extracted.tempo.beatSeconds}s）` : '不明'}` +
@@ -312,7 +324,7 @@ if (pianoExpression) {
     `ピアノ表現: 有効（強弱 ${pianoDynamic} / サスティンペダル ${sustainPedal ? `${pedalStyle}（${pedals.length} 区間）` : 'なし'} / アタック揺らぎ +0〜${timingHumanizeMs}ms）  ※強弱はピアノ表現、全体音量はマスター音量を使用（ベース／その他の倍率は使用しません）`,
   )
 } else {
-  console.log('ピアノ表現: 無効（NSF の音量と上の音量倍率を使用）')
+  console.log(`ピアノ表現: 無効（${formatApi.label} の音量と上の音量倍率を使用）`)
 }
 if (loop) {
   console.log(
@@ -399,7 +411,7 @@ if (extracted.delay) {
 
 if (!opNotes.length) {
   console.error(
-    'この曲には矩形波1・矩形波2・三角波の音符がありません（効果音トラックの可能性があります）。',
+    'この曲には演奏できる音符がありません（効果音トラックの可能性があります）。',
   )
   process.exit(1)
 }
@@ -416,6 +428,7 @@ if (opts.json) {
     outPath,
     JSON.stringify(
       {
+        format: formatApi.id,
         source: nsfPath,
         title: info.title,
         artist: info.artist,
@@ -599,13 +612,13 @@ async function runLoopWatcher(mcp, { title, pollMs = 50 }) {
 }
 
 function printHelp() {
-  console.log(`NSF → OpenPiano 中間アプリ
+  console.log(`NSF / GBS → OpenPiano 中間アプリ
 
 使い方:
-  node nsf2openpiano.mjs [NSFファイル] [オプション]
+  node nsf2openpiano.mjs [NSF/GBSファイル] [オプション]
 
 オプション:
-  --song N         曲番号（1 始まり。既定: NSF ヘッダの開始曲）
+  --song N         曲番号（1 始まり。既定: ヘッダの開始曲）
   --seconds S      抽出する長さ（秒。既定: 30。--loop 時は未使用）
   --master-volume V  マスター音量 0〜1（ベース・その他のバランスを保ったまま全体の velocity に掛ける。既定: 1 = 100%）
   --bass-volume V  ベース音量 0〜1（velocity に掛ける倍率。既定: 0.5 = 50%）
@@ -626,11 +639,11 @@ function printHelp() {
   --no-split-reattacks    同音の再アタック（再トリガー書き込み・周波数下位レジスタの書き直し・単発の音量ジャンプ。例: ゼルダの同音連打）で音符を分割しない（既定: 分割する）
   --no-rise-split         音量の段階上昇（複数フレームかけての上げ直し。例: Final Fantasy 1 のスウェル）による同音分割を行わない（既定: 行う）
   --rise-split-mode M     音量上昇による同音分割の方式 A/B/C（既定: C。A=+2 以上の上昇を含む / B=A かつ 4 フレーム以内 / C=A かつ 3 フレーム以内に +6 到達）
-  --loop           NSF のループを自動検出し、イントロ + ループ 3 周を連結して流しっぱなし再生（MCP 接続を維持）
+  --loop           NSF / GBS のループを自動検出し、イントロ + ループ 3 周を連結して流しっぱなし再生（MCP 接続を維持）
   --loop-repeats N --loop 時に連結する周回数（1〜20。既定: 3）
   --probe S        --loop のループ検出に使うエミュレーション長（秒）。未指定時は 120 秒 → 見つからなければ 240 秒
-  --title T        OpenPiano に表示するタイトル（既定: "<NSFタイトル> - Song N"）
-  --list           NSF の曲数を一覧表示して終了
+  --title T        OpenPiano に表示するタイトル（既定: "<タイトル> - Song N"）
+  --list           曲数を一覧表示して終了
   --no-autoplay    ロードのみ（自動再生しない）
   --dry-run        抽出結果だけ表示し、MCP には接続しない
   --json FILE      抽出結果（notes と OpenPiano 用 notes）を JSON に保存

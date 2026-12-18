@@ -1,10 +1,99 @@
 # HANDOFF
 
 ## 【最終ゴール】
-NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を抽出し、MCP で接続した OpenPiano に送って再生する中間アプリを動かす。ループ曲は自動検出して流しっぱなし再生できるようにする。NSF 一覧→NSF 選択→曲選択→再生を行う GUI アプリを提供する。矩形波2chで同じ旋律を遅らせて重ねるディレイ（エコー）は遅れて鳴る側の音符を自動除去して演奏しやすくする。
+NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波と、GBS（ゲームボーイサウンド）の矩形波1・矩形波2・ウェーブを抽出し、MCP で接続した OpenPiano に送って再生する中間アプリを動かす。ループ曲は自動検出して流しっぱなし再生できるようにする。ファイル形式（NSF / GBS、今後増える予定）をタブで切り替えられる一覧→曲選択→再生の GUI アプリを提供する。矩形波2chで同じ旋律を遅らせて重ねるディレイ（エコー）は遅れて鳴る側の音符を自動除去して演奏しやすくする。
 
 ## 【完了したこと】
-- `openpiano/` に qiao/openpiano を配置・セットアップ済み
+- **今回の変更: GBS の ugetab「0x44（VBlank + Timer 併用）」曲のテンポ半分バグを修正**
+  - ユーザー指摘: `SD Gundam Gaiden - Lacroan Heroes (1990)(Bandai).gbs` 1 曲目が原曲の 1/2 くらいのスピード
+  - 原因: この GBS はヘッダ TMA=0xDC・TAC=0x44（ugetab 拡張の VBlank + Timer 併用。タイマーは (256-220)*1024 = 36864 サイクル ≈ 113.8Hz）。GBS 側のコードは VBlank フック(load+0x40)で 0xC030=1、タイマーフック(load+0x48)で 0xC031=1 を立て、play(0x3EE0) が 0xC030 なら音楽ルーチン 0x4000、0xC031 なら 0x4B34（タイマー駆動のシーケンサ）を呼ぶ構造。ところが gbsplay（libgbs）の ugetab 分岐は「VBlank ベクタから play を呼ぶ」だけで、タイマーベクタは フック(load+0x48) を呼んで reti するだけ（gbs.c に「ugetab is not well-spec'd, unclear where to call play from」とコメントあり）。そのため 0x4B34 が 1 フレームに 1 回（約 60Hz）しか呼ばれず、タイマー本来の約 114Hz から見て約半分のテンポになっていた（抽出のフレーム間隔で pulse1 の音程変化が 24 フレーム → 正しくは 12〜13 フレーム）
+  - 修正（`gbs-core/bridge.c` の `b_patch_ugetab_timer`）: GBS を開いた直後（b_open_internal）に、ヘッダ TAC が ugetab 拡張かつ timer 併用の通常速（`(tac & 0xf8) == 0x40 && (tac & 0x04) && !(tac & 0x80)` → 0x44〜0x47）のときだけ、ROM のタイマーベクタ 0x50 を「call load+0x48（タイマーフック）; call play; reti」に書き換える（VBlank とタイマーの両方から play が呼ばれる）。標準 timer 駆動（0x04 等）・CGB 倍速指定付き（0xc4 等）・通常 VBlank（0x00 等）は変更しない
+  - 検証:
+    - Lacroan Heroes 曲1（15 秒）: 修正前 1231 音・pulse1 の音程変化間隔 24 フレーム → 修正後 1395 音・間隔 12〜13 フレーム（約 2 倍速）。歌2等も同様
+    - 同じ TAC 0x44 の `SD Sengokuden - Kunitori Monogatari (1989)(Bandai).gbs` 曲1: 176 音 → 365 音（同じ Bandai ドライバのため同時に修正された）
+    - 影響対象は Z:\Music\Gameboy 749 ファイル中 4 件（0x44: Lacroan Heroes / SD Sengokuden / Xtreme Sports、0xc4: Little Nicky）。0xc4 は対象外とし Little Nicky は修正前と同じ 552 音のまま、Xtreme Sports は曲1 が元から 0 音（曲2 は 35 音）で変化なし
+    - 回帰: Super Mario Land 2 曲1 15 秒 354 音、2nd Space 曲1 162 音、Dimension of Miracles 1295 音、Alleyway 120 音、NSF 回帰なし（抽出結果の変化なし）
+    - デバッグ用に `gbsc_debug_irq_count(which)`（0=タイマー, 1=VBlank の割り込み回数）を WASM から公開。Lacroan Heroes の 60 フレームで timer 108 回 / VBlank 60 回（TMA/TAC 再設定により公称 113.8Hz よりやや少なめ）
+  - 注意: この 2 ファイルはドライバが毎フレーム NR14 トリガー（bit7）を書くため、音符検出では同音が 1 フレームごとに再トリガー分割される（1 音が 8〜20 音の塊になる）。テンポは直ったが OpenPiano では細かい同音連打として送られる（音は鳴る。必要なら同音リトリガー塊の融合を別途検討）
+  - `gbs-core/build.mjs` に `gbsc_debug_irq_count` の export を追加。GUI サーバーを再起動して新しい wasm を読み込ませる
+- **今回の変更: 再生・音の設定を NSF / GBS で分離保存**
+  - ユーザー要望「その他設定は、NSF と GBS で保存パラメータは分けましょう」への対応
+  - `settings.json` の新形式: 共通設定（`openpianoUrl` / `mcpMode` / `mcpLaunch` / `openpianoDir` / `mcpPort` / `mcpHttpUrl`）をトップレベルに置き、再生・音の設定 24 項目（`masterVolume` / `bassVolume` / `otherVolume` / `durationScale` / `lengthThreshold` / `pianoExpression` / `pianoDynamic` / `sustainPedal` / `pedalStyle` / `timingHumanizeMs` / `removeDelay` / `removeTomSweeps` / `mergeMicroNotes` / `splitReattacks` / `riseSplit` / `riseSplitMode` / `autoAdvance` / `shufflePlay` / `skipShortTracks` / `loopRepeats` / `fadeOut` / `fadeOutMs` / `keyTranspose` / `originalVolume`）を `formats: { nsf: {...}, gbs: {...} }` に分けて保存。接続設定は全フォーマット共通
+  - 旧フラット形式は NSF として読み込み、GBS には初回だけ同じ値をコピーして引き継ぐ（ユーザーの現在値 masterVolume 0.9 / key -1 / autoAdvance true / shuffle true / timingHumanizeMs 5 / fadeOutMs 800 等は両フォーマットにコピー済み。settings.json は次に設定を変更したときに新形式で書き出される）。CLI 起動オプション（`--master-volume`・`--no-remove-delay` 等）は全フォーマットに適用
+  - `gui-server.mjs`: `parseFormatSettings` を追加し `loadSettings` を新形式対応に。`formatSettings = { nsf, gbs }` を正とし、24 個のグローバル変数（`export...`）は操作中のフォーマット設定の作業用コピーに変更。`loadFormatSettings(formatId)` / `captureFormatSettings(formatId)` / `saveFormatSettings(formatId)` を追加（`saveFormatSettings` = capture + saveSettings）。`settingsPayload(formatId)` は指定フォーマットの保存設定 + 共通設定を返す（`activeFormat` は /api/state?format= で更新されるフォールバック）
+    - 設定変更 API（handleVolumes / handleDuration / handleThreshold / handleKey / handleAutoAdvance / handleNoteEdit / handleExpression / handleFade）は `body.format`（省略時 activeFormat）を対象に `loadFormatSettings` → 変更 → `saveFormatSettings(formatId)` → `settingsPayload(formatId)`
+    - `collectState(fmt)` は `settingsPayload(fmt)` を返す（state 取得で作業変数を切り替えないので、バックグラウンドの再生・ウォッチャーと混線しない）
+    - `handlePlay` は path / playback.format から `formatId` を決めて冒頭で `loadFormatSettings(formatId)`。body の音量等の上書き保存は `saveFormatSettings(formatId)`。await 後の表示（`playback.expression`）と `fadeOutPlayerVolume(playedSettings)`・`startWatcher({ formatId })` はそのフォーマットの設定オブジェクトを直接渡す
+    - `handleControl` の停止フェード・ウォッチャー再開は `playback.format` の設定を使用。`buildScore` の揺らぎ・ループ回数・フェード秒も `formatSettings[formatId]` を直接参照。`handleMidiExport` は読み込んだファイルの `formatId` の設定で書き出す。`normalizeAutoRequest` は既定のループ回数を引数で受け取る
+    - 起動ログはフォーマットごとの設定概要（[NSF] / [GBS] ...）を出力。起動ヘルプに設定が形式別保存である注記を追加
+  - `public/app.js`: 設定変更系 API（/api/volumes, /api/duration, /api/threshold, /api/key, /api/auto-advance, /api/note-edit, /api/expression, /api/fade, /api/midi, /api/play, /api/queue, /api/mcp）とピアノロール URL に `format: ui.format`（またはパスの形式）を付与。フォーマット切替時は state の settings から全コントロール（音量・長さ・強度・ピアノ表現・音符整理・自動送り・ループ回数・フェード・キー・原曲音量）が applyState で新しい形式の値に同期される
+  - 検証（一時データディレクトリにユーザー settings.json のコピーを使用）:
+    - 初期表示: NSF / GBS とも master 0.9・key -1・autoAdvance true・loopRepeats 3（フラット形式からコピー移行）
+    - GBS のマスター音量を 0.55 に変更 → NSF は 0.9 のまま、GBS のみ 0.55。NSF のキーを 0 に変更 → GBS は -1 のまま。GBS のピアノ表現 OFF・ループ 5 周 → NSF は有効・3 周のまま
+    - 保存ファイル: トップレベルに共通設定 6 キー + `formats.nsf` / `formats.gbs`（24 項目ずつ）。再起動後も nsf 0.9/0/有効/3 周、gbs 0.55/-1/無効/5 周が維持されることを確認
+    - format 未指定の設定 API は直前に表示したフォーマット（/api/state?format=）を更新。GBS / NSF の MIDI 書き出しも各フォーマットの設定で成功（2nd Space 162 音、Dragon Warrior 65 音）
+    - ブラウザ UI（テストサーバー、新規タブ→閉じる）: NSF タブで 90%・キー 0・表現 ON・3 周、GBS タブで 44%・キー -1・表現 OFF・5 周が表示され、GBS で setVolumes(0.33) すると GBS のみ 0.33・NSF は 0.9 のまま。コンソールエラーなし
+  - `/api/reapply` は body.format（表示中フォーマット）を受け取り、再生中の曲のフォーマットと違う場合は「その曲のフォーマットの設定ではない」として適用せずスキップ（再送しない）
+  - 注意（編集メモ）: gui-server.mjs の旧「マスター音量」等の起動ログはフォーマット別サマリーに置き換え済み。settings.json は設定変更時に新形式で保存される
+  - GUI サーバーを新コードで再起動（PID は `gui-server.log` ではなく起動ログ/プロセス一覧で確認）
+- **今回の変更: 再生開始までの待ち時間を短縮（GBS 最適化・ループ検出の無駄取り・UI の再生優先）**
+  - 背景: ユーザー指摘「曲を選択して、曲が始まるまでが長い」。GBS は再生開始までに (1) ピアノロール用 `/api/midi`（120 秒抽出）が先にサーバーへ届き、(2) 再生の `buildScore` でループ検出（120 秒 → 240 秒プローブ）→ ループ 1 周分の再抽出、が直列に走っていた
+  - **GBS コアのヘッドレス APU（`gbs-core/bridge.c`）**: 音符抽出には波形生成（`gb_sound` の div_ctr / duty_ctr / lvl・impulse 合成・音声バッファ）が不要なので、抽出時は 512Hz（2048 サイクル）ごとに `sequencer_step` を呼ぶだけの `gb_sound_headless` に差し替え（`gbhw.c` を `#define gb_sound gb_sound_full` で include し、`b_headless` フラグで原曲プレビュー時は通常版を使用）。エンベロープ・スイープ・レングス・NRx4 トリガー・NR51 パンは io_put / sequencer_step が更新するため音符検出結果は不変
+  - **WASM ビルド**: `build.mjs` を `-O3` + `-flto` に変更（さらに約 10〜15% 高速化）
+  - **120 秒抽出の実測**: SML2 1143ms → 152ms（wasm+state）、Dimension 1901ms → 133ms、Alleyway 1652ms → 91ms、2nd Space は 86ms。15 秒抽出は SML2 49ms / 2nd Space 21ms / Dimension 62ms
+  - **テンポ推定の高速化（`src/extract.mjs`）**: `estimateTempo` の重み `exp(-(r/1.2)^2)` を 0.02 フレーム刻みのルックアップテーブルにして Math.exp 呼び出しを削減（Dimension 120 秒で 428ms → 193ms、SML2 114ms → 56ms）。BPM の結果は従来と一致（SML2 149.3 / DQ1 125 / 2nd Space 142.2 を確認）
+  - **ループ検出プローブではテンポ推定を省略**（`finalizeDetectedNotes` の `options.skipTempo`。`detectNsfLoop` / `detectGbsLoop` のプローブ抽出に指定）
+  - **プローブの増分エミュレーション（`src/gbs-extract.mjs`）**: `traceGbsFrames` が前回の states/writes/core を引き継いで続きから進められるようにし、`detectGbsLoop` の 120 秒 → 240 秒プローブで先頭 120 秒を二重に回さない。無音・停止で打ち切った場合（`finished`）はそれ以上プローブせず打ち切る（単発曲は 120 秒プローブのみで終了）。`extractGbsNotes` は内部の `finalizeGbsExtraction` を共用
+  - **プローブ抽出結果の再利用（`detectNsfLoop` / `detectGbsLoop` と `gui-server.mjs` の `buildScore`）**: detect 関数の戻り値に `extracted` を追加し、`buildScore` のループ検出成功時はプローブで抽出済みの音符をループ終端（`loopEndFrame + 1`）でクリップして再利用（ループ 1 周分の再抽出を廃止。tempo はクリップ後の音符から `estimateTempo` で再計算）。`extracted` がない場合のみ従来どおり再抽出
+  - **UI: 再生をピアノロールより優先（`public/app.js`）**: `updatePianoRoll` は取得開始を次のタスクへ遅らせ、再生リクエスト処理中（`ui.busy`）は 100ms ごとに後回しにして再生完了後に `updatePianoRollNow` を実行。曲クリック時に `/api/play` が `/api/midi` より先にサーバーへ届く。ピアノロールの読み込み自体は確認済み（曲 1 → 曲 2 切替で blob URL 設定、コンソールエラーなし）
+  - **サーバーログ（`gui-server.mjs`）**: 再生成功時に `[play] 曲名: 変換 Xms / 送信 Yms / 音符 N / ループ周期 Ss` を出力（変換＝抽出〜ピアノ表現まで、送信＝play_music の応答待ち）。残りの待ち時間が変換か OpenPiano 側のロードかを切り分けられる
+  - **検証（テスト用サーバー 5199・POST /api/midi の所要時間）**:
+    - GBS SML2 loop=1: 2462ms → 384ms → 315ms（プローブ再利用後）。loop=0 120 秒: 262ms
+    - GBS Dimension of Miracles loop=1: 2617ms → 1865ms（ループ周期 125.67 秒・イントロ 38.58 秒を検出、body 10316 音で MAX_NOTES 20000 のため repeats=1）。loop=0 120 秒: 1043ms
+    - GBS Alleyway（単発曲）loop=1: 87ms → 68ms（finished で打ち切り）
+    - NSF Dragon Warrior 曲1 loop=1: 161ms → 131ms
+    - GBS 原曲プレビュー（10 秒）: 144ms・RIFF/WAV 正常（ヘッドレス切替後も `renderPcm` は通常の `gb_sound_full` で動作）
+    - UTF-8 のタイトル等を含む従来機能への回帰なし（SML2 15 秒 354 音、Dimension 120 秒 10835 音、NSF 93 音 を確認）
+  - GUI サーバーを新コードで再起動（PID 58524、`--open-browser --dir Z:\Music\nsf_all`、ログは `%TEMP%\opencode\gui-server.log`）。ユーザー設定はそのまま（loopRepeats 3・removeDelay true・pianoExpression true など）
+- **今回の変更: GBS（ゲームボーイサウンド）対応を追加**
+  - **GBS コア（WASM）**: `tool_sample/gbsplay`（libgbs）を WebAssembly にビルドし、`vendor/gbs-core/gbs-core.wasm` として同梱
+    - ビルド一式は `nfs2midi/gbs-core/`（`build.mjs`・`runtime.c`・`bridge.c`・`shim/` 標準ヘッダ代替・`gen-impulse.mjs` で `generated/impulse.h` を生成）。`node gbs-core/build.mjs`（または `pnpm run build:gbs`）で再ビルド。clang（wasm32-unknown-unknown ターゲット・wasm-ld 同梱）+ Node のみでビルド可（MSVC/emscripten 不要）
+    - `bridge.c` は `gbs.c` と `gbhw.c` を include してビルドし（gbhw.c は単体コンパイルしない）、フレーム境界（70224 サイクル）を正確に進める `b_run_to` を追加（1ms 単位の gbs_step だと最大 1ms のオーバーシュートで音符の開始フレームが ±1 揺れ、ループ検出を妨げるため）
+    - 公開関数: `gbsc_open` / `gbsc_init` / `gbsc_advance` / `gbsc_state`（4ch × 8 double: audible, level, freq, trigger, master, env_volume, div_tc, wave_scale）/ `gbsc_render_pcm`・`gbsc_pcm_ptr`（原曲プレビュー用 PCM。メモリは最大 256MB、PCM バッファはコールバック中の realloc を避け事前確保）
+    - 再トリガーは IO コールバックで NRx4（FF14 / FF19 / FF1E）の bit7 書き込みを検出。ノイズ ch4 は不使用
+    - ウェーブ ch2 の音量は chvol（0/12/8/4）、周波数は gbsplay の wave_scalefactor による波形繰り返し補正済み
+    - 読み込み口は `src/gbs-core.mjs`（Node 用ローダー。抽出は同期処理で 1 インスタンスを使い回す）
+  - **GBS 抽出**: `src/gbs-extract.mjs`
+    - `parseGbsHeader` / `extractGbsNotes` / `detectGbsLoop` / `readGbsInfo`。チャンネルは `GBS_CHANNELS` = pulse1（矩形波1）/ pulse2（矩形波2）/ wave（ウェーブ）。wave は kind:'pulse'・fixedVelocity 0.75
+    - 抽出は NSF と同じ `detectNotesFromApu` と、新たに切り出した共通後処理 `finalizeDetectedNotes`（extract.mjs から export。下降スイープ除去→微小音符融合→ディレイ除去→ベース判定→テンポ推定→buildStats）を使用。NSF の `extractNsfNotes` も同じ関数を呼ぶようにリファクタし、回帰確認済み（DQ1 15s = 93 音のまま）
+    - ベース判定 `detectBassPart` の同率タイブレークに wave を追加（triangle または wave を優先）。GBS はベース判定されたチャンネルを左手、それ以外を右手。ベースなしなら wave=左手・pulse=右手
+    - ループ検出: まず NSF と同じ `detectLoopFromNotes`（フレームグループ比較）、見つからなければ `detectLoopFromEventSequence`（loop-detect.mjs に追加。チャンネル:音程のイベント列比較、周期は frame 差の平均）を使用。GBS はループ周期がフレーム境界からずれて開始フレームが ±1 揺れる曲があり、グループ比較だと失敗するため
+  - **GUI サーバー（`gui-server.mjs`）のフォーマット切替対応**
+    - `FORMAT_DEFS` / `FORMATS` / `FORMAT_LIST` を導入（nsf / gbs を登録。今後追加時はここに 1 項目足す）。各フォーマットが id・label・ext・defaultDir・parseFile・extract・detectLoop を持つ
+    - 既定ディレクトリは `BASE_DIRS = { nsf: --dir || nsffile_sample, gbs: --gbs-dir || (Z:\Music\Gameboy が存在すればそれ、なければ gbsfile_sample) }`。`--gbs-dir PATH` を追加
+    - `scanDir(dir, format)` / `resolveFormatFile(path, format?)`（形式未指定なら拡張子で推定）/ `readFileInfo(file)`（拡張子で形式を選んで parseFile）
+    - API: `GET /api/state?format=gbs`（応答に format / formats / baseDir / dirs、files と favorites はその形式のもの）、`GET /api/nsf?path=...&format=gbs`（応答に format 追加）、`POST /api/dir`・`/api/dir/pick`・`/api/favorites` は body.format を受け付ける。play/midi/audio の path は拡張子から形式を推定し、その形式のベースディレクトリ内かを検証する
+    - `buildScore` は options.format を受け取り、format.detectLoop / format.extract を呼ぶ（NSF / GBS 共通ルート）。`measureShortTrack`・MIDI 書き出し・自動曲送りキューも同様
+    - お気に入り: 各項目に `format` を保存（旧データは NSF 扱い）。`favoriteKey` は format 込み、`favoritesForClient(files, format)` はその形式だけ返す。既存の `favorites.json`（274 件・サンプルでの有効 193 件）を一時データディレクトリにコピーして NSF タブにそのまま表示されること、GBS 追加で形式別に保存されることを確認
+    - 原曲プレビュー（`/api/audio`）: GBS は `core.renderPcm` で 44100Hz モノラル PCM をレンダリングして同じ WAV エンコーダで返す（120 秒で約 2.4 秒）。GBS はキーの上下に未対応（原調固定）
+  - **UI（`public/index.html` / `app.js` / `style.css`）**
+    - ファイルパネル見出しを「1 [NSF][GBS] ファイル」の切替タブに変更（`#format-tabs` / `.format-tab`、サーバーの `state.formats` から生成）。選択中の形式は localStorage `nsf2openpiano.format` に保存
+    - `switchFormat`: 形式を切り替えて `/api/state?format=...` を取得し、ディレクトリ・一覧・お気に入り・曲リスト・検索欄をその形式のものに差し替え、先頭ファイルを自動選択
+    - `fetchState` は常に `?format=ui.format` を送り、取得中に形式が変わった古い応答は破棄。`syncSelectionToPlayback` は再生中の曲の拡張子が現在の形式と違う場合は選択を追従しない（NSF を再生したまま GBS タブを見てもエラーにならない）
+    - 各種 API 呼び出しに format を付与（/api/nsf, /api/favorites, /api/dir, /api/dir/pick）。空表示・読み込み中・ディレクトリ変更メッセージは現在の形式名に追従
+    - Electron（`electron/main.mjs` / `preload.cjs`）: ディレクトリ記憶を形式別ファイル（nsf-dir.txt / gbs-dir.txt）に。`--gbs-dir` の受け渡しと、フォルダ選択ダイアログのタイトルを形式名に追従
+  - **CLI / 開発ツール**
+    - `nsf2openpiano.mjs`: 拡張子で形式を判定（.gbs → GBS）して detectGbsLoop / extractGbsNotes を使う。`--list`・`--json`（`format` を含む）・ヘルプも対応
+    - `src/inspect-nsf.mjs`・`src/extract-notes.mjs` も .gbs に対応
+  - **検証**
+    - CLI: GBS（Super Mario Land 2 曲1）15 秒抽出 = 354 音（矩形波1 134 / 矩形波2 89 / ウェーブ 131）、テンポ 149.3 BPM、ベース=ウェーブ。`--loop --probe 120` = 周期 51.434s / イントロ 1.607s / 一致率 100% / 2 周連結 2362 音。NSF（Dragon Warrior 曲1）15 秒 = 93 音の回帰確認
+    - 12 ファイルの GBS 開始曲 15 秒スキャン: エラー 0（2nd Space 162 音、Dimension of Miracles 1051 音、GHX Demo 724 音、Super Mario Land 2 354 音 など）
+    - ループ検出（120 秒プローブ）: Super Mario Land 2 周期 24.01s / Monster Max 62.95s / Battle of Olympus 34.04s / GHX Demo 59.99s を検出。Alleyway・2nd Space は曲が 6〜11 秒で終わる単発曲のため未検出（正しい）
+    - テスト用 GUI サーバー（ポート 5199・一時データディレクトリ）で API 確認: `/api/state?format=gbs` = 748 件（Z:\Music\Gameboy 直下）・nsf 326 件、GBS 情報取得、`/api/audio`（15 秒 141ms / 120 秒 2.4 秒）、`/api/midi` loop=0（354 音）・loop=1（4700 音・2.7 秒）、お気に入りの形式別保存・削除、NSF MIDI 書き出し回帰
+    - ブラウザ（新規タブ→テスト後閉じる）: 形式タブ NSF / GBS、GBS 切替で dir=Z:\Music\Gameboy・748 件・先頭 2nd Space 選択、NSF に戻すと 326 件、GBS 検索「mario」9 件、お気に入り追加→★ 表示・お気に入りタブに「2nd Space 01」、コンソールエラーなし。スクリーンショットで「1 [NSF][GBS] ファイル」の表示を確認
+    - 未検証: OpenPiano 実機での GBS 再生送信（MCP ブラウザタブが必要なため。buildScore/MIDI 経路は検証済み）、Electron 版の再ビルド・GBS 実動作
+  - ドキュメント: README に「対応フォーマット（NSF / GBS）」章、THIRD-PARTY-NOTICES.md に gbsplay（libgbs, GPL v1）の通知とライセンス全文を追記。`package.json` に `build:gbs`、`.gitignore` に `gbs-core/build/`
+- - `openpiano/` に qiao/openpiano を配置・セットアップ済み
 - `nfs2midi/` に **NSF → OpenPiano 中間アプリ（CLI + GUI）** を作成済み
   - `nsf2openpiano.mjs` … メイン CLI（抽出 → MCP 接続 → `play_music`、`--loop` 常駐ウォッチャー）
   - `gui-server.mjs` … HTTP サーバー（既定 http://127.0.0.1:5180/）＋ API（`/api/state`, `/api/nsf`, `/api/play`, `/api/control`, `/api/dir`, `/api/favorites`, `/api/volumes`, `/api/threshold`, `/api/duration-scale`, `/api/reapply`）。MCP クライアント（stdio 子プロセス）常駐、ループウォッチャー内蔵
@@ -457,6 +546,11 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
   - 残る制約: 初回の OpenPiano タブクリック（自動再生制限）と公開サイト → localhost の LNA 許可はブラウザ版と同じ。コード署名なし（SmartScreen 警告）
 
 ## 【未完了のタスク（次に実行するステップ）】
+- **ユーザーに確認してもらう（形式別設定）**: GUI タブをリロード → NSF タブと GBS タブで音量・キー・ピアノ表現・音符整理・自動曲送り・フェード等のスライダー/チェックが別々の値になり、変更が保存されることを確認。既存設定は両形式にコピーされた状態から開始（初回変更時に settings.json が `formats` 形式で書き出される）
+- **ユーザーに確認してもらう（再生開始の待ち時間）**: ブラウザの GUI タブをリロードして曲をクリックし、体感を確認。まだ長い場合は `%TEMP%\opencode\gui-server.log` の `[play] ... 変換 Xms / 送信 Yms` を見る（送信 ms が大きければ OpenPiano 側のロード時間。ループ回数削減や送信音符数の見直しを検討）
+- **ユーザーに確認してもらう（GBS 対応）**: `start-gui.bat` / `pnpm gui`（または Electron）を再起動して GUI をリロード → ファイルパネルの「NSF | GBS」タブを GBS に切り替え（一覧は Z:\Music\Gameboy、748 件）→ 曲を選んで再生・ループ・原曲ボタン・お気に入りを確認。GBS は未コミット（新規 `gbs-core/`, `src/gbs-core.mjs`, `src/gbs-extract.mjs`, `vendor/gbs-core/`）
+- Electron 版を配る場合は `build-win.bat`（または `pnpm run pack`）を再実行して `vendor/gbs-core/gbs-core.wasm` を取り込む（既存の dist-electron には未同梱）
+- GBS の原曲プレビューでキーの上下（--key）を反映したい場合は、GBS コア側の音程シフトかレンダリング後のリサンプリングを追加する（現状は原調固定）
 - **ユーザーにビルドしてもらう**: `nfs2midi\build-win.bat` をダブルクリック（`pnpm run build:win` 相当。splash/ローディング/マイドキュメント初期値/アイコン/手動接続「OpenPiano と接続」の最新版はまだビルドしていない）。完了後 `dist-electron\nsf2openpiano-0.1.0-portable.exe` を起動 → 展開中にスプラッシュ（「起動しています…」）→ Electron ウィンドウにローディング画面 → GUI（NSF 一覧は空、ディレクトリ欄はマイドキュメント、OpenPiano は自動で開かない）→ 「読込」で NSF フォルダを選ぶ → 右上の「OpenPiano と接続」を押すと既定ブラウザで OpenPiano が開き接続される、の流れを確認
 - 開発中の反復は `pnpm run pack`（unpacked のみ、7z なしで数十秒）→ `dist-electron\win-unpacked\nsf2openpiano.exe` が最速。配布用に小さくしたいときは `set ELECTRON_BUILDER_COMPRESSION_LEVEL=9` を設定してから `build-win.bat`
 - **ユーザーに確認してもらう（起動の流れ）**: 実行中の旧 portable（21:19 版）は止めてから新しい portable を起動する。NSIS インストーラでのインストール → 起動テストは未実施
@@ -605,3 +699,12 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波を�
   - POST `/api/dir` `{ dir }`（パス直接指定）、`POST /api/dir/pick`（フォルダ選択ダイアログ。応答 `{ ok, baseDir, files }` または `{ ok: true, canceled: true }`）、`POST /api/favorites` `{ path, song, favorite }`、`POST /api/reapply`
 - 参考資材: `nfs2midi/tool_sample/nsfplay`（NSFPlay C++ ソース。APU エミュレーションの挙動確認用）、`nfs2midi/tool_sample/n2m`（nsf2midi.exe Ver0.14 と readme。ノートオン検出は「周波数変化検出」「レベル変化時検出（相対閾値付き）」、ピッチベンド、ベロシティ制御という方針）、`tool_sample/piano-velocity`。ツール自体は実行しておらず、readme とソースの方式を参考にした
 - 注意: PowerShell で日本語出力がパイプ・Get-Content 経由だと文字化けするが、アプリ動作には無関係（UTF-8 出力）。`Invoke-RestMethod /api/state` は favorites が多く出力が巨大になるので必要な項目だけ表示すること
+- GBS 対応の実装メモ:
+  - GBS の抽出は gbsplay の libgbs を WASM 化（`gbs-core/bridge.c` が `gbs.c` と `gbhw.c` を include）。`gbhw_step` 相当をサイクル目標で正確に進める `b_run_to` を使う（1ms 刻みだと VBlank の音符開始フレームが ±1 揺れる）。
+  - bridge の状態配列は 4ch × 8 double（audible, level, freq, trigger, master, env_volume, div_tc, wave_scale）。wave の周波数は `wave_scalefactor` でオクターブ補正済み。ウェーブ音量は 0/12/8/4。
+  - `extract.mjs` の `finalizeDetectedNotes` が NSF / GBS 共通の後処理。`detectNotesFromApu` / `buildStats` / `finalizeDetectedNotes` を export している。
+  - GBS のループ検出は `detectLoopFromNotes` → だめなら `detectLoopFromEventSequence`。イベント列比較は開始フレームの ±1 揺れに強い。
+  - GUI サーバーは `FORMAT_DEFS` に形式を登録する構造。`BASE_DIRS` で形式ごとのディレクトリ、`/api/state?format=...` で形式別の files/favorites を返す。`/api/nsf` は互換のため名称そのままで format パラメータ対応。
+  - お気に入りは `favorites.json` の各項目に `format`（旧データは 'nsf' 扱い）。`file` は形式ごとのベースディレクトリからの相対パス。
+  - GBS コアの再ビルドは `node gbs-core/build.mjs`（clang の wasm32 ターゲットと wasm-ld が必要。miniconda の clang 21 を使用）。`gbs-core/build/` はビルド中間物で gitignore。`generated/impulse.h` は `node gbs-core/gen-impulse.mjs` で再生成。
+  - 注意（作業中の事故と復旧）: 編集途中で `tools.read` の 50KB 上限により `gui-server.mjs` が切り詰められたが、`dist-electron/win-unpacked/resources/app/gui-server.mjs` から復元し、HANDOFF 記載のピアノ表現音量まわりの差分を手動で戻した。以後の大きなファイル編集は `Bun.file().text()` で全文を読むこと。

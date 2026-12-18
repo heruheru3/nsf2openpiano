@@ -120,10 +120,35 @@ function resolveNsfDir(dataDir) {
   return app.getPath('home')
 }
 
-function rememberNsfDir(dataDir, dir) {
+/**
+ * GBS を探すディレクトリを決める。
+ * --gbs-dir → 前回 GUI の「読込」で選んだディレクトリ（userData/gbs-dir.txt）。
+ * どちらも無ければ null（gui-server 側の既定ディレクトリを使う）。
+ */
+function resolveGbsDir(dataDir) {
+  const cliDir = getCliOption('gbs-dir')
+  if (typeof cliDir === 'string' && cliDir) {
+    const p = resolve(cliDir)
+    if (isDirectory(p)) return p
+  }
+  const savedFile = join(dataDir, 'gbs-dir.txt')
+  if (existsSync(savedFile)) {
+    try {
+      const saved = readFileSync(savedFile, 'utf8').trim()
+      if (saved && isDirectory(saved)) return saved
+    } catch {
+      // 読めなければ次へ
+    }
+  }
+  return null
+}
+
+function rememberNsfDir(dataDir, dir, format = 'nsf') {
   try {
     if (typeof dir === 'string' && dir && isDirectory(dir)) {
-      writeFileSync(join(dataDir, 'nsf-dir.txt'), dir)
+      const id = String(format || 'nsf').toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'nsf'
+      const name = id === 'nsf' ? 'nsf-dir.txt' : `${id}-dir.txt`
+      writeFileSync(join(dataDir, name), dir)
     }
   } catch {
     // 保存できなくても続行
@@ -157,7 +182,7 @@ async function findFreePort(start) {
 }
 
 /** gui-server.mjs を子プロセスとして起動する（Electron 同梱の Node で実行） */
-function startGuiServer({ port, nsfDir, dataDir }) {
+function startGuiServer({ port, nsfDir, gbsDir, dataDir }) {
   const serverScript = join(APP_ROOT, 'gui-server.mjs')
   if (!existsSync(serverScript)) {
     throw new Error(`gui-server.mjs が見つかりません: ${serverScript}`)
@@ -174,6 +199,7 @@ function startGuiServer({ port, nsfDir, dataDir }) {
   if (process.env.NSF2OP_MCP_PORT) env.NSF2OP_MCP_PORT = process.env.NSF2OP_MCP_PORT
 
   const args = [serverScript, '--port', String(port), '--dir', nsfDir || APP_ROOT]
+  if (gbsDir) args.push('--gbs-dir', gbsDir)
   const child = spawn(process.execPath, args, {
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -243,10 +269,11 @@ function buildLoadingPageDataUrl() {
 /** メインウィンドウを先に開き、まずローディング画面を表示する */
 function createWindow() {
   const win = new BrowserWindow({
+    // 16:9 を既定にする（レイアウトはどのサイズでも追従する）
     width: 1440,
-    height: 920,
-    minWidth: 1000,
-    minHeight: 640,
+    height: 810,
+    minWidth: 960,
+    minHeight: 540,
     backgroundColor: '#0d1424',
     title: 'nsf2openpiano',
     webPreferences: {
@@ -290,6 +317,7 @@ async function start() {
   // NSF ディレクトリ: --dir → 前回 GUI の「読込」で選んだディレクトリ → NSF_DIR → マイドキュメント → ホーム。
   // 起動時にフォルダ選択ダイアログは出さない（NSF が無ければ一覧が空で開くので、GUI の「読込」で変更してもらう）。
   const nsfDir = resolveNsfDir(dataDir)
+  const gbsDir = resolveGbsDir(dataDir)
   currentBaseDir = nsfDir
 
   // GUI ポート: 環境変数 NSF2OP_PORT があればそれを優先（併用起動・テスト用）。
@@ -301,13 +329,14 @@ async function start() {
       : await findFreePort(DEFAULT_GUI_PORT)
   console.log(`[desktop] GUI サーバーを起動します（ポート ${port}、データ: ${dataDir}）`)
   console.log(`[desktop] NSF ディレクトリ: ${nsfDir ?? '(なし)'}`)
+  if (gbsDir) console.log(`[desktop] GBS ディレクトリ: ${gbsDir}`)
 
   // 起動（サーバー起動〜gui-server の応答待ち）に時間がかかるので、先にウィンドウを開いてローディング画面を出す
   const win = createWindow()
   const appOrigin = `http://127.0.0.1:${port}`
   attachNavigationHandlers(win, appOrigin)
 
-  serverChild = startGuiServer({ port, nsfDir, dataDir })
+  serverChild = startGuiServer({ port, nsfDir, gbsDir, dataDir })
 
   try {
     const state = await waitForGuiServer(port, serverChild)
@@ -329,22 +358,25 @@ async function start() {
   // ローディング画面から GUI 本体へ切り替える
   win.loadURL(`${appOrigin}/`)
 
-  ipcMain.handle('pick-dir', async (_event, defaultPath) => {
+  ipcMain.handle('pick-dir', async (_event, defaultPath, format) => {
+    const formatId = typeof format === 'string' && format ? format.toLowerCase() : 'nsf'
     const initial = typeof defaultPath === 'string' && isDirectory(defaultPath)
       ? defaultPath
       : currentBaseDir || undefined
+    const label = formatId.toUpperCase()
     const result = await dialog.showOpenDialog(win, {
-      title: 'NSF ファイルがあるディレクトリを選択',
+      title: `${label} ファイルがあるディレクトリを選択`,
       properties: ['openDirectory'],
       defaultPath: initial,
       buttonLabel: 'このフォルダを読み込む',
     })
     return { canceled: result.canceled, path: result.filePaths[0] || null }
   })
-  ipcMain.on('save-base-dir', (_event, dir) => {
+  ipcMain.on('save-base-dir', (_event, dir, format) => {
     if (typeof dir === 'string' && dir) {
-      currentBaseDir = dir
-      rememberNsfDir(dataDir, dir)
+      const formatId = typeof format === 'string' && format ? format.toLowerCase() : 'nsf'
+      if (formatId === 'nsf') currentBaseDir = dir
+      rememberNsfDir(dataDir, dir, formatId)
     }
   })
 

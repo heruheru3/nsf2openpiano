@@ -137,6 +137,28 @@ function bindHelp() {
   window.addEventListener('resize', () => hideHelp(true))
 }
 
+const ORIGINAL_OFFSET_STORAGE_KEY = 'nsf2openpiano.originalOffset'
+const PIANOROLL_HEIGHT_STORAGE_KEY = 'nsf2openpiano.pianorollHeight'
+
+/** 原曲のずれ調整（秒）を読み込む */
+function loadOriginalOffset() {
+  try {
+    const v = Number(localStorage.getItem(ORIGINAL_OFFSET_STORAGE_KEY))
+    return Number.isFinite(v) ? Math.max(-2, Math.min(2, v)) : 0
+  } catch {
+    return 0
+  }
+}
+
+/** 原曲のずれ調整（秒）を保存する */
+function saveOriginalOffset(v) {
+  try {
+    localStorage.setItem(ORIGINAL_OFFSET_STORAGE_KEY, String(v))
+  } catch {
+    // 保存できなくても動作は続ける
+  }
+}
+
 const FAV_SORT_STORAGE_KEY = 'nsf2openpiano.favSort'
 /** お気に入りの並び順（'added' = 追加順 / 'az' = ソフト名の A-Z 順）を読み込む */
 function loadFavSort() {
@@ -148,7 +170,33 @@ function loadFavSort() {
   }
 }
 
+const FORMAT_STORAGE_KEY = 'nsf2openpiano.format'
+/** 選択中のファイル形式（NSF / GBS ...）を読み込む。未保存なら NSF */
+function loadFormat() {
+  try {
+    const v = String(localStorage.getItem(FORMAT_STORAGE_KEY) || '').toLowerCase()
+    return /^[a-z0-9_-]+$/.test(v) ? v : 'nsf'
+  } catch {
+    return 'nsf'
+  }
+}
+
+function saveFormat(id) {
+  try {
+    localStorage.setItem(FORMAT_STORAGE_KEY, id)
+  } catch {
+    // 保存できなくても動作は続ける
+  }
+}
+
 const ui = {
+  /** 選択中のファイル形式（'nsf' / 'gbs' など。サーバーの formats に合わせて将来増える） */
+  format: loadFormat(),
+  formatTabsSig: '',
+  formats: [
+    { id: 'nsf', label: 'NSF', ext: '.nsf' },
+    { id: 'gbs', label: 'GBS', ext: '.gbs' },
+  ],
   baseDir: '',
   files: [],
   fileSig: '',
@@ -175,6 +223,8 @@ const ui = {
   playing: false,
   /** OpenPiano にロードされている曲のタイトル（player.title）。選択中の曲と一致するか判定する */
   playerTitle: null,
+  /** 再生中の譜面のループ情報（原曲の再生位置を合わせるため） */
+  playbackLoop: null,
   /** サーバーで再生中（ロード中）の曲（再生キューを作り直すときの起点） */
   playbackNsf: null,
   playbackSong: null,
@@ -187,6 +237,10 @@ const ui = {
   bassVolumeDragging: false,
   otherVolume: 0.7,
   otherVolumeDragging: false,
+  originalVolume: 0.8,
+  originalVolumeDragging: false,
+  /** 原曲のずれ調整（秒。＋で原曲を進める） */
+  originalOffsetSeconds: loadOriginalOffset(),
   durationScale: 0.5,
   durationDragging: false,
   keyTranspose: 0,
@@ -461,6 +515,78 @@ function jumpToFileLetter(letter) {
   }
 }
 
+/** パスの拡張子からファイル形式 ID を推定する（ui.formats の ext を使う） */
+function formatFromPathClient(path) {
+  const lower = String(path || '').toLowerCase()
+  const found = (ui.formats || []).find((f) => f.ext && lower.endsWith(String(f.ext).toLowerCase()))
+  return found ? found.id : null
+}
+
+/** 現在のファイル形式の表示名（例: NSF / GBS） */
+function formatLabel(id = ui.format) {
+  const found = (ui.formats || []).find((f) => f.id === id)
+  return found ? found.label : String(id || 'nsf').toUpperCase()
+}
+
+/** ファイル形式の切替タブ（NSF / GBS ...）を現在の状態に合わせて作り直す */
+function renderFormatTabs() {
+  const box = $('format-tabs')
+  if (!box) return
+  const formats = ui.formats && ui.formats.length ? ui.formats : [{ id: 'nsf', label: 'NSF' }]
+  // 同じ内容で毎ポーリングごとに作り直さない（クリック中のボタンが差し替わらないように）
+  const sig = formats.map((f) => `${f.id}:${f.label}`).join('|') + '#' + ui.format
+  if (sig === ui.formatTabsSig && box.childElementCount) return
+  ui.formatTabsSig = sig
+  box.innerHTML = ''
+  for (const f of formats) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'format-tab' + (f.id === ui.format ? ' active' : '')
+    btn.textContent = f.label
+    btn.dataset.format = f.id
+    btn.setAttribute('role', 'tab')
+    btn.setAttribute('aria-selected', String(f.id === ui.format))
+    btn.title = f.id === ui.format ? `${f.label} を表示中` : `${f.label} に切り替え`
+    btn.addEventListener('click', () => switchFormat(f.id))
+    box.append(btn)
+  }
+}
+
+/** ファイル形式を切り替える（一覧・ディレクトリ・お気に入り・曲リストをその形式のものに差し替える） */
+async function switchFormat(formatId) {
+  const next = String(formatId || '').toLowerCase()
+  if (!next || next === ui.format || ui.busy) return
+  stopOriginal()
+  ui.format = next
+  saveFormat(next)
+  // 前の形式の選択・検索・一覧キャッシュをリセットする
+  ui.selectedPath = null
+  ui.nsf = null
+  ui.selectedSong = null
+  ui.fileSearch = ''
+  ui.fileSig = ''
+  ui.favSig = ''
+  ui.lastPlaybackKey = ''
+  const search = $('file-search')
+  if (search) search.value = ''
+  updatePlayButton()
+  renderFormatTabs()
+  const data = await fetchState()
+  if (data) await applyState(data)
+  if (ui.format !== next) return
+  renderFiles({ resetScroll: true })
+  renderNsfInfoEmpty()
+  updateTabs()
+  if (ui.files.length) await selectNsf(ui.files[0].path)
+  const label = formatLabel()
+  showMessage(
+    ui.files.length
+      ? `${label} に切り替えました（${ui.files.length} 件）`
+      : `${label} に切り替えましたが、ファイルが見つかりません: ${ui.baseDir || '(ディレクトリ未設定)'}`,
+    ui.files.length === 0,
+  )
+}
+
 function renderFiles({ resetScroll = false } = {}) {
   const list = $('file-list')
   const prevScroll = list.scrollTop
@@ -468,10 +594,10 @@ function renderFiles({ resetScroll = false } = {}) {
   const filtered = filteredFiles()
   const emptyEl = $('file-empty')
   if (!ui.files.length) {
-    emptyEl.textContent = 'NSF ファイルが見つかりません。'
+    emptyEl.textContent = `${formatLabel()} ファイルが見つかりません。`
     emptyEl.classList.remove('hidden')
   } else if (!filtered.length) {
-    emptyEl.textContent = '検索に一致する NSF ファイルがありません。'
+    emptyEl.textContent = `検索に一致する ${formatLabel()} ファイルがありません。`
     emptyEl.classList.remove('hidden')
   } else {
     emptyEl.classList.add('hidden')
@@ -518,7 +644,7 @@ function renderNsfInfoEmpty() {
   const el = $('nsf-info')
   el.className = 'nsf-info empty'
   el.classList.toggle('hidden', ui.tab === 'favorites')
-  el.textContent = '左の一覧から NSF ファイルを選択してください。'
+  el.textContent = `左の一覧から ${formatLabel()} ファイルを選択してください。`
   $('song-list').innerHTML = ''
 }
 
@@ -638,7 +764,7 @@ function buildFavoriteGroups(list, sort) {
       g = {
         key,
         path: fav.path,
-        label: fav.nsfTitle || fav.name || 'NSF',
+        label: fav.nsfTitle || fav.name || 'ファイル',
         name: fav.name || '',
         artist: fav.artist || '',
         available: fav.available !== false,
@@ -782,6 +908,9 @@ function renderFavorites() {
       btn.className = 'song-item fav-song-item'
       btn.textContent = String(fav.song).padStart(2, '0')
       btn.title = `Song ${fav.song}（クリックで再生）`
+      // マウスオーバーのプレビュー用に曲の情報を持たせる
+      btn.dataset.song = String(fav.song)
+      btn.dataset.path = fav.path
       btn.addEventListener('click', () => playFavorite(fav))
 
       const star = document.createElement('button')
@@ -805,7 +934,7 @@ function renderFavorites() {
 async function openNsfFromFavorites(group) {
   if (!group.available) {
     showMessage(
-      'このソフトの NSF は現在のディレクトリにありません。ディレクトリを変更してから開いてください。',
+      'このソフトのファイルは現在のディレクトリにありません。ディレクトリを変更してから開いてください。',
       true,
     )
     return
@@ -840,7 +969,7 @@ async function setFavorite(path, song, favorite) {
   const res = await api('/api/favorites', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ path, song, favorite }),
+    body: JSON.stringify({ path, song, favorite, format: ui.format }),
   })
   if (!res.ok) {
     showMessage(res.error || 'お気に入りを更新できませんでした。', true)
@@ -858,7 +987,7 @@ async function playFavorite(fav) {
   if (ui.busy) return
   if (fav.available === false) {
     showMessage(
-      'この曲の NSF は現在のディレクトリにありません。ディレクトリを変更してから再生してください。',
+      'この曲のファイルは現在のディレクトリにありません。ディレクトリを変更してから再生してください。',
       true,
     )
     return
@@ -869,7 +998,7 @@ async function playFavorite(fav) {
   }
   if (!ui.nsf) return
   if (fav.song < 1 || fav.song > ui.nsf.songs) {
-    showMessage(`この曲（曲 ${fav.song}）は選択中の NSF に存在しません。`, true)
+    showMessage(`この曲（曲 ${fav.song}）は選択中のファイルに存在しません。`, true)
     return
   }
   setSelectedSong(fav.song)
@@ -880,6 +1009,8 @@ async function playFavorite(fav) {
 
 /** 曲の選択状態だけを切り替える（DOM は作り直さない） */
 function setSelectedSong(songNo) {
+  // 実際に曲が変わったときだけ原曲を止める（状態同期で同じ曲が再設定される場合がある）
+  if (ui.selectedSong !== songNo && originalAudio.playing) stopOriginal()
   ui.selectedSong = songNo
   for (const btn of $('song-list').querySelectorAll('.song-item')) {
     btn.classList.toggle('active', Number(btn.dataset.song) === songNo)
@@ -888,6 +1019,7 @@ function setSelectedSong(songNo) {
 }
 
 async function selectNsf(path) {
+  if (ui.selectedPath !== path && originalAudio.playing) stopOriginal()
   ui.selectedPath = path
   ui.nsf = null
   ui.selectedSong = null
@@ -897,15 +1029,15 @@ async function selectNsf(path) {
   const el = $('nsf-info')
   el.className = 'nsf-info empty'
   el.classList.toggle('hidden', ui.tab === 'favorites')
-  el.textContent = 'NSF を読み込み中...'
+  el.textContent = `${formatLabel()} を読み込み中...`
 
-  const info = await api('/api/nsf?path=' + encodeURIComponent(path))
+  const info = await api('/api/nsf?path=' + encodeURIComponent(path) + '&format=' + encodeURIComponent(ui.format))
   if (!info.ok) {
-    el.textContent = info.error || 'NSF を読み込めませんでした。'
+    el.textContent = info.error || `${formatLabel()} を読み込めませんでした。`
     return false
   }
-  // 読み込み中に別の NSF が選ばれた場合は破棄
-  if (ui.selectedPath !== path) return false
+  // 読み込み中に別のファイル・別の形式が選ばれた場合は破棄
+  if (ui.selectedPath !== path || ui.format !== info.format) return false
   ui.nsf = info
   ui.selectedSong = info.startSong
   renderNsfInfo()
@@ -920,7 +1052,7 @@ async function applyDirChange(res) {
   if (window.nsf2opDesktop && typeof window.nsf2opDesktop.saveBaseDir === 'function') {
     // Electron デスクトップ版: 次回起動でもこのディレクトリを使う
     try {
-      window.nsf2opDesktop.saveBaseDir(res.baseDir)
+      window.nsf2opDesktop.saveBaseDir(res.baseDir, res.format || ui.format)
     } catch {
       // 記憶できなくても続行
     }
@@ -938,8 +1070,8 @@ async function applyDirChange(res) {
   updatePlayButton()
   showMessage(
     ui.files.length
-      ? `ディレクトリを変更しました: ${ui.baseDir}（NSF ${ui.files.length} 件）`
-      : `ディレクトリを変更しましたが、NSF ファイルが見つかりません: ${ui.baseDir}`,
+      ? `ディレクトリを変更しました: ${ui.baseDir}（${formatLabel()} ${ui.files.length} 件）`
+      : `ディレクトリを変更しましたが、${formatLabel()} ファイルが見つかりません: ${ui.baseDir}`,
     ui.files.length === 0,
   )
   const first = ui.files[0]
@@ -953,7 +1085,7 @@ async function changeDir() {
   const res = await api('/api/dir', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ dir }),
+    body: JSON.stringify({ dir, format: ui.format }),
   })
   if (!res.ok) {
     showMessage(res.error || 'ディレクトリを変更できませんでした。', true)
@@ -973,18 +1105,18 @@ async function pickDir() {
     const desktop = window.nsf2opDesktop
     if (desktop && typeof desktop.pickDir === 'function') {
       // Electron デスクトップ版: ネイティブのフォルダ選択ダイアログを開く
-      const picked = await desktop.pickDir(ui.baseDir || '')
+      const picked = await desktop.pickDir(ui.baseDir || '', ui.format)
       if (!picked || picked.canceled || !picked.path) return
       res = await api('/api/dir', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ dir: picked.path }),
+        body: JSON.stringify({ dir: picked.path, format: ui.format }),
       })
     } else {
       res = await api('/api/dir/pick', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: '{}',
+        body: JSON.stringify({ format: ui.format }),
       })
     }
   } finally {
@@ -1025,7 +1157,13 @@ async function exportMidi() {
     const res = await fetch('/api/midi', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ path: ui.selectedPath, song: ui.selectedSong, loop, seconds }),
+      body: JSON.stringify({
+      path: ui.selectedPath,
+      song: ui.selectedSong,
+      loop,
+      seconds,
+      format: ui.format,
+    }),
     })
     if (!res.ok) {
       let message = `MIDI の書き出しに失敗しました（${res.status}）`
@@ -1146,15 +1284,161 @@ const PIANOROLL_ROLES = {
   },
 }
 
-/** 選択中の曲のピアノロール用 MIDI URL（非ループ・先頭 120 秒） */
-function pianoRollUrl() {
+/** 指定した曲のピアノロール用 MIDI URL（非ループ・先頭 120 秒） */
+function pianoRollUrlFor(path, song) {
   const params = new URLSearchParams({
-    path: ui.selectedPath,
-    song: String(ui.selectedSong),
+    format: formatFromPathClient(path) || ui.format,
+    path,
+    song: String(song),
     loop: '0',
     seconds: String(PIANOROLL_SECONDS),
   })
   return `/api/midi?${params.toString()}`
+}
+
+/** 選択中の曲のピアノロール用 MIDI URL */
+function pianoRollUrl() {
+  return pianoRollUrlFor(ui.selectedPath, ui.selectedSong)
+}
+
+// ---- 曲のホバーでピアノロールをプレビュー（再生はしない。離すと元のロールに戻る） ----
+// プレビューは重ねた別の <midi-visualizer> に描くので、元のロールはそのまま残り、戻りは即時。
+const HOVER_PREVIEW_DELAY_MS = 500
+const hoverPreview = { timer: null, token: 0, blob: '', key: '', controller: null, savedInfo: null }
+
+/** プレビューを閉じて元の表示に戻す（元のロールは触っていないので即時） */
+function cancelHoverPreview() {
+  if (hoverPreview.timer) {
+    clearTimeout(hoverPreview.timer)
+    hoverPreview.timer = null
+  }
+  if (hoverPreview.controller) {
+    hoverPreview.controller.abort()
+    hoverPreview.controller = null
+  }
+  hoverPreview.token++
+  hoverPreview.key = ''
+  const preview = $('pianoroll-preview')
+  if (preview) {
+    preview.classList.add('hidden')
+    preview.removeAttribute('src')
+  }
+  if (hoverPreview.blob) {
+    const blob = hoverPreview.blob
+    hoverPreview.blob = ''
+    setTimeout(() => URL.revokeObjectURL(blob), 1000)
+  }
+  if (hoverPreview.savedInfo != null) {
+    const info = $('pianoroll-info')
+    if (info) info.textContent = hoverPreview.savedInfo
+    hoverPreview.savedInfo = null
+  }
+}
+
+/** プレビュー用の visualizer config（表示領域の高さに合わせて縦にも拡大） */
+function previewRollConfig(range) {
+  const config = { ...PIANOROLL_ROLES.small.config, pixelsPerTimeStep: ui.pianoRollZoom.small }
+  if (range) {
+    const small = smallRollNoteHeight(range)
+    config.minPitch = small.minPitch
+    config.maxPitch = small.maxPitch
+    config.noteHeight = small.noteHeight
+  }
+  return config
+}
+
+/** プレビューの音符バーを本体と同じチャンネル色 × ベロシティ明度にする（描画完了を待って適用） */
+function decoratePreviewWhenReady(channels, token, tries = 60) {
+  if (token !== hoverPreview.token) return
+  const element = $('pianoroll-preview')
+  const ns = element && element.noteSequence
+  const svg = element && element.querySelector('.piano-roll-visualizer svg')
+  const rects = svg ? svg.querySelectorAll('rect[data-index]') : null
+  if (ns && Array.isArray(ns.notes) && rects && rects.length) {
+    for (const rect of rects) {
+      const note = ns.notes[Number(rect.getAttribute('data-index'))]
+      if (!note) continue
+      const instrument = Number.isInteger(note.instrument) ? note.instrument : 0
+      const chId = channels[instrument] || ''
+      const style = pianorollStyleForChannel(chId, instrument)
+      rect.setAttribute('fill', pianorollVelocityFill(note.velocity, style))
+    }
+    return
+  }
+  if (tries > 0) setTimeout(() => decoratePreviewWhenReady(channels, token, tries - 1), 50)
+}
+
+/** 曲にマウスを乗せたときのプレビューを予約する（500ms 以上乗せたままのときだけ表示） */
+function scheduleHoverPreview(btn) {
+  if (!btn) return
+  const song = Number(btn.dataset.song)
+  if (!Number.isInteger(song)) return
+  if (hoverPreview.timer) clearTimeout(hoverPreview.timer)
+  // お気に入りの番号チップは data-path を持つ（曲一覧は選択中の NSF を使う）
+  const path = btn.dataset.path || ui.selectedPath
+  hoverPreview.timer = setTimeout(() => {
+    hoverPreview.timer = null
+    showHoverPreview(path, song)
+  }, HOVER_PREVIEW_DELAY_MS)
+}
+
+/** 指定した曲のピアノロールをプレビュー表示する（再生はしない） */
+async function showHoverPreview(path, song) {
+  if (!path || song == null) return
+  if (path === ui.selectedPath && Number(song) === Number(ui.selectedSong)) {
+    cancelHoverPreview()
+    return
+  }
+  const key = `${path}#${song}`
+  if (hoverPreview.key === key) return
+  const preview = $('pianoroll-preview')
+  if (!preview) return
+  const token = ++hoverPreview.token
+  hoverPreview.key = key
+  const controller = new AbortController()
+  hoverPreview.controller = controller
+  try {
+    const res = await fetch(pianoRollUrlFor(path, song), { signal: controller.signal })
+    if (!res.ok) throw new Error('ピアノロールを読み込めませんでした')
+    const blob = await res.blob()
+    if (token !== hoverPreview.token) return
+    let channels = []
+    try {
+      const parsed = JSON.parse(res.headers.get('x-midi-channels') || '[]')
+      if (Array.isArray(parsed)) channels = parsed
+    } catch {
+      // ヘッダーが読めない場合は既定色
+    }
+    let range = null
+    try {
+      const [minS, maxS] = String(res.headers.get('x-midi-note-range') || '').split(',')
+      const min = Number(minS)
+      const max = Number(maxS)
+      if (Number.isFinite(min) && Number.isFinite(max) && max >= min) range = { min, max }
+    } catch {
+      // 音域は自動計算に任せる
+    }
+    if (hoverPreview.blob) URL.revokeObjectURL(hoverPreview.blob)
+    hoverPreview.blob = URL.createObjectURL(blob)
+    if (hoverPreview.savedInfo == null) {
+      hoverPreview.savedInfo = $('pianoroll-info') ? $('pianoroll-info').textContent : ''
+    }
+    whenMidiVisualizerDefined(() => {
+      if (token !== hoverPreview.token) return
+      preview.config = previewRollConfig(range)
+      preview.src = hoverPreview.blob
+      preview.classList.remove('hidden')
+      decoratePreviewWhenReady(channels, token)
+    })
+    const info = $('pianoroll-info')
+    if (info) {
+      const file = ui.files.find((f) => f.path === path)
+      const title = file && file.title ? file.title : path.split(/[\\/]/).pop()
+      info.textContent = `プレビュー: ${title} - Song ${song}`
+    }
+  } catch {
+    if (token === hoverPreview.token) cancelHoverPreview()
+  }
 }
 
 // 横方向ズーム: ホイール 1 ノッチ 1.15 倍、ボタン 1 回 1.25 倍（pixelsPerTimeStep = 1 秒あたりの px）
@@ -1170,6 +1454,9 @@ const PIANOROLL_ZOOM_LIMITS = {
 const LARGE_ROLL_MAX_HEIGHT = 400
 const LARGE_ROLL_MAX_NOTE_HEIGHT = 7
 const LARGE_ROLL_PADDING_KEYS = 3
+
+// 埋め込みピアノロールの縦幅: 表示領域の高さに合わせて 1 鍵の高さを決める（画面が大きいほど縦にも拡大）
+const SMALL_ROLL_PADDING_KEYS = 1
 
 /**
  * 拡大ピアノロールの 1 鍵あたりの高さ（px）。
@@ -1200,9 +1487,34 @@ function largeRollNoteHeight(range) {
   return { noteHeight, minPitch, maxPitch }
 }
 
+/** 埋め込みピアノロールの 1 鍵あたりの高さ（px）。表示領域の高さに合わせる */
+function smallRollNoteHeight(range) {
+  if (!range) return { noteHeight: 3, minPitch: undefined, maxPitch: undefined }
+  const minPitch = range.min - (SMALL_ROLL_PADDING_KEYS + 1)
+  const maxPitch = range.max + SMALL_ROLL_PADDING_KEYS
+  const rows = Math.max(1, maxPitch - minPitch)
+  const box = $('pianoroll')
+  const available = Math.max(60, (box ? box.clientHeight : 120) - 16)
+  // 広げた分だけ縦いっぱいに伸ばす（上限なし）
+  const noteHeight = Math.max(1, Math.floor(available / rows))
+  return { noteHeight, minPitch, maxPitch }
+}
+
 /** 現在のズーム値を反映した visualizer config */
 function pianorollConfig(name) {
   const config = { ...PIANOROLL_ROLES[name].config, pixelsPerTimeStep: ui.pianoRollZoom[name] }
+  if (name === 'small') {
+    // 埋め込みロールは表示領域の高さに合わせて縦にも拡大する
+    const range = ui.pianoRollRanges.small
+    // 3 列レイアウト（幅 1080px 以上）のときだけ、表示領域に合わせて縦に拡大する
+    const wideLayout = window.matchMedia('(min-width: 1080px)').matches
+    if (wideLayout && range && Number.isFinite(range.min) && Number.isFinite(range.max)) {
+      const small = smallRollNoteHeight(range)
+      config.minPitch = small.minPitch
+      config.maxPitch = small.maxPitch
+      config.noteHeight = small.noteHeight
+    }
+  }
   if (name === 'large') {
     // 拡大ロールだけ: 曲の音域 + 上下 3 鍵の余白、高さは最大 400px（ウィンドウが小さいときは縮小）
     const range = ui.pianoRollRanges.large
@@ -1214,6 +1526,117 @@ function pianorollConfig(name) {
     }
   }
   return config
+}
+
+/** 埋め込みピアノロールの高さ設定をウィンドウサイズに合わせて更新する（変わったときだけ再描画） */
+function refreshSmallRollConfig() {
+  const element = $('pianoroll')
+  if (!element || !ui.pianoRollKeys.small || ui.pianoRollKeys.small !== ui.pianorollKey) return
+  const next = pianorollConfig('small')
+  const cur = element.config
+  if (
+    cur &&
+    cur.noteHeight === next.noteHeight &&
+    cur.minPitch === next.minPitch &&
+    cur.maxPitch === next.maxPitch
+  ) {
+    return
+  }
+  ui.pianoRolls.small = null
+  element.config = next
+}
+
+/** 保存されたピアノロールの高さ（px）。未設定なら null */
+function loadPianoRollHeight() {
+  try {
+    const v = Number(localStorage.getItem(PIANOROLL_HEIGHT_STORAGE_KEY))
+    return Number.isFinite(v) && v > 0 ? v : null
+  } catch {
+    return null
+  }
+}
+
+function songsPianoRollBox() {
+  return document.querySelector('.songs-panel .pianoroll-box')
+}
+
+/** ドラッグできるピアノロールの高さの範囲 */
+function clampPianoRollHeight(h) {
+  const box = songsPianoRollBox()
+  const panel = box ? box.closest('.panel') : null
+  const wide = window.matchMedia('(min-width: 1080px)').matches
+  const max =
+    wide && panel ? Math.max(160, panel.clientHeight - 180) : Math.round(window.innerHeight * 0.75)
+  return Math.max(100, Math.min(max, h))
+}
+
+/** ピアノロールの高さを設定する（null で自動レイアウトに戻す） */
+function setPianoRollHeight(h, { save = false } = {}) {
+  const box = songsPianoRollBox()
+  if (!box) return
+  if (h == null) {
+    box.style.removeProperty('height')
+    box.style.removeProperty('flex')
+    box.style.removeProperty('max-height')
+  } else {
+    box.style.flex = '0 0 auto'
+    box.style.maxHeight = 'none'
+    box.style.height = `${Math.round(h)}px`
+  }
+  if (save && h != null) {
+    try {
+      localStorage.setItem(PIANOROLL_HEIGHT_STORAGE_KEY, String(Math.round(h)))
+    } catch {
+      // 保存できなくても動作は続ける
+    }
+  }
+  // 高さが変わったら 1 鍵あたりの高さを計算し直す
+  requestAnimationFrame(refreshSmallRollConfig)
+}
+
+/** ピアノロールの高さ調整ハンドルのドラッグ */
+function bindPianoRollResize() {
+  const handle = $('pianoroll-resize')
+  const box = songsPianoRollBox()
+  if (!handle || !box) return
+  let dragging = false
+  let startY = 0
+  let startHeight = 0
+  handle.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return
+    dragging = true
+    startY = e.clientY
+    startHeight = box.getBoundingClientRect().height
+    handle.classList.add('dragging')
+    try {
+      handle.setPointerCapture(e.pointerId)
+    } catch {
+      // 合成イベントなどで取れなくてもよい
+    }
+    e.preventDefault()
+  })
+  handle.addEventListener('pointermove', (e) => {
+    if (!dragging) return
+    // 上へドラッグすると高くなる
+    setPianoRollHeight(clampPianoRollHeight(startHeight - (e.clientY - startY)))
+  })
+  const finish = (e) => {
+    if (!dragging) return
+    dragging = false
+    handle.classList.remove('dragging')
+    try {
+      handle.releasePointerCapture(e.pointerId)
+    } catch {
+      // 取得していない場合は無視
+    }
+    setPianoRollHeight(box.getBoundingClientRect().height, { save: true })
+  }
+  handle.addEventListener('pointerup', finish)
+  handle.addEventListener('pointercancel', finish)
+
+  // 前回の高さを復元
+  const saved = loadPianoRollHeight()
+  if (saved != null) setPianoRollHeight(clampPianoRollHeight(saved))
 }
 
 /** 拡大ピアノロールの高さ設定をウィンドウサイズに合わせて更新する（変わったときだけ再描画） */
@@ -1242,7 +1665,11 @@ window.addEventListener('resize', () => {
   if (pianoRollResizeTimer) clearTimeout(pianoRollResizeTimer)
   pianoRollResizeTimer = setTimeout(() => {
     pianoRollResizeTimer = null
+    // ウィンドウが小さくなったら、ドラッグで決めた高さもはみ出さないように縮める
+    const box = songsPianoRollBox()
+    if (box && box.style.height) setPianoRollHeight(clampPianoRollHeight(box.getBoundingClientRect().height))
     refreshLargeRollConfig()
+    refreshSmallRollConfig()
   }, 150)
 })
 
@@ -1350,11 +1777,40 @@ async function loadPianoRollSource(name, key, url, infoText) {
   }
 }
 
+let pianorollTimer = null
+
+/**
+ * ピアノロールの読み込みを予約する。
+ * 曲クリック直後は /api/play（再生開始）が /api/midi（ピアノロール用変換）より先にサーバーへ届くよう、
+ * 取得開始を次のタスクへ遅らせる。再生リクエストの処理中（ui.busy）は再生完了まで待つ。
+ */
 function updatePianoRoll() {
   const small = $('pianoroll')
   if (!small) return
   const key = ui.selectedPath && ui.selectedSong != null ? `${ui.selectedPath}#${ui.selectedSong}` : ''
   if (key === ui.pianorollKey) return
+  if (pianorollTimer) clearTimeout(pianorollTimer)
+  pianorollTimer = setTimeout(() => {
+    pianorollTimer = null
+    if (ui.busy) {
+      // 再生中は 100ms 後にもう一度試す
+      updatePianoRoll()
+      return
+    }
+    const currentKey =
+      ui.selectedPath && ui.selectedSong != null ? `${ui.selectedPath}#${ui.selectedSong}` : ''
+    if (currentKey === ui.pianorollKey) return
+    updatePianoRollNow()
+  }, ui.busy ? 100 : 0)
+}
+
+function updatePianoRollNow() {
+  const small = $('pianoroll')
+  if (!small) return
+  const key = ui.selectedPath && ui.selectedSong != null ? `${ui.selectedPath}#${ui.selectedSong}` : ''
+  if (key === ui.pianorollKey) return
+  // 曲が変わったらホバープレビューは破棄する（元に戻す必要はない）
+  if (hoverPreview.key) cancelHoverPreview()
   ui.pianorollKey = key
   for (const id of ['pianoroll-expand', 'pianoroll-zoom-out', 'pianoroll-zoom-in']) {
     const button = $(id)
@@ -1655,6 +2111,8 @@ function updatePianoRollOne(name, now) {
     pos = clock.position + (clock.playing ? Math.max(0, (now - clock.at) / 1000) : 0)
     pos = Math.max(0, Math.min(roll.duration, pos))
   }
+  // ホバープレビュー中は再生位置カーソル（白い縦バー）とペダルカーソルを出さない
+  if (name === 'small' && hoverPreview.key) pos = null
 
   // アクティブな音符・ペダル区間の色（前回から変わったものだけ）
   if (roll.lastActivePos !== pos) {
@@ -1719,28 +2177,275 @@ function selectedPlayTitle() {
   return ui.nsf && ui.selectedSong != null ? `${ui.nsf.title} - Song ${ui.selectedSong}` : null
 }
 
+const PLAY_ICON_PATH = 'M4 2.5v11L13.5 8z'
+const PAUSE_ICON_PATH = 'M4 2.5h3v11H4zM9 2.5h3v11H9z'
+
+/** 再生／一時停止ボタンのアイコンを切り替える（1 つの SVG のパスを差し替える） */
+function setPlayIcon(btn, playing) {
+  const path = btn && btn.querySelector('.pr-icon-path')
+  if (path) path.setAttribute('d', playing ? PAUSE_ICON_PATH : PLAY_ICON_PATH)
+}
+
+// ---- 原曲（NSF の音）の再生 ----
+// サーバーが NSF エミュレータで WAV を作って返す（/api/audio）。外部のプレイヤーは不要。
+const originalAudio = { active: false, key: '' }
+let originalSyncing = false
+let originalResyncTimers = []
+
+/** 再生開始直後は currentTime の反映が遅れるので、少し後に位置を合わせ直す */
+function scheduleOriginalResync() {
+  for (const t of originalResyncTimers) clearTimeout(t)
+  originalResyncTimers = [350, 1200, 2500].map((ms) =>
+    setTimeout(() => {
+      const el = $('original-audio')
+      const pianoSeconds = currentPianoSeconds()
+      if (!el || pianoSeconds == null || el.paused) return
+      const target = originalTimeFor(pianoSeconds)
+      try {
+        el.currentTime = Math.max(0, Math.min(target, (el.duration || target) - 0.05))
+      } catch {
+        // シークできなくても再生は続ける
+      }
+    }, ms),
+  )
+}
+
+function originalKey() {
+  return ui.selectedPath && ui.selectedSong != null ? `${ui.selectedPath}#${ui.selectedSong}` : ''
+}
+
+/** 原曲ボタンの表示を状態に合わせる（トグル） */
+function updateOriginalButton() {
+  const btn = $('original-button')
+  if (!btn) return
+  btn.disabled = !(ui.selectedPath && ui.selectedSong != null)
+  btn.classList.toggle('on', originalAudio.active)
+  btn.setAttribute('aria-pressed', String(originalAudio.active))
+  btn.title = originalAudio.active
+    ? '原曲を解除してピアノに戻す（原曲はミュートで裏再生）'
+    : '原曲に切り替え（ピアノはミュートで裏で再生したまま）'
+}
+
+/** ピアノの現在の再生位置（秒）。位置が分からないときは null（原曲を勝手にシークしない） */
+function currentPianoSeconds() {
+  const clock = ui.playClock
+  if (!clock) return null
+  const pos = Math.max(0, Number(clock.position) || 0)
+  return clock.playing ? pos + Math.max(0, performance.now() - clock.at) / 1000 : pos
+}
+
+/** 原曲の WAV を用意する URL。ループ情報があれば譜面と同じ長さぶんレンダリングさせる */
+function originalAudioUrl(loop = ui.playbackLoop) {
+  const key = Math.round(Number(ui.keyTranspose) || 0)
+  let url = `/api/audio?path=${encodeURIComponent(ui.selectedPath)}&song=${ui.selectedSong}&key=${key}`
+  if (loop && Number.isFinite(loop.periodSeconds) && loop.periodSeconds > 0) {
+    const offset = Number.isFinite(loop.sourceOffsetSeconds) ? loop.sourceOffsetSeconds : 0
+    const repeats = Number.isFinite(loop.scoreRepeats) ? loop.scoreRepeats : 1
+    const span = offset + Math.max(0, loop.loopStartSeconds || 0) + loop.periodSeconds * (repeats + 1) + 2
+    url += `&seconds=${Math.min(600, Math.max(5, Math.ceil(span)))}`
+  }
+  return url
+}
+
+/** 譜面の時間（0 = 最初の音符）を原曲（NSF）の時間に変換する（ループは 1 周ぶんに畳む） */
+function originalTimeFor(scoreSeconds, loop = ui.playbackLoop) {
+  const offset = loop && Number.isFinite(loop.sourceOffsetSeconds) ? loop.sourceOffsetSeconds : 0
+  const shift = Math.max(-2, Math.min(2, Number(ui.originalOffsetSeconds) || 0))
+  const t = Math.max(0, offset + Math.max(0, scoreSeconds) + shift)
+  if (!loop || !(loop.periodSeconds > 0)) return t
+  const intro = offset + Math.max(0, loop.loopStartSeconds || 0)
+  if (t <= intro) return t
+  return intro + ((t - intro) % loop.periodSeconds)
+}
+
+/** ピアノ（OpenPiano）の音量をミュート／解除する */
+async function setPianoMuted(muted) {
+  try {
+    await api('/api/control', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: muted ? 'mute' : 'unmute' }),
+    })
+  } catch {
+    // 接続していないときは何もしない
+  }
+}
+
+/** 原曲の再生を完全に止めて後片付けする（曲の切り替え・停止時に使う） */
+function stopOriginal() {
+  for (const t of originalResyncTimers) clearTimeout(t)
+  originalResyncTimers = []
+  const el = $('original-audio')
+  if (el) {
+    el.pause()
+    el.removeAttribute('src')
+    el.removeAttribute('data-url')
+    el.muted = true
+    el.load()
+  }
+  const wasActive = originalAudio.active
+  originalAudio.active = false
+  originalAudio.key = ''
+  if (wasActive) setPianoMuted(false)
+  updateOriginalButton()
+}
+
+/**
+ * 原曲の <audio> を（必要なら）読み込み、ピアノの再生位置・再生状態に合わせる。
+ * 原曲は常にミュート状態でピアノと並走させ、原曲ボタンでミュートだけを入れ替える。
+ */
+async function syncOriginal() {
+  const el = $('original-audio')
+  if (!el) return
+  const key = originalKey()
+  if (!key) {
+    if (originalAudio.key) stopOriginal()
+    return
+  }
+  if (originalAudio.key && originalAudio.key !== key) stopOriginal()
+  originalAudio.key = key
+
+  // ピアノが止まっていて原曲も解除中なら、原曲も止めておく
+  if (!ui.playing && !originalAudio.active) {
+    if (!el.paused) el.pause()
+    return
+  }
+
+  const url = originalAudioUrl()
+  if (el.dataset.url !== url) {
+    el.pause()
+    el.dataset.url = url
+    el.src = url
+    el.muted = true
+    el.load()
+  }
+  el.volume = originalVolumeValue()
+  if (el.readyState < 1) return // 読み込みが終わったら次の同期で位置を合わせる
+
+  const pianoSeconds = currentPianoSeconds()
+  // 位置合わせは「原曲が止まっている／終わった」ときだけ行う。
+  // 再生中は両方を実時間で走らせる（毎周期のシークで音が飛ばないように）
+  if (ui.playing && pianoSeconds != null && (el.paused || el.ended)) {
+    const target = originalTimeFor(pianoSeconds)
+    try {
+      el.currentTime = Math.max(0, Math.min(target, (el.duration || target) - 0.05))
+    } catch {
+      // シークできなくても先頭から再生する
+    }
+  }
+  el.muted = !originalAudio.active
+  if (el.paused) {
+    try {
+      await el.play()
+      scheduleOriginalResync()
+    } catch {
+      // 自動再生が制限された場合は次のユーザー操作（ボタン）で再生する
+    }
+  }
+}
+
+/** applyState から呼ぶ（同期処理を多重に走らせない） */
+function syncOriginalToPlayback() {
+  if (originalSyncing) return
+  originalSyncing = true
+  syncOriginal().finally(() => {
+    originalSyncing = false
+  })
+}
+
+/** 原曲ボタン: ピアノと原曲のミュートを入れ替える（どちらも再生したまま） */
+async function toggleOriginal() {
+  if (!(ui.selectedPath && ui.selectedSong != null)) {
+    showMessage('原曲を再生する曲を選んでください。', true)
+    return
+  }
+  const el = $('original-audio')
+  if (!el) return
+  if (originalAudio.active) {
+    originalAudio.active = false
+    el.muted = true
+    await setPianoMuted(false)
+    updateOriginalButton()
+    showMessage('ピアノに戻しました（原曲はミュートで裏再生を継続）')
+    return
+  }
+  // ピアノが止まっていても原曲だけ聞けるように、先にソースを用意する
+  const url = originalAudioUrl()
+  if (el.dataset.url !== url) {
+    el.dataset.url = url
+    el.src = url
+    el.muted = true
+    el.volume = originalVolumeValue()
+    el.load()
+  }
+  await syncOriginal()
+  if (el.readyState < 1) {
+    await new Promise((resolve) => {
+      const done = () => {
+        el.removeEventListener('loadedmetadata', done)
+        el.removeEventListener('error', done)
+        resolve()
+      }
+      el.addEventListener('loadedmetadata', done)
+      el.addEventListener('error', done)
+    })
+    await syncOriginal()
+  }
+  if (el.error) {
+    showMessage('原曲を読み込めませんでした。', true)
+    return
+  }
+  originalAudio.active = true
+  el.muted = false
+  el.volume = originalVolumeValue()
+  try {
+    await el.play()
+  } catch (err) {
+    originalAudio.active = false
+    el.muted = true
+    updateOriginalButton()
+    showMessage(`原曲を再生できませんでした: ${err instanceof Error ? err.message : err}`, true)
+    return
+  }
+  await setPianoMuted(true)
+  updateOriginalButton()
+  const pos = currentPianoSeconds()
+  showMessage(
+    pos == null ? '原曲に切り替えました' : `原曲に切り替えました（${fmtTime(originalTimeFor(pos))} 地点）`,
+  )
+}
+
 function updatePlayButton() {
   updateMidiExportButton()
   updatePianoRoll()
+  updateOriginalButton()
   const btn = $('play-button')
   const popupBtn = $('pianoroll-popup-play')
+  // ボタンはアイコンのみ（文字は入れない）。送信中は無効化するだけ
   if (ui.busy) {
     btn.disabled = true
-    btn.textContent = '送信中...'
+    btn.classList.remove('playing')
     if (popupBtn) {
       popupBtn.disabled = true
-      popupBtn.textContent = '送信中...'
+      popupBtn.classList.remove('playing')
     }
     return
   }
   // 選択中の曲がロード済みで再生中のときだけ「一時停止」。
-  // OpenPiano のタブに別の曲（前回の曲など）が残って再生中でも「▶ 再生」にして、選択中の曲を再生できるようにする
+  // OpenPiano のタブに別の曲（前回の曲など）が残って再生中でも「再生」にして、選択中の曲を再生できるようにする
   const selectedTitle = selectedPlayTitle()
   const activePlaying = ui.playing && (!selectedTitle || ui.playerTitle === selectedTitle)
-  btn.textContent = activePlaying ? '⏸ 一時停止' : '▶ 再生'
+  const label = activePlaying ? '一時停止' : '再生'
+  setPlayIcon(btn, activePlaying)
+  setPlayIcon(popupBtn, activePlaying)
+  btn.classList.toggle('playing', activePlaying)
+  btn.title = label
+  btn.setAttribute('aria-label', activePlaying ? '一時停止' : '再生')
   btn.disabled = !(activePlaying || (!!ui.selectedPath && ui.selectedSong != null))
   if (popupBtn) {
-    popupBtn.textContent = btn.textContent
+    popupBtn.classList.toggle('playing', activePlaying)
+    popupBtn.title = label
+    popupBtn.setAttribute('aria-label', activePlaying ? '一時停止' : '再生')
     popupBtn.disabled = btn.disabled
   }
 }
@@ -1830,6 +2535,7 @@ async function refreshQueueForView() {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
+      format: ui.format,
       queue: {
         queue: plan.queue,
         index: plan.index,
@@ -1876,6 +2582,7 @@ async function playSelected() {
   const autoOn = !!ui.autoAdvance
   const plan = buildPlayQueue()
   const playBody = {
+    format: ui.format,
     path: ui.selectedPath,
     song: ui.selectedSong,
     loop: autoOn ? true : loop,
@@ -1911,61 +2618,16 @@ async function playSelected() {
     return
   }
 
-  let msg = `再生開始: 「${res.title}」 ${res.notes} 音 / ${res.durationSeconds} 秒`
-  if (res.tempo && Number.isFinite(res.tempo.bpm)) {
-    const bassLabel = res.bass && res.bass.channel ? res.bass.label : 'なし'
-    msg += `\nテンポ: ${res.tempo.bpm} BPM / ベース: ${bassLabel}`
+  // 再生内容の詳細は右の「OpenPiano の状態」カードにまとめて表示する。
+  // ここは一時的な補足（スキップ・警告）だけを出す
+  const notices = []
+  if (Number(res.skippedShort) > 0) {
+    notices.push(`効果音系（10 秒以下）を ${res.skippedShort} 曲スキップしました。`)
   }
-  if (res.loop) {
-    const reps = res.loop.repeats ?? 1
-    if (res.autoAdvance && res.loop.fadeAtSeconds != null) {
-      const lead = Math.max(
-        0,
-        res.loop.fadeAtSeconds - (res.loop.loopStartSeconds + res.loop.periodSeconds * reps),
-      )
-      msg += `\nループ検出: 周期 ${res.loop.periodSeconds.toFixed(2)}s（イントロ ${res.loop.loopStartSeconds.toFixed(2)}s）を ${reps} 周再生し、${String(Math.round(lead * 10) / 10)} 秒後にフェードアウトして次の曲へ`
-    } else {
-      const fade = res.loop.fadeAtSeconds != null ? '、その後フェードアウトして停止' : ''
-      msg += `\nループ検出: 周期 ${res.loop.periodSeconds.toFixed(2)}s（イントロ ${res.loop.loopStartSeconds.toFixed(2)}s）を ${reps} 周連結${fade}`
-    }
-  } else if (res.loopFallback) {
-    msg += res.autoAdvance
-      ? '\nループ未検出のため、曲末で次の曲へ進みます。'
-      : '\nループ未検出のため、曲末で先頭から繰り返します。'
+  if (res.warnings && res.warnings.length) {
+    notices.push(`警告 ${res.warnings.length} 件: ${res.warnings.slice(0, 2).join(' / ')}`)
   }
-  if (res.autoAdvance) {
-    const a = res.autoAdvance
-    msg += `\n自動曲送り: 有効（${a.shuffle ? 'シャッフル' : '曲順'}・全 ${a.total} 曲中 ${a.index + 1} 曲目・${autoRepeatsLabel(a.repeats)}）`
-    if (Number(res.skippedShort) > 0) {
-      msg += `\n効果音系（10 秒以下）を ${res.skippedShort} 曲スキップしました。`
-    }
-  }
-  if (res.expression) {
-    msg += res.expression.enabled
-      ? `\nピアノ表現: 強弱 ${res.expression.dynamic} / サスティンペダル ${
-          res.expression.pedal && res.expression.pedalStyle
-            ? `${res.expression.pedalStyle}（${res.expression.pedals} 区間）`
-            : 'なし'
-        }`
-      : '\nピアノ表現: オフ'
-  }
-  if (res.delay) {
-    msg += `\nディレイ除去: ${delaySummary(res.delay)}`
-  }
-  if (res.tomSweeps) {
-    msg += `\n下降スイープ除去: ${tomSweepSummary(res.tomSweeps)}`
-  }
-  if (res.microMerge) {
-    msg += `\n微小音符の融合: ${microMergeSummary(res.microMerge)}`
-  }
-  if (res.sound) {
-    msg +=
-      '\n音声が保留されました（ブラウザの自動再生制限）。OpenPiano のタブを一度クリックするか、画面の ▶ 再生ボタンを押すと音が出ます。以降は自動で再生できます。'
-  }
-  if (Array.isArray(res.warnings) && res.warnings.length) {
-    msg += `\n警告 ${res.warnings.length} 件: ${res.warnings.slice(0, 2).join(' / ')}`
-  }
-  showMessage(msg, false)
+  showMessage(notices.join('\n'), false)
   const s = await fetchState()
   if (s) await applyState(s)
 }
@@ -1974,7 +2636,7 @@ async function setVolumes(patch) {
   const res = await api('/api/volumes', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(patch),
+    body: JSON.stringify({ ...patch, format: ui.format }),
   })
   if (!res.ok) {
     showMessage(res.error || '音量を設定できませんでした。', true)
@@ -1995,6 +2657,38 @@ async function setVolumes(patch) {
   await reapplySettings(
     `音量を設定しました（マスター ${masterPct}% / ベース ${bassPct}% / その他 ${otherPct}%）。`,
   )
+}
+
+/** 原曲の音量（0..1）。未設定なら 0.8 */
+function originalVolumeValue() {
+  const v = Number(ui.originalVolume)
+  return Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0.8
+}
+
+/** 原曲の音量スライダーの表示を ui の値に合わせる */
+function renderOriginalVolumeControl() {
+  const pct = Math.round(originalVolumeValue() * 100)
+  const slider = $('original-volume-slider')
+  if (slider && Number(slider.value) !== pct) slider.value = String(pct)
+  const out = $('original-volume-value')
+  if (out) out.textContent = `${pct}%`
+}
+
+/** 原曲（NSF の音）の音量を変更して保存する（ピアノ側の再送信はしない） */
+async function setOriginalVolume(v) {
+  const res = await api('/api/volumes', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ originalVolume: v, format: ui.format }),
+  })
+  if (!res.ok) {
+    showMessage(res.error || '原曲の音量を設定できませんでした。', true)
+    renderOriginalVolumeControl()
+    return
+  }
+  ui.originalVolume = res.settings.originalVolume
+  renderOriginalVolumeControl()
+  showMessage(`原曲の音量を ${Math.round(ui.originalVolume * 100)}% にしました。`)
 }
 
 /** ピアノ表現のコントロールの表示を ui の状態に合わせる */
@@ -2071,7 +2765,7 @@ async function setFadeOut(patch) {
   const res = await api('/api/fade', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(patch),
+    body: JSON.stringify({ ...patch, format: ui.format }),
   })
   if (!res.ok) {
     showMessage(res.error || 'フェードアウトの設定を保存できませんでした。', true)
@@ -2107,7 +2801,7 @@ async function setNoteEdit(patch) {
   const res = await api('/api/note-edit', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(patch),
+    body: JSON.stringify({ ...patch, format: ui.format }),
   })
   if (!res.ok) {
     showMessage(res.error || '音符整理の設定を保存できませんでした。', true)
@@ -2206,7 +2900,7 @@ async function setAutoAdvance(patch) {
   const res = await api('/api/auto-advance', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(send),
+    body: JSON.stringify({ ...send, format: ui.format }),
   })
   if (!res.ok) {
     showMessage(res.error || '自動曲送りの設定を保存できませんでした。', true)
@@ -2233,7 +2927,7 @@ async function setLoopRepeats(n) {
   const res = await api('/api/auto-advance', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ loopRepeats: n }),
+    body: JSON.stringify({ loopRepeats: n, format: ui.format }),
   })
   if (!res.ok) {
     showMessage(res.error || 'ループ回数を保存できませんでした。', true)
@@ -2256,7 +2950,7 @@ async function setExpression(patch) {
   const res = await api('/api/expression', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(patch),
+    body: JSON.stringify({ ...patch, format: ui.format }),
   })
   if (!res.ok) {
     showMessage(res.error || 'ピアノ表現の設定を保存できませんでした。', true)
@@ -2280,7 +2974,7 @@ async function setThreshold(value) {
   const res = await api('/api/threshold', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ lengthThreshold: value }),
+    body: JSON.stringify({ lengthThreshold: value, format: ui.format }),
   })
   if (!res.ok) {
     showMessage(res.error || 'しきい値を設定できませんでした。', true)
@@ -2301,7 +2995,7 @@ async function reapplySettings(prefixMessage) {
     r = await api('/api/reapply', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: '{}',
+      body: JSON.stringify({ format: ui.format }),
     })
   } catch (err) {
     r = { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -2349,7 +3043,7 @@ async function setKeyTranspose(keyTranspose) {
   const res = await api('/api/key', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ keyTranspose }),
+    body: JSON.stringify({ keyTranspose, format: ui.format }),
   })
   if (!res.ok) {
     showMessage(res.error || 'キーを設定できませんでした。', true)
@@ -2366,7 +3060,7 @@ async function setDurationScale(durationScale) {
   const res = await api('/api/duration', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ durationScale }),
+    body: JSON.stringify({ durationScale, format: ui.format }),
   })
   if (!res.ok) {
     showMessage(res.error || '音の長さ倍率を設定できませんでした。', true)
@@ -2575,6 +3269,10 @@ function renderStatus(data) {
   const hasScore = !!(player && player.title)
   ui.playing = !!(player && player.playing)
   ui.playerTitle = player && player.title ? player.title : null
+  // ループ情報（原曲の再生位置を 1 周ぶんに畳むのに使う）と原曲の音量を同期する
+  ui.playbackLoop = pb.loop ?? null
+  const originalEl = $('original-audio')
+  if (originalEl) originalEl.volume = originalVolumeValue()
   $('stop-button').disabled = !hasScore
   const popupStop = $('pianoroll-popup-stop')
   if (popupStop) popupStop.disabled = !hasScore
@@ -2599,15 +3297,21 @@ function renderStatus(data) {
     ui.playClock = null
   }
 
-  document.title = player && player.playing && hasScore ? `▶ ${player.title} · NSF → OpenPiano` : 'NSF → OpenPiano'
+  // 原曲もピアノの再生に合わせて（ミュートのまま）裏で動かす
+  syncOriginalToPlayback()
+
+  document.title = player && player.playing && hasScore ? `▶ ${player.title} · NSF / GBS → OpenPiano` : 'NSF / GBS → OpenPiano'
 }
 
 async function fetchState() {
-  const data = await api('/api/state')
+  const requested = ui.format
+  const data = await api('/api/state?format=' + encodeURIComponent(requested))
   if (!data.ok) {
     showMessage(data.error || '状態を取得できませんでした。', true)
     return null
   }
+  // 取得中にファイル形式が切り替わった場合は古い結果を捨てる
+  if (requested !== ui.format) return null
   return data
 }
 
@@ -2626,7 +3330,10 @@ async function syncSelectionToPlayback(pb) {
   }
   if (key === ui.lastPlaybackKey) return
   ui.lastPlaybackKey = key
-  // 同じ NSF 内なら曲だけ切り替える（曲リストのハイライトとピアノロールが更新される）
+  // 表示中のファイル形式と違う形式の曲（例: GBS 一覧を開きながら NSF を再生中）は選択を追従させない
+  const playbackFormat = formatFromPathClient(nsf)
+  if (playbackFormat && playbackFormat !== ui.format) return
+  // 同じファイル内なら曲だけ切り替える（曲リストのハイライトとピアノロールが更新される）
   if (ui.selectedPath && normPath(ui.selectedPath) === normPath(nsf)) {
     if (Number(ui.selectedSong) !== song) setSelectedSong(song)
     return
@@ -2794,7 +3501,8 @@ async function submitMcpSettings(payload, successText) {
     const res = await api('/api/mcp', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
+      // 表示中のフォーマットを添えて、応答の settings をそのフォーマットの設定で返させる
+      body: JSON.stringify({ ...payload, format: ui.format }),
     })
     if (!res.ok) {
       showSettingsMessage(res.error || '設定を保存できませんでした。', true)
@@ -2850,6 +3558,18 @@ async function resetMcpSettings() {
 }
 
 async function applyState(data) {
+  if (Array.isArray(data.formats) && data.formats.length) ui.formats = data.formats
+  if (data.format && data.format !== ui.format) {
+    // サーバー側で正規化された（未知の形式だった場合は既定の NSF になる）
+    ui.format = data.format
+    saveFormat(data.format)
+    ui.fileSig = ''
+    ui.favSig = ''
+    ui.selectedPath = null
+    ui.nsf = null
+    ui.selectedSong = null
+  }
+  renderFormatTabs()
   ui.baseDir = data.baseDir
   ui.files = data.files || []
   ui.defaults = data.defaults || ui.defaults
@@ -2902,6 +3622,11 @@ async function applyState(data) {
     const slider = $('other-volume-slider')
     if (Number(slider.value) !== pct) slider.value = String(pct)
     $('other-volume-value').textContent = `${pct}%`
+  }
+  // 原曲の音量（ピアノ側の音量とは独立）
+  if (!ui.originalVolumeDragging && Number.isFinite(settings.originalVolume)) {
+    ui.originalVolume = settings.originalVolume
+    renderOriginalVolumeControl()
   }
 
   // 音の長さ倍率スライダーの同期（ドラッグ中は上書きしない）
@@ -3057,7 +3782,12 @@ function bindEvents() {
   const popupPlay = $('pianoroll-popup-play')
   if (popupPlay) popupPlay.addEventListener('click', () => togglePlayback())
   const popupStop = $('pianoroll-popup-stop')
-  if (popupStop) popupStop.addEventListener('click', () => control('stop'))
+  if (popupStop) {
+    popupStop.addEventListener('click', () => {
+      stopOriginal()
+      control('stop')
+    })
+  }
   // 拡大ポップアップの前へ／次へ・自動曲送り・シャッフル再生（通常の再生パネルと同じ処理）
   const popupPrev = $('pianoroll-popup-prev')
   if (popupPrev) {
@@ -3126,7 +3856,21 @@ function bindEvents() {
   })
   $('file-search-clear').addEventListener('click', clearFileSearch)
   $('play-button').addEventListener('click', togglePlayback)
-  $('stop-button').addEventListener('click', () => control('stop'))
+  $('stop-button').addEventListener('click', () => {
+    stopOriginal()
+    control('stop')
+  })
+  // 原曲（NSF の音）の再生／停止
+  $('original-button').addEventListener('click', toggleOriginal)
+  $('original-audio').addEventListener('ended', () => {
+    // ピアノが再生中なら、次の同期で位置を合わせて裏再生を続ける
+    if (!ui.playing) stopOriginal()
+  })
+  $('original-audio').addEventListener('error', () => {
+    const wasActive = originalAudio.active
+    stopOriginal()
+    if (wasActive) showMessage('原曲を再生できませんでした。', true)
+  })
 
   // 曲リストのタブ切り替え（すべての曲 / お気に入り）
   $('tab-all').addEventListener('click', () => switchTab('all'))
@@ -3239,6 +3983,18 @@ function bindEvents() {
     playSelected()
   })
 
+  // 曲にマウスを乗せただけでピアノロールをプレビュー（離すと選択中の曲に戻る。再生はしない）
+  $('song-list').addEventListener('pointerover', (e) => {
+    const btn = e.target.closest('.song-item')
+    if (btn) scheduleHoverPreview(btn)
+  })
+  $('song-list').addEventListener('pointerleave', () => cancelHoverPreview())
+  $('favorite-list').addEventListener('pointerover', (e) => {
+    const btn = e.target.closest('.fav-song-item')
+    if (btn) scheduleHoverPreview(btn)
+  })
+  $('favorite-list').addEventListener('pointerleave', () => cancelHoverPreview())
+
   const seekBar = $('seek-bar')
   seekBar.addEventListener('input', () => {
     ui.seeking = true
@@ -3292,6 +4048,50 @@ function bindEvents() {
     setVolumes({ otherVolume: pct / 100 })
   })
 
+  // 原曲の音量スライダー
+  const originalVolumeSlider = $('original-volume-slider')
+  originalVolumeSlider.addEventListener('input', () => {
+    ui.originalVolumeDragging = true
+    const pct = Number(originalVolumeSlider.value)
+    ui.originalVolume = pct / 100
+    $('original-volume-value').textContent = `${pct}%`
+  })
+  originalVolumeSlider.addEventListener('change', () => {
+    ui.originalVolumeDragging = false
+    setOriginalVolume(Number(originalVolumeSlider.value) / 100)
+  })
+
+  // 原曲のずれ調整（±2 秒・0.1 秒刻み）
+  const originalOffsetSlider = $('original-offset-slider')
+  const renderOriginalOffset = () => {
+    const v = Math.round((Number(ui.originalOffsetSeconds) || 0) * 10) / 10
+    const out = $('original-offset-value')
+    if (out) out.textContent = `${v > 0 ? '+' : ''}${v.toFixed(1)}s`
+  }
+  originalOffsetSlider.addEventListener('input', () => {
+    ui.originalOffsetSeconds = Number(originalOffsetSlider.value)
+    renderOriginalOffset()
+  })
+  originalOffsetSlider.addEventListener('change', () => {
+    ui.originalOffsetSeconds = Number(originalOffsetSlider.value)
+    saveOriginalOffset(ui.originalOffsetSeconds)
+    renderOriginalOffset()
+    // 再生中の原曲にもすぐ反映する
+    const el = $('original-audio')
+    const pianoSeconds = currentPianoSeconds()
+    if (el && pianoSeconds != null && el.readyState >= 1) {
+      const target = originalTimeFor(pianoSeconds)
+      try {
+        el.currentTime = Math.max(0, Math.min(target, (el.duration || target) - 0.05))
+      } catch {
+        // シークできなくても再生は続ける
+      }
+    }
+    const v = ui.originalOffsetSeconds
+    showMessage(`原曲のずれを ${v > 0 ? '+' : ''}${v.toFixed(1)} 秒に調整しました。`)
+  })
+  renderOriginalOffset()
+
   // 音の長さ倍率スライダー
   const durationSlider = $('duration-slider')
   durationSlider.addEventListener('input', () => {
@@ -3333,11 +4133,15 @@ function bindEvents() {
     const i = Number(thresholdSlider.value)
     setThreshold(THRESHOLDS[i])
   })
+
+  // ピアノロールの高さ調整（ドラッグ）
+  bindPianoRollResize()
 }
 
 async function init() {
   bindEvents()
   bindHelp()
+  renderFormatTabs()
   requestAnimationFrame(pianoRollFrame)
   const data = await fetchState()
   if (data) {

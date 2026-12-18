@@ -26,6 +26,30 @@ import { parseNsf, NsfPlayer } from '@xromdev/nsf'
 export const CPU_HZ = 1789773
 export const MIN_MIDI = 21
 export const MAX_MIDI = 108
+/**
+ * OpenPiano に送る目標の最低音。これより低い音（Tetris の C1 など極端な低音）は演奏しない。
+ * E1 = 28（約 41Hz）。抽出・ベース判定・テンポ推定には残したまま、送信直前に落とす。
+ */
+export const TARGET_MIN_MIDI = 28
+
+/**
+ * opNotes（OpenPiano 形式）と sourceNotes（抽出音符）は同じ並びなので、
+ * 極端に低い音を同じ添字で一緒に取り除く。
+ */
+export function dropExtremeLowNotes(opNotes, sourceNotes, minMidi = TARGET_MIN_MIDI) {
+  if (!Array.isArray(opNotes) || !opNotes.length) return { opNotes, sourceNotes, dropped: 0 }
+  const keep = []
+  for (let i = 0; i < opNotes.length; i++) {
+    const midi = Number(sourceNotes?.[i]?.midi ?? opNotes[i].pitch)
+    if (midi >= minMidi) keep.push(i)
+  }
+  if (keep.length === opNotes.length) return { opNotes, sourceNotes, dropped: 0 }
+  return {
+    opNotes: keep.map((i) => opNotes[i]),
+    sourceNotes: Array.isArray(sourceNotes) ? keep.map((i) => sourceNotes[i]) : sourceNotes,
+    dropped: opNotes.length - keep.length,
+  }
+}
 
 /** APU 状態の観測用サンプルレート（音声は作らないのでループ検出と同じ粗さでよい） */
 const ANALYSIS_SAMPLE_RATE = 8000
@@ -484,7 +508,7 @@ export function estimateTuning(states, maxFrame, channels) {
  *     （周波数が毎回変わるビブラートはここに該当しないので分割されない）
  *   - 無音化: そのフレームで音符終了
  */
-function detectNotesFromApu(
+export function detectNotesFromApu(
   states,
   playHz,
   writes,
@@ -1258,6 +1282,38 @@ export function extractNsfNotes(file, options = {}) {
     riseSplitMode,
   )
 
+  const finalized = finalizeDetectedNotes(detectedNotes, playHz, channels, {
+    dropped,
+    frames,
+    totalWrites: writes.length,
+    splitReattacks,
+    splitRise,
+    riseSplitMode,
+    tuning,
+    options,
+  })
+
+  return {
+    info,
+    song,
+    seconds,
+    frames,
+    playHz,
+    ...finalized,
+    splitReattacks,
+    splitRise,
+    riseSplitMode,
+    tuning,
+  }
+}
+
+/**
+ * 検出済みの音符列へ共通の後処理を適用する（NSF / GBS 共用）。
+ * 下降スイープ除去 → 微小音符の融合 → ディレイ除去 → ベース判定 → テンポ推定 → 統計作成。
+ */
+export function finalizeDetectedNotes(detectedNotes, playHz, channels, params = {}) {
+  const { dropped, frames, totalWrites, splitReattacks, splitRise, riseSplitMode, tuning } = params
+  const options = params.options ?? {}
   // 矩形波1・2・三角波の下降スイープ（タム・バスドラ等のドラム／効果音）を除去する。
   // 音符列を整理してから後段（微小音符の融合・ディレイ除去・ベース判定）へ渡す
   let notes = detectedNotes
@@ -1323,35 +1379,20 @@ export function extractNsfNotes(file, options = {}) {
   for (const n of notes) {
     if (expansionIds.has(n.ch)) n.hand = n.bass ? 'left' : 'right'
   }
-  // テンポ（4分音符の長さ）を推定
-  const tempo = estimateTempo(notes, playHz)
+  // テンポ（4分音符の長さ）を推定（ループ検出のプローブでは不要なので skipTempo で省略できる）
+  const tempo = options.skipTempo
+    ? { bpm: null, beatSeconds: null, quarterFrames: null, confidence: 0 }
+    : estimateTempo(notes, playHz)
 
   const stats = buildStats(
     notes,
     playHz,
     dropped,
-    { totalWrites: writes.length, frames, delay, microMerge, tomSweeps, splitReattacks, splitRise, riseSplitMode, tuning },
+    { totalWrites, frames, delay, microMerge, tomSweeps, splitReattacks, splitRise, riseSplitMode, tuning },
     channels,
   )
 
-  return {
-    info,
-    song,
-    seconds,
-    frames,
-    playHz,
-    notes,
-    stats,
-    bass,
-    tempo,
-    delay,
-    microMerge,
-    tomSweeps,
-    splitReattacks,
-    splitRise,
-    riseSplitMode,
-    tuning,
-  }
+  return { notes, stats, bass, tempo, delay, microMerge, tomSweeps }
 }
 
 // ---------------------------------------------------------------------------
@@ -1390,7 +1431,7 @@ export function detectBassPart(notes, channels = CHANNELS) {
     if (
       !best ||
       s.lowRatio > best.lowRatio + 1e-9 ||
-      (Math.abs(s.lowRatio - best.lowRatio) <= 1e-9 && ch.id === 'triangle')
+      (Math.abs(s.lowRatio - best.lowRatio) <= 1e-9 && (ch.id === 'triangle' || ch.id === 'wave'))
     ) {
       best = s
     }
@@ -1434,11 +1475,29 @@ function beatStrength(starts, Q) {
  *     16分音符グリッド（Q/4）への当てはまり具合と、拍の自己相関（Q 後の開始一致率）を合算する
  *   - 70〜150 BPM を中心とする事前分布で、2倍・半分テンポの曖昧さを抑える
  */
+/** テンポ推定の重み exp(-(r/1.2)^2) のルックアップテーブル（0.02 フレーム刻み）。Math.exp の呼び出しを避ける */
+const TEMPO_WEIGHT_STEP = 0.02
+const TEMPO_WEIGHT_TABLE = (() => {
+  const n = Math.round(10 / TEMPO_WEIGHT_STEP)
+  const t = new Float64Array(n + 1)
+  for (let i = 0; i <= n; i++) {
+    const r = i * TEMPO_WEIGHT_STEP
+    t[i] = Math.exp(-((r / 1.2) ** 2))
+  }
+  return t
+})()
+const TEMPO_WEIGHT_MAX_INDEX = TEMPO_WEIGHT_TABLE.length - 1
+const TEMPO_WEIGHT_SCALE = 1 / TEMPO_WEIGHT_STEP
+
 export function estimateTempo(notes, playHz) {
   const starts = [...new Set(notes.map((n) => n.startFrame))].sort((a, b) => a - b)
   if (starts.length < 8) {
     return { bpm: null, beatSeconds: null, quarterFrames: null, confidence: 0 }
   }
+  const weights = TEMPO_WEIGHT_TABLE
+  const maxIndex = TEMPO_WEIGHT_MAX_INDEX
+  const scale = TEMPO_WEIGHT_SCALE
+  const nStarts = starts.length
 
   let best = null
   for (let Q = 19; Q <= 55.5001; Q += 0.1) {
@@ -1447,12 +1506,15 @@ export function estimateTempo(notes, playHz) {
     for (let oi = 0; oi < 8; oi++) {
       const off = (g * oi) / 8
       let s = 0
-      for (const t of starts) {
-        const m = (((t - off) % g) + g) % g
-        const r = Math.min(m, g - m)
-        s += Math.exp(-((r / 1.2) ** 2))
+      for (let i = 0; i < nStarts; i++) {
+        let m = (starts[i] - off) % g
+        if (m < 0) m += g
+        const r = m < g - m ? m : g - m
+        let wi = (r * scale) | 0
+        if (wi > maxIndex) wi = maxIndex
+        s += weights[wi]
       }
-      s /= starts.length
+      s /= nStarts
       if (s > fit) fit = s
     }
     const beat = beatStrength(starts, Q)
@@ -1472,7 +1534,7 @@ export function estimateTempo(notes, playHz) {
   }
 }
 
-function buildStats(notes, playHz, dropped, extra = {}, channels = CHANNELS) {
+export function buildStats(notes, playHz, dropped, extra = {}, channels = CHANNELS) {
   const perChannel = {}
   for (const ch of channels) {
     const list = notes.filter((n) => n.ch === ch.id)

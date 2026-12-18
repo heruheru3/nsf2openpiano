@@ -15,6 +15,7 @@
     "start": "electron .",
     "pack": "electron-builder --dir",
     "build:win": "electron-builder --win",
+    "build:gbs": "node gbs-core/build.mjs",
     "build:pianoroll": "esbuild node_modules/html-midi-player/dist/esm/index.js --bundle --format=esm --minify --outfile=public/vendor/html-midi-player.js"
   },
   "dependencies": {
@@ -45,6 +46,9 @@
     "directories": {
       "output": "dist-electron"
     },
+    "extraResources": [
+      "THIRD-PARTY-NOTICES.md"
+    ],
     "files": [
       "electron/**/*",
       "gui-server.mjs",
