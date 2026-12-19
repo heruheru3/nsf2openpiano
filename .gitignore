@@ -13,5 +13,6 @@ nfs2midi/favorites.json
 nfs2midi/favorites.json.*.bak
 nfs2midi/settings.json
 nfs2midi/out/
+nfs2midi/midi_out/
 nfs2midi/dist-electron/
 *.log
