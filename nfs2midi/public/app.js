@@ -215,9 +215,19 @@ const ui = {
   pianoRollKeys: { small: '', large: '' },
   pianoRollChannels: { small: [], large: [] },
   pianoRollBlobs: { small: '', large: '' },
+  /** 縦型（落下式）ピアノロールの描画データ（noteSequence から構築） */
+  verticalRolls: { small: null, large: null },
+  /** 縦型ピアノロールのホバープレビュー用データ */
+  verticalPreview: null,
+  /** ピアノロールの表示方向: 'vertical'（落下式・既定） / 'horizontal'（従来の横型） */
+  rollMode: 'vertical',
+  /** MIDI 出力（midi💾）ボタンを表示するか（settings.json の midiOut） */
+  midiOut: false,
   /** ピアノロール用 MIDI の音域（{ min, max }）。拡大ロールは音域 + 上下 3 鍵の余白で高さを決める */
   pianoRollRanges: { small: null, large: null },
-  pianoRollZoom: { small: 20, large: 36 },
+  // 時間方向の拡大率（1 秒あたりの px）。初期値は旧初期値（small 20 / large 36）から
+  // 「＋」ボタン（1 回 1.25 倍）を 6 回押した状態と同じ値（20 → 76.3、36 → 137.32）
+  pianoRollZoom: { small: 76.3, large: 137.32 },
   zoomTimers: { small: null, large: null },
   playClock: null,
   playing: false,
@@ -230,6 +240,8 @@ const ui = {
   playbackSong: null,
   /** 音声保留の案内ポップアップをこの保留状態で表示済みか（解除されたらリセット） */
   soundHeldNotified: false,
+  /** GUI 透過モード（不透明度 90% = 10% 透過） */
+  guiTransparent: false,
   seeking: false,
   masterVolume: 0.8,
   masterVolumeDragging: false,
@@ -249,6 +261,8 @@ const ui = {
   thresholdDragging: false,
   pianoExpression: true,
   pianoDynamic: 'mf',
+  pianoContrast: 0,
+  pianoContrastDragging: false,
   sustainPedal: false,
   pedalStyle: 'dry',
   timingHumanizeMs: 10,
@@ -279,6 +293,14 @@ const ui = {
     port: null,
     httpUrl: 'http://127.0.0.1:4177/mcp',
   },
+  /** GUI 下部の OpenPiano 内蔵ビューア（サーバーの /api/state の embeddedViewer） */
+  embeddedViewer: {
+    available: true,
+    path: '/openpiano/',
+    bridgePort: 4177,
+  },
+  dockOpen: false,
+  dockFrameUrl: '',
 }
 
 /** 公開サイトの OpenPiano（?mcp=<ポート> でローカルの MCP ブリッジに接続する。現行版は ?mcp=1 をポート 1 扱いにするため 4177 を指定） */
@@ -308,13 +330,6 @@ function renderThresholdControl(value) {
   if (Number(slider.value) !== i) slider.value = String(i)
   $('threshold-value').textContent = `${THRESHOLDS[i]}拍`
   slider.title = `${THRESHOLDS[i]}拍（${THRESHOLD_NAMES[i]}）以上はレガートカットしません`
-}
-
-function fmtBytes(n) {
-  if (!Number.isFinite(n)) return ''
-  if (n < 1024) return `${n} B`
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
-  return `${(n / 1024 / 1024).toFixed(2)} MB`
 }
 
 function fmtTime(sec) {
@@ -621,11 +636,9 @@ function renderFiles({ resetScroll = false } = {}) {
     const name = document.createElement('span')
     name.className = 'item-name'
     name.textContent = f.name
-    const meta = document.createElement('span')
-    meta.className = 'item-meta'
-    meta.textContent = fmtBytes(f.bytes)
 
-    btn.append(name, meta)
+    // ファイルサイズは表示しない（ファイル名を一覧の幅いっぱいまで使う）
+    btn.append(name)
     btn.addEventListener('click', () => {
       // お気に入りタブを開いているときに NSF 一覧から選んだら「すべての曲」に切り替える
       if (ui.tab === 'favorites') {
@@ -743,6 +756,11 @@ function updateTabs() {
   $('tab-all').setAttribute('aria-selected', String(!favTab))
   $('tab-favorites').setAttribute('aria-selected', String(favTab))
   $('fav-count').textContent = String(ui.favorites.length)
+  // 並び替え（追加順 / A-Z）は曲選択ペインの1行見出しに常に表示し、お気に入りタブのときだけ有効にする
+  for (const id of ['fav-sort-added', 'fav-sort-az']) {
+    const btn = $(id)
+    if (btn) btn.disabled = !favTab
+  }
   $('nsf-info').classList.toggle('hidden', favTab)
   $('song-list').classList.toggle('hidden', favTab)
   $('favorites-panel').classList.toggle('hidden', !favTab)
@@ -871,6 +889,7 @@ function renderFavorites() {
     li.dataset.letter = fileIndexKey(group.label)
 
     // ソフト名ヘッダ: クリックでその NSF の「すべての曲」へ移動する
+    // （タイトルの下のファイル名・作者の行は表示しない）
     const head = document.createElement('button')
     head.type = 'button'
     head.className = 'fav-group-head'
@@ -883,11 +902,7 @@ function renderFavorites() {
     const title = document.createElement('span')
     title.className = 'fav-group-title'
     title.textContent = group.label
-    const sub = document.createElement('span')
-    sub.className = 'fav-group-sub'
-    sub.textContent = [group.artist, group.name].filter(Boolean).join(' · ')
     titles.append(title)
-    if (sub.textContent) titles.append(sub)
 
     const go = document.createElement('span')
     go.className = 'fav-group-go'
@@ -1094,6 +1109,37 @@ async function changeDir() {
   await applyDirChange(res)
 }
 
+/** MIDI 出力（midi💾）ボタンの表示と設定ダイアログのチェックを ui.midiOut に合わせる */
+function applyMidiOutControls() {
+  const btn = $('midi-export-button')
+  if (btn) btn.classList.toggle('hidden', !ui.midiOut)
+  const check = $('settings-midi-out')
+  if (check && check.checked !== !!ui.midiOut) check.checked = !!ui.midiOut
+  updateMidiExportButton()
+}
+
+/** MIDI 出力（midi💾）ボタンの表示設定を変更して保存する */
+async function setMidiOut(enabled) {
+  const res = await api('/api/midi-out', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ midiOut: !!enabled, format: ui.format }),
+  })
+  if (!res.ok) {
+    showMessage(res.error || 'MIDI 出力の設定を保存できませんでした。', true)
+    applyMidiOutControls()
+    return
+  }
+  ui.midiOut = !!res.midiOut
+  applyMidiOutControls()
+  showMessage(
+    ui.midiOut
+      ? 'MIDI 出力（midi💾）ボタンを表示しました。'
+      : 'MIDI 出力（midi💾）ボタンを非表示にしました。',
+    false,
+  )
+}
+
 /** 「読込」ボタン: フォルダ選択ダイアログを開き、選んだディレクトリを読み込む */
 async function pickDir() {
   const btn = $('dir-button')
@@ -1268,19 +1314,20 @@ function selectedRollTitle() {
 
 // ピアノロールの 2 つの表示（small = 再生パネルの埋め込み、large = 拡大ポップアップ）
 const PIANOROLL_ROLES = {
+  // 「＋」6 回分の拡大が初期値（ui.pianoRollZoom の初期値と揃える）
   small: {
     visualizer: 'pianoroll',
     info: 'pianoroll-info',
     pedalViewport: 'pianoroll-pedal-viewport',
     pedalTrack: 'pianoroll-pedal-track',
-    config: { noteHeight: 3, pixelsPerTimeStep: 20 },
+    config: { noteHeight: 3, pixelsPerTimeStep: 76.3 },
   },
   large: {
     visualizer: 'pianoroll-large',
     info: 'pianoroll-large-info',
     pedalViewport: 'pianoroll-large-pedal-viewport',
     pedalTrack: 'pianoroll-large-pedal-track',
-    config: { noteHeight: 7, pixelsPerTimeStep: 36 },
+    config: { noteHeight: 7, pixelsPerTimeStep: 137.32 },
   },
 }
 
@@ -1318,6 +1365,7 @@ function cancelHoverPreview() {
   }
   hoverPreview.token++
   hoverPreview.key = ''
+  ui.verticalPreview = null
   const preview = $('pianoroll-preview')
   if (preview) {
     preview.classList.add('hidden')
@@ -1429,6 +1477,8 @@ async function showHoverPreview(path, song) {
       preview.src = hoverPreview.blob
       preview.classList.remove('hidden')
       decoratePreviewWhenReady(channels, token)
+      // 縦型（落下式）ロールのプレビュー用データも同じ noteSequence から構築する
+      setupVerticalPreviewWhenReady(channels, token)
     })
     const info = $('pianoroll-info')
     if (info) {
@@ -1557,7 +1607,7 @@ function loadPianoRollHeight() {
 }
 
 function songsPianoRollBox() {
-  return document.querySelector('.songs-panel .pianoroll-box')
+  return document.querySelector('.roll-panel .pianoroll-box')
 }
 
 /** ドラッグできるピアノロールの高さの範囲 */
@@ -1689,6 +1739,8 @@ function zoomPianoRollBy(name, factor) {
 }
 
 function applyPianoRollZoom(name) {
+  // 縦型（落下式）は描画時に ui.pianoRollZoom[name] を直接読むので、横型 visualizer の再設定は不要
+  if (pianoRollMode() === 'vertical') return
   const element = $(PIANOROLL_ROLES[name].visualizer)
   if (!element || !ui.pianoRollKeys[name]) return
   // config を変えると <midi-visualizer> が同じ src から再描画する（rAF が新しい SVG を装飾し直す）
@@ -1711,11 +1763,13 @@ function clearPianoRollDisplay(name) {
   const pedalTrack = $(role.pedalTrack)
   if (pedalTrack) pedalTrack.innerHTML = ''
   ui.pianoRolls[name] = null
+  ui.verticalRolls[name] = null
 }
 
 /** そのロールの装飾状態・チャンネル順・Blob URL をクリアする（Blob URL は少し後に解放） */
 function clearPianoRollBlob(name) {
   ui.pianoRolls[name] = null
+  ui.verticalRolls[name] = null
   ui.pianoRollChannels[name] = []
   ui.pianoRollRanges[name] = null
   const previous = ui.pianoRollBlobs[name]
@@ -1898,9 +1952,17 @@ function trySetupPianoRoll(name) {
   const element = $(role.visualizer)
   if (!element || !key) return
   const ns = element.noteSequence
+  if (!ns || !Array.isArray(ns.notes) || !ns.notes.length) return
+
+  // 縦型（落下式）ロール用のデータも同じ noteSequence から構築しておく（SVG が無くても可）
+  const vertical = ui.verticalRolls[name]
+  if (!vertical || vertical.key !== key || vertical.ns !== ns) {
+    setupVerticalRollData(name)
+  }
+
   const wrapper = element.querySelector('.piano-roll-visualizer')
   const svg = wrapper ? wrapper.querySelector('svg') : null
-  if (!ns || !Array.isArray(ns.notes) || !ns.notes.length || !svg) return
+  if (!svg) return
   const rects = svg.querySelectorAll('rect[data-index]')
   if (!rects.length) return
 
@@ -2093,6 +2155,11 @@ async function seekFromPianoRoll(roll, seconds) {
 function updatePianoRollOne(name, now) {
   const key = ui.pianoRollKeys[name]
   if (!key) return
+  // 縦型（落下式）表示は Canvas に描く
+  if (pianoRollMode() === 'vertical') {
+    updateVerticalPianoRoll(name, now)
+    return
+  }
   const existing = ui.pianoRolls[name]
   if (!existing || existing.key !== key || !existing.svg.isConnected) trySetupPianoRoll(name)
   const roll = ui.pianoRolls[name]
@@ -2172,6 +2239,506 @@ function pianoRollFrame(now) {
   requestAnimationFrame(pianoRollFrame)
 }
 
+// ---------------------------------------------------------------------------
+// 縦型（落下式）ピアノロールと 横型との切り替え
+//   上から下へノートが流れ、一番下の鍵盤の上端（判定ライン）にノートの下端が
+//   届いた瞬間が発音タイミング。押鍵中は判定ラインで音符が縮み、鍵盤が光る。
+//   描画データは横型と同じ <midi-visualizer> の noteSequence から作る。
+// ---------------------------------------------------------------------------
+const ROLL_MODE_STORAGE_KEY = 'nsf2openpiano.rollMode'
+/** 白鍵の音名（0 = C からの半音番号） */
+const WHITE_KEY_PITCH_CLASSES = new Set([0, 2, 4, 5, 7, 9, 11])
+const VERTICAL_ROLL_MIN_KEYS = 25
+const VERTICAL_ROLL_MIN_PITCH = 21 // A0
+const VERTICAL_ROLL_MAX_PITCH = 108 // C8
+const VERTICAL_ROLL_ACTIVE_FILL = 'hsl(48, 100%, 84%)'
+
+function pianoRollMode() {
+  return ui.rollMode === 'horizontal' ? 'horizontal' : 'vertical'
+}
+
+function loadRollMode() {
+  try {
+    const saved = localStorage.getItem(ROLL_MODE_STORAGE_KEY)
+    if (saved === 'vertical' || saved === 'horizontal') return saved
+  } catch {
+    // 読めなくても既定（縦型）のまま
+  }
+  return 'vertical'
+}
+
+function syncRollModeUi() {
+  const mode = pianoRollMode()
+  const vertical = mode === 'vertical'
+  const panel = document.querySelector('.roll-panel')
+  if (panel) panel.dataset.mode = mode
+  const dialog = $('pianoroll-popup')
+  if (dialog) dialog.dataset.mode = mode
+  for (const [id, value] of [
+    ['roll-mode-vertical', 'vertical'],
+    ['roll-mode-horizontal', 'horizontal'],
+    ['pianoroll-popup-mode-vertical', 'vertical'],
+    ['pianoroll-popup-mode-horizontal', 'horizontal'],
+  ]) {
+    const btn = $(id)
+    if (!btn) continue
+    const active = value === mode
+    btn.classList.toggle('active', active)
+    btn.setAttribute('aria-selected', String(active))
+  }
+  const zoomInTitle = vertical
+    ? '上から下への流れを拡大（ピアノロール上でホイール上）'
+    : '横方向に拡大（ピアノロール上でホイール上）'
+  const zoomOutTitle = vertical
+    ? '上から下への流れを縮小（ピアノロール上でホイール下）'
+    : '横方向に縮小（ピアノロール上でホイール下）'
+  for (const id of ['pianoroll-zoom-in', 'pianoroll-large-zoom-in']) {
+    const btn = $(id)
+    if (!btn) continue
+    btn.title = zoomInTitle
+    btn.setAttribute('aria-label', vertical ? 'ピアノロールの時間方向を拡大' : 'ピアノロールを横方向に拡大')
+  }
+  for (const id of ['pianoroll-zoom-out', 'pianoroll-large-zoom-out']) {
+    const btn = $(id)
+    if (!btn) continue
+    btn.title = zoomOutTitle
+    btn.setAttribute('aria-label', vertical ? 'ピアノロールの時間方向を縮小' : 'ピアノロールを横方向に縮小')
+  }
+}
+
+function setRollMode(mode, { save = true } = {}) {
+  const next = mode === 'horizontal' ? 'horizontal' : 'vertical'
+  const changed = next !== ui.rollMode
+  ui.rollMode = next
+  if (save) {
+    try {
+      localStorage.setItem(ROLL_MODE_STORAGE_KEY, next)
+    } catch {
+      // 保存できなくても動作は続ける
+    }
+  }
+  syncRollModeUi()
+  if (!changed) return
+  if (next === 'horizontal') {
+    // 横型に戻すときは、現在のズーム値で横型 visualizer を再描画させる
+    for (const name of ['small', 'large']) {
+      const element = $(PIANOROLL_ROLES[name].visualizer)
+      if (!element || !ui.pianoRollKeys[name]) continue
+      ui.pianoRolls[name] = null
+      element.config = pianorollConfig(name)
+    }
+  } else {
+    // 縦型へ: 横型のデータがあれば noteSequence から即座に構築できる
+    for (const name of ['small', 'large']) {
+      if (ui.pianoRollKeys[name] && !ui.verticalRolls[name]) setupVerticalRollData(name)
+    }
+  }
+}
+
+/** noteSequence から縦型ロールの描画データを作る（曲・プレビューで共用） */
+function buildVerticalRollData(ns, channels, title) {
+  if (!ns || !Array.isArray(ns.notes) || !ns.notes.length) return null
+  const list = []
+  let minPitch = Infinity
+  let maxPitch = -Infinity
+  for (const note of ns.notes) {
+    const pitch = Math.round(Number(note.pitch))
+    if (!Number.isFinite(pitch)) continue
+    const start = Math.max(0, Number(note.startTime) || 0)
+    const end = Math.max(start, Number(note.endTime) || start)
+    const instrument = Number.isInteger(note.instrument) ? note.instrument : 0
+    const chId = (channels && channels[instrument]) || ''
+    const style = pianorollStyleForChannel(chId, instrument)
+    list.push({
+      start,
+      end,
+      pitch,
+      channel: chId,
+      fill: pianorollVelocityFill(note.velocity, style),
+    })
+    if (pitch < minPitch) minPitch = pitch
+    if (pitch > maxPitch) maxPitch = pitch
+  }
+  if (!list.length) return null
+  list.sort((a, b) => a.start - b.start || a.pitch - b.pitch)
+
+  // 鍵盤の音域: 曲の音域 + 上下 2 鍵の余白、最低 2 オクターブ（25 鍵）は見せる
+  let viewMin = minPitch - 2
+  let viewMax = maxPitch + 2
+  if (viewMax - viewMin + 1 < VERTICAL_ROLL_MIN_KEYS) {
+    const extra = VERTICAL_ROLL_MIN_KEYS - (viewMax - viewMin + 1)
+    viewMin -= Math.floor(extra / 2)
+    viewMax += Math.ceil(extra / 2)
+  }
+  if (viewMin < VERTICAL_ROLL_MIN_PITCH) {
+    viewMax += VERTICAL_ROLL_MIN_PITCH - viewMin
+    viewMin = VERTICAL_ROLL_MIN_PITCH
+  }
+  if (viewMax > VERTICAL_ROLL_MAX_PITCH) {
+    viewMin -= viewMax - VERTICAL_ROLL_MAX_PITCH
+    viewMax = VERTICAL_ROLL_MAX_PITCH
+  }
+  viewMin = Math.max(VERTICAL_ROLL_MIN_PITCH, viewMin)
+
+  // 白鍵・黒鍵のレイアウト（鍵盤の描画と音符の x 位置に使う）
+  const keyByPitch = new Map()
+  let whiteCount = 0
+  for (let p = viewMin; p <= viewMax; p += 1) {
+    const pc = ((p % 12) + 12) % 12
+    const black = !WHITE_KEY_PITCH_CLASSES.has(pc)
+    if (black) {
+      // 黒鍵は直前の白鍵と次の白鍵の境界にまたがる（whiteCount = 直前の白鍵の次のインデックス）
+      keyByPitch.set(p, { black: true, whiteIndex: whiteCount })
+    } else {
+      keyByPitch.set(p, { black: false, whiteIndex: whiteCount })
+      whiteCount += 1
+    }
+  }
+
+  // サスティンペダル（CC64）
+  const pedals = []
+  const cc64 = (ns.controlChanges || [])
+    .filter((c) => c.controlNumber === 64)
+    .sort((a, b) => a.time - b.time || (ccValue(a) >= 64 ? 1 : 0) - (ccValue(b) >= 64 ? 1 : 0))
+  let pedalDownAt = null
+  for (const ev of cc64) {
+    if (ccValue(ev) >= 64) {
+      if (pedalDownAt == null) pedalDownAt = Number(ev.time) || 0
+    } else if (pedalDownAt != null) {
+      const end = Number(ev.time) || 0
+      if (end > pedalDownAt) pedals.push({ start: pedalDownAt, end })
+      pedalDownAt = null
+    }
+  }
+  const totalTime = Math.max(0.001, Number(ns.totalTime) || 1)
+  if (pedalDownAt != null) {
+    pedals.push({ start: pedalDownAt, end: Math.max(totalTime, pedalDownAt) })
+  }
+
+  // 小節・拍の長さ（テンポと拍子から。無ければ 120BPM・4/4）
+  const tempo = ns.tempos && ns.tempos[0] && Number(ns.tempos[0].qpm) > 0 ? Number(ns.tempos[0].qpm) : 120
+  const ts = ns.timeSignatures && ns.timeSignatures[0] ? ns.timeSignatures[0] : null
+  const beatsPerBar = ts && Number(ts.numerator) > 0 ? Number(ts.numerator) : 4
+  const denominator = ts && Number(ts.denominator) > 0 ? Number(ts.denominator) : 4
+  const barSeconds = Math.max(0.1, beatsPerBar * (60 / tempo) * (4 / denominator))
+
+  return {
+    title: title || '',
+    notes: list,
+    pedals,
+    totalTime,
+    viewMin,
+    viewMax,
+    keyByPitch,
+    whiteCount,
+    beatsPerBar,
+    barSeconds,
+  }
+}
+
+/** 縦型ロールのデータを <midi-visualizer> の noteSequence から構築する */
+function setupVerticalRollData(name) {
+  const role = PIANOROLL_ROLES[name]
+  const key = ui.pianoRollKeys[name]
+  const element = $(role.visualizer)
+  if (!element || !key) return
+  const ns = element.noteSequence
+  const data = buildVerticalRollData(ns, ui.pianoRollChannels[name] || [], selectedRollTitle())
+  if (!data) return
+  // ns を保持して、曲切り替えで noteSequence が差し替わったら作り直せるようにする
+  ui.verticalRolls[name] = { ...data, key, name, ns }
+}
+
+/** ホバープレビュー用の縦型データを、プレビューの noteSequence から構築する（描画完了を待つ） */
+function setupVerticalPreviewWhenReady(channels, token, tries = 60) {
+  if (token !== hoverPreview.token) return
+  const element = $('pianoroll-preview')
+  const ns = element && element.noteSequence
+  if (ns && Array.isArray(ns.notes) && ns.notes.length) {
+    const data = buildVerticalRollData(ns, channels, '')
+    if (data && token === hoverPreview.token) ui.verticalPreview = data
+    return
+  }
+  if (tries > 0) {
+    setTimeout(() => setupVerticalPreviewWhenReady(channels, token, tries - 1), 50)
+  }
+}
+
+/** 縦型ロール 1 つ分の毎フレーム更新（再生位置に合わせて Canvas に描く） */
+function updateVerticalPianoRoll(name, now) {
+  const key = ui.pianoRollKeys[name]
+  if (!key) return
+  // ホバープレビュー中はプレビュー曲を先頭位置で表示する
+  if (name === 'small' && ui.verticalPreview) {
+    drawVerticalPianoRoll($('pianoroll-vertical'), ui.verticalPreview, 0, ui.pianoRollZoom.small)
+    return
+  }
+  const element = $(PIANOROLL_ROLES[name].visualizer)
+  let roll = ui.verticalRolls[name]
+  if (!roll || roll.key !== key || (element && roll.ns !== element.noteSequence)) {
+    setupVerticalRollData(name)
+    roll = ui.verticalRolls[name]
+  }
+  if (!roll) return
+  const clock = ui.playClock
+  const followed = !!(clock && roll.title && clock.title === roll.title)
+  let pos = 0
+  if (followed) {
+    pos = (Number(clock.position) || 0) + (clock.playing ? Math.max(0, (now - clock.at) / 1000) : 0)
+    pos = Math.max(0, Math.min(roll.totalTime, pos))
+  }
+  const canvas = $(name === 'small' ? 'pianoroll-vertical' : 'pianoroll-large-vertical')
+  drawVerticalPianoRoll(canvas, roll, pos, ui.pianoRollZoom[name])
+}
+
+/**
+ * 縦型（落下式）ピアノロールを Canvas に描く。
+ * pos が現在の再生位置（秒）。ノートの下端が判定ライン（鍵盤の上端）に届いた瞬間が発音タイミング。
+ */
+function drawVerticalPianoRoll(canvas, roll, pos, pxPerSec) {
+  if (!canvas || !roll) return
+  const rect = canvas.getBoundingClientRect()
+  const cssW = Math.floor(rect.width)
+  const cssH = Math.floor(rect.height)
+  if (cssW < 24 || cssH < 24) return
+
+  const dpr = Math.min(2, window.devicePixelRatio || 1)
+  const bw = Math.round(cssW * dpr)
+  const bh = Math.round(cssH * dpr)
+  if (canvas.width !== bw || canvas.height !== bh) {
+    canvas.width = bw
+    canvas.height = bh
+  }
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  ctx.clearRect(0, 0, cssW, cssH)
+
+  const kbH = Math.max(26, Math.min(54, Math.round(cssH * 0.17)))
+  const lineY = cssH - kbH
+  const whiteW = cssW / Math.max(1, roll.whiteCount)
+  const blackW = whiteW * 0.62
+  const speed = Math.max(2, Number(pxPerSec) || 20)
+
+  // 背景
+  ctx.fillStyle = '#0b0907'
+  ctx.fillRect(0, 0, cssW, cssH)
+
+  // 白鍵の列ごとの薄い縞と、C（ド）の位置の縦線
+  let band = 0
+  for (const [pitch, key] of roll.keyByPitch) {
+    if (key.black) continue
+    band += 1
+    if (band % 2 === 0) {
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.018)'
+      ctx.fillRect(key.whiteIndex * whiteW, 0, whiteW, lineY)
+    }
+    if (pitch % 12 === 0) {
+      const x = Math.round((key.whiteIndex + 0.5) * whiteW) + 0.5
+      ctx.strokeStyle = 'rgba(230, 192, 122, 0.11)'
+      ctx.lineWidth = 1
+      ctx.beginPath()
+      ctx.moveTo(x, 0)
+      ctx.lineTo(x, lineY)
+      ctx.stroke()
+    }
+  }
+
+  // 拍線・小節線（現在位置から未来方向へ）
+  const topTime = pos + lineY / speed
+  const beat = roll.barSeconds / Math.max(1, roll.beatsPerBar)
+  if (beat * speed >= 9) {
+    const firstBeat = Math.floor(Math.max(0, pos) / beat)
+    for (let i = firstBeat; ; i += 1) {
+      const t = i * beat
+      const y = lineY - (t - pos) * speed
+      if (y < -2) break
+      if (i % Math.max(1, roll.beatsPerBar) === 0) continue
+      ctx.strokeStyle = 'rgba(230, 192, 122, 0.07)'
+      ctx.lineWidth = 1
+      ctx.beginPath()
+      ctx.moveTo(0, Math.round(y) + 0.5)
+      ctx.lineTo(cssW, Math.round(y) + 0.5)
+      ctx.stroke()
+    }
+  }
+  const firstBar = Math.floor(Math.max(0, pos) / roll.barSeconds)
+  for (let i = firstBar; ; i += 1) {
+    const t = i * roll.barSeconds
+    const y = lineY - (t - pos) * speed
+    if (y < -2) break
+    ctx.strokeStyle = 'rgba(230, 192, 122, 0.2)'
+    ctx.lineWidth = 1
+    ctx.beginPath()
+    ctx.moveTo(0, Math.round(y) + 0.5)
+    ctx.lineTo(cssW, Math.round(y) + 0.5)
+    ctx.stroke()
+  }
+
+  // 音符（判定ラインより上だけにクリップ。下端が発音タイミング）
+  const activePitches = new Set()
+  const visibleUntil = topTime + 0.3
+  ctx.save()
+  ctx.beginPath()
+  ctx.rect(0, 0, cssW, lineY)
+  ctx.clip()
+  for (const note of roll.notes) {
+    if (note.start > visibleUntil) break
+    if (note.end < pos - 0.02) continue
+    const active = note.start <= pos && pos < note.end
+    if (active) activePitches.add(note.pitch)
+    const key = roll.keyByPitch.get(note.pitch)
+    if (!key) continue
+    const yBottom = lineY - (note.start - pos) * speed
+    const yTop = lineY - (note.end - pos) * speed
+    const bottom = Math.min(lineY, yBottom)
+    const top = Math.min(bottom - 2, yTop)
+    const h = bottom - top
+    if (h < 1) continue
+    let left
+    let width
+    if (key.black) {
+      width = Math.max(2, blackW * 0.94)
+      left = key.whiteIndex * whiteW - width / 2
+    } else {
+      width = Math.max(2, whiteW * 0.72)
+      left = (key.whiteIndex + 0.5) * whiteW - width / 2
+    }
+    const r = Math.max(1.5, Math.min(3.5, width * 0.25))
+    ctx.fillStyle = active ? VERTICAL_ROLL_ACTIVE_FILL : note.fill
+    ctx.beginPath()
+    if (typeof ctx.roundRect === 'function') ctx.roundRect(left, top, width, h, r)
+    else ctx.rect(left, top, width, h)
+    ctx.fill()
+    ctx.strokeStyle = active ? 'rgba(255, 255, 255, 0.55)' : 'rgba(0, 0, 0, 0.4)'
+    ctx.lineWidth = 1
+    ctx.stroke()
+  }
+  ctx.restore()
+
+  // 鍵盤（白鍵 → 黒鍵の順に重ねる）
+  ctx.fillStyle = '#15120e'
+  ctx.fillRect(0, lineY, cssW, kbH)
+  for (const [pitch, key] of roll.keyByPitch) {
+    if (key.black) continue
+    const x = key.whiteIndex * whiteW
+    const pressed = activePitches.has(pitch)
+    ctx.fillStyle = pressed ? '#ffd991' : '#e8dfcd'
+    ctx.fillRect(x, lineY, whiteW, kbH)
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)'
+    ctx.lineWidth = 1
+    ctx.strokeRect(x + 0.5, lineY + 0.5, Math.max(1, whiteW - 1), kbH - 1)
+    if (pressed) {
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.35)'
+      ctx.fillRect(x + 1, lineY + 1, Math.max(1, whiteW - 2), Math.max(2, kbH * 0.22))
+    }
+  }
+  const blackH = Math.round(kbH * 0.62)
+  for (const [pitch, key] of roll.keyByPitch) {
+    if (!key.black) continue
+    const x = key.whiteIndex * whiteW - blackW / 2
+    const pressed = activePitches.has(pitch)
+    ctx.fillStyle = pressed ? '#e6c07a' : '#1b1612'
+    ctx.fillRect(x, lineY, blackW, blackH)
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.65)'
+    ctx.lineWidth = 1
+    ctx.strokeRect(x + 0.5, lineY + 0.5, Math.max(1, blackW - 1), blackH - 1)
+    if (pressed) {
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.4)'
+      ctx.fillRect(x + 1, lineY + 1, Math.max(1, blackW - 2), Math.max(2, blackH * 0.25))
+    }
+  }
+  // C の音名ラベル（白鍵の幅があるときだけ）
+  if (whiteW >= 12) {
+    ctx.font = `600 ${Math.max(8, Math.min(11, Math.round(whiteW * 0.72)))}px "Segoe UI", "Yu Gothic UI", sans-serif`
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'bottom'
+    for (const [pitch, key] of roll.keyByPitch) {
+      if (key.black || pitch % 12 !== 0) continue
+      const x = (key.whiteIndex + 0.5) * whiteW
+      ctx.fillStyle = 'rgba(70, 55, 38, 0.82)'
+      ctx.fillText(`C${Math.floor(pitch / 12) - 1}`, x, lineY + kbH - 4)
+    }
+  }
+
+  // 判定ライン（一番下の鍵盤の上端。ここにノートの下端が届いた瞬間が発音タイミング）
+  const hitFlash =
+    activePitches.size > 0 ? 'rgba(255, 217, 145, 0.22)' : 'rgba(255, 217, 145, 0.12)'
+  ctx.fillStyle = hitFlash
+  ctx.fillRect(0, lineY - 4, cssW, 4)
+  ctx.strokeStyle = 'rgba(255, 217, 145, 0.95)'
+  ctx.lineWidth = 2
+  ctx.beginPath()
+  ctx.moveTo(0, lineY)
+  ctx.lineTo(cssW, lineY)
+  ctx.stroke()
+
+  // サスティンペダル状態（判定ライン右下の小さなインジケーター）
+  const pedalDown = roll.pedals.some((p) => pos >= p.start && pos < p.end)
+  const indW = 26
+  const indH = 4
+  const indX = cssW - indW - 6
+  const indY = lineY - 10
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.55)'
+  ctx.fillRect(indX - 2, indY - 2, indW + 4, indH + 4)
+  ctx.fillStyle = pedalDown ? '#ffd991' : 'rgba(255, 255, 255, 0.16)'
+  ctx.fillRect(indX, indY, indW, indH)
+}
+
+function bindRollMode() {
+  for (const [id, mode] of [
+    ['roll-mode-vertical', 'vertical'],
+    ['roll-mode-horizontal', 'horizontal'],
+    ['pianoroll-popup-mode-vertical', 'vertical'],
+    ['pianoroll-popup-mode-horizontal', 'horizontal'],
+  ]) {
+    const btn = $(id)
+    if (btn) btn.addEventListener('click', () => setRollMode(mode))
+  }
+  // 縦型キャンバスのホイールズームとクリックシーク
+  for (const [id, name] of [
+    ['pianoroll-vertical', 'small'],
+    ['pianoroll-large-vertical', 'large'],
+  ]) {
+    const canvas = $(id)
+    if (!canvas) continue
+    canvas.addEventListener(
+      'wheel',
+      (e) => {
+        if (pianoRollMode() !== 'vertical') return
+        if (e.deltaY === 0) return
+        e.preventDefault()
+        zoomPianoRollBy(name, e.deltaY < 0 ? PIANOROLL_WHEEL_ZOOM_STEP : 1 / PIANOROLL_WHEEL_ZOOM_STEP)
+      },
+      { passive: false },
+    )
+    canvas.addEventListener('click', (e) => {
+      if (pianoRollMode() !== 'vertical') return
+      const roll = name === 'small' ? (ui.verticalPreview || ui.verticalRolls.small) : ui.verticalRolls.large
+      if (!roll || (name === 'small' && ui.verticalPreview)) return
+      const rect = canvas.getBoundingClientRect()
+      const kbH = Math.max(26, Math.min(54, Math.round(rect.height * 0.17)))
+      const lineY = rect.height - kbH
+      const y = e.clientY - rect.top
+      if (y >= lineY || y < 0) return
+      const pxPerSec = Math.max(2, Number(ui.pianoRollZoom[name]) || 20)
+      const clock = ui.playClock
+      const cur =
+        clock && roll.title && clock.title === roll.title
+          ? Math.max(
+              0,
+              (Number(clock.position) || 0) +
+                (clock.playing ? Math.max(0, performance.now() - clock.at) / 1000 : 0),
+            )
+          : 0
+      const target = Math.max(0, Math.min(roll.totalTime, cur + (lineY - y) / pxPerSec))
+      seekFromPianoRoll({ title: roll.title, duration: roll.totalTime }, target)
+    })
+  }
+  // 前回の表示方向を復元（未保存なら縦型＝落下式）
+  setRollMode(loadRollMode(), { save: false })
+}
+
 /** 選択中の曲の OpenPiano でのタイトル（再生される譜面の title と同じ形式）。未選択なら null */
 function selectedPlayTitle() {
   return ui.nsf && ui.selectedSong != null ? `${ui.nsf.title} - Song ${ui.selectedSong}` : null
@@ -2212,6 +2779,43 @@ function scheduleOriginalResync() {
 
 function originalKey() {
   return ui.selectedPath && ui.selectedSong != null ? `${ui.selectedPath}#${ui.selectedSong}` : ''
+}
+
+/** 原曲ボタンの表示を状態に合わせる（トグル） */
+// ---- GUI 透過（トップバーの GUI透過 ボタン。不透明度 90% = 10% 透過） ----
+const GUI_TRANSPARENT_STORAGE_KEY = 'nsf2openpiano.guiTransparent'
+
+function applyGuiTransparent(enabled, { save = false } = {}) {
+  const on = !!enabled
+  ui.guiTransparent = on
+  document.body.classList.toggle('gui-transparent', on)
+  const btn = $('gui-transparent-toggle')
+  if (btn) {
+    btn.classList.toggle('on', on)
+    btn.setAttribute('aria-pressed', String(on))
+    btn.title = on
+      ? 'GUI の透過をやめる（不透明度 100% に戻す）'
+      : 'GUI の不透明度を 90% にして背景の OpenPiano を見やすくする'
+  }
+  if (save) {
+    try {
+      localStorage.setItem(GUI_TRANSPARENT_STORAGE_KEY, on ? '1' : '0')
+    } catch {
+      // 保存できなくても動作は続ける
+    }
+  }
+}
+
+function toggleGuiTransparent() {
+  applyGuiTransparent(!ui.guiTransparent, { save: true })
+}
+
+function loadGuiTransparent() {
+  try {
+    return localStorage.getItem(GUI_TRANSPARENT_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
 }
 
 /** 原曲ボタンの表示を状態に合わせる（トグル） */
@@ -2551,11 +3155,13 @@ async function refreshQueueForView() {
   return true
 }
 
-/** 再生パネルのローディング表示（曲の変換・送信待ち）を出す */
+/** 再生パネルの見出し「再生」の横に「送信中」を出す（詳細は title に） */
 function showPlayLoading(text) {
   const box = $('play-loading')
   if (!box) return
-  $('play-loading-text').textContent = text || '変換して送信中...'
+  const label = $('play-loading-text')
+  if (label) label.textContent = '送信中'
+  box.title = text || ''
   box.classList.remove('hidden')
 }
 
@@ -2691,12 +3297,36 @@ async function setOriginalVolume(v) {
   showMessage(`原曲の音量を ${Math.round(ui.originalVolume * 100)}% にしました。`)
 }
 
+/** 強弱コントラスト（%）の表示文字列（+5% / -10% / 0%） */
+function formatContrastValue(value) {
+  const n = Math.round(Number(value) || 0)
+  return `${n > 0 ? '+' : ''}${n}%`
+}
+
 /** ピアノ表現のコントロールの表示を ui の状態に合わせる */
 function applyExpressionControls() {
   const exprOn = !!ui.pianoExpression
   $('piano-expression-check').checked = exprOn
   $('piano-dynamic-select').value = ui.pianoDynamic
   $('piano-dynamic-select').disabled = !exprOn
+  // 強弱コントラスト（選んだ強弱に対する変化幅の倍率。マイナスで小さく、プラスで大きく）。
+  // ピアノ表現がオンのときだけ有効
+  const contrastSlider = $('piano-contrast-slider')
+  if (contrastSlider) {
+    if (!ui.pianoContrastDragging && document.activeElement !== contrastSlider) {
+      contrastSlider.value = String(ui.pianoContrast)
+    }
+    contrastSlider.disabled = !exprOn
+    const contrastValue = $('piano-contrast-value')
+    if (contrastValue) contrastValue.textContent = formatContrastValue(ui.pianoContrast)
+    const contrastLabel = contrastSlider.closest('label')
+    if (contrastLabel) {
+      contrastLabel.classList.toggle('disabled', !exprOn)
+      contrastLabel.title = exprOn
+        ? '選んだ強弱（上）を基準に、強弱の変化幅を調整します。マイナスで変化幅が小さく（平坦に）、プラスで大きく（メリハリを強く）なります（-30%〜+30%・5%刻み）'
+        : 'ピアノ表現がオフのため変更できません'
+    }
+  }
   $('sustain-pedal-check').checked = !!ui.sustainPedal
   $('sustain-pedal-check').disabled = !exprOn
   $('pedal-style-select').value = ui.pedalStyle
@@ -2959,12 +3589,13 @@ async function setExpression(patch) {
   }
   ui.pianoExpression = res.settings.pianoExpression
   ui.pianoDynamic = res.settings.pianoDynamic
+  ui.pianoContrast = Math.round(res.settings.pianoContrast ?? 0)
   ui.sustainPedal = res.settings.sustainPedal
   ui.pedalStyle = res.settings.pedalStyle
   ui.timingHumanizeMs = Math.round(res.settings.timingHumanizeMs)
   applyExpressionControls()
   const summary = ui.pianoExpression
-    ? `強弱 ${ui.pianoDynamic} / ペダル ${ui.sustainPedal ? ui.pedalStyle : 'なし'} / アタック揺らぎ +0〜${ui.timingHumanizeMs}ms`
+    ? `強弱 ${ui.pianoDynamic}（コントラスト ${formatContrastValue(ui.pianoContrast)}） / ペダル ${ui.sustainPedal ? ui.pedalStyle : 'なし'} / アタック揺らぎ +0〜${ui.timingHumanizeMs}ms`
     : 'オフ'
   await reapplySettings(`ピアノ表現を設定しました（${summary}）。`)
 }
@@ -3118,9 +3749,11 @@ function renderStatus(data) {
     conn.title = 'npx の初回ダウンロードは時間がかかることがあります'
   } else {
     conn.className = 'conn bad'
-    conn.textContent = '未接続 — 右上の「OpenPiano と接続」ボタンで OpenPiano を開いてください'
+    conn.textContent =
+      '未接続 — 右上の「OpenPiano を開く」ボタン（または画面下部のビューア）で OpenPiano を開いてください'
     conn.title = (data.mcp && data.mcp.error) || ''
   }
+  updatePianoDockStatus(data)
 
   const player = data.player
   const pb = data.playback || {}
@@ -3239,7 +3872,7 @@ function renderStatus(data) {
   let exprText = '—'
   if (pb.expression) {
     exprText = pb.expression.enabled
-      ? `強弱 ${pb.expression.dynamic} / サスティンペダル ${
+      ? `強弱 ${pb.expression.dynamic}（コントラスト ${formatContrastValue(pb.expression.contrast)}） / サスティンペダル ${
           pb.expression.pedal && pb.expression.pedalStyle
             ? `${pb.expression.pedalStyle}（${pb.expression.pedals} 区間）`
             : 'なし'
@@ -3422,6 +4055,8 @@ function fillSettingsForm() {
   if (portInput) portInput.value = cfg.port != null ? String(cfg.port) : ''
   const httpInput = $('settings-mcp-http-url')
   if (httpInput) httpInput.value = cfg.httpUrl || ''
+  const midiOutCheck = $('settings-midi-out')
+  if (midiOutCheck) midiOutCheck.checked = !!ui.midiOut
   updateSettingsModeFields()
 }
 
@@ -3437,6 +4072,154 @@ function showSettingsMessage(text, isError) {
   el.textContent = text
   el.classList.toggle('error', !!isError)
   el.classList.remove('hidden')
+}
+
+// ---------------------------------------------------------------------------
+// ライセンス・クレジット（トップバーの L ボタン → オーバーレイで表示）
+//   GET /api/licenses が返す THIRD-PARTY-NOTICES.md を簡易 Markdown 変換して表示する
+// ---------------------------------------------------------------------------
+let licensesMarkdownCache = null
+let licensesLoadPromise = null
+
+function escapeLicenseHtml(text) {
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+/** インライン Markdown（コード・リンク・太字・生 URL）を HTML にする。入力は HTML エスケープ済みで渡す */
+function renderLicenseInline(escaped) {
+  return escaped
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(
+      /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+      '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
+    )
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    // 生の URL をリンクにする（href 属性の中・コード内・タグ直後は対象外）
+    .replace(
+      /(^|[\s(（])(https?:\/\/[^\s()（）<>"。”]+)/g,
+      '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>',
+    )
+}
+
+/** THIRD-PARTY-NOTICES.md（見出し・段落・箇条書き・コードブロック・水平線）を表示用の HTML に変換する */
+function renderLicensesMarkdown(markdown) {
+  const lines = String(markdown || '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+  const html = []
+  let paragraph = []
+  let list = []
+  const flushParagraph = () => {
+    if (!paragraph.length) return
+    html.push(`<p>${renderLicenseInline(escapeLicenseHtml(paragraph.join(' ')))}</p>`)
+    paragraph = []
+  }
+  const flushList = () => {
+    if (!list.length) return
+    html.push(
+      `<ul>${list.map((item) => `<li>${renderLicenseInline(escapeLicenseHtml(item))}</li>`).join('')}</ul>`,
+    )
+    list = []
+  }
+  let i = 0
+  while (i < lines.length) {
+    const trimmed = lines[i].trim()
+    if (trimmed.startsWith('```')) {
+      flushParagraph()
+      flushList()
+      const code = []
+      i += 1
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        code.push(lines[i])
+        i += 1
+      }
+      i += 1 // 閉じフェンスを飛ばす
+      html.push(`<pre><code>${escapeLicenseHtml(code.join('\n'))}</code></pre>`)
+      continue
+    }
+    if (!trimmed) {
+      flushParagraph()
+      flushList()
+      i += 1
+      continue
+    }
+    const heading = /^(#{1,3})\s+(.*)$/.exec(trimmed)
+    if (heading) {
+      flushParagraph()
+      flushList()
+      const level = heading[1].length
+      html.push(`<h${level}>${renderLicenseInline(escapeLicenseHtml(heading[2]))}</h${level}>`)
+      i += 1
+      continue
+    }
+    if (/^---+$/.test(trimmed)) {
+      flushParagraph()
+      flushList()
+      html.push('<hr>')
+      i += 1
+      continue
+    }
+    if (/^-\s+/.test(trimmed)) {
+      flushParagraph()
+      list.push(trimmed.replace(/^-\s+/, ''))
+      i += 1
+      continue
+    }
+    paragraph.push(trimmed)
+    i += 1
+  }
+  flushParagraph()
+  flushList()
+  return html.join('\n')
+}
+
+async function loadLicensesMarkdown() {
+  if (licensesMarkdownCache != null) return licensesMarkdownCache
+  if (!licensesLoadPromise) {
+    licensesLoadPromise = (async () => {
+      const res = await fetch('/api/licenses')
+      const data = await res.json().catch(() => null)
+      if (!res.ok || !data || !data.ok) {
+        throw new Error((data && data.error) || `ライセンス情報を取得できませんでした（${res.status}）`)
+      }
+      licensesMarkdownCache = String(data.markdown || '')
+      return licensesMarkdownCache
+    })().finally(() => {
+      licensesLoadPromise = null
+    })
+  }
+  return licensesLoadPromise
+}
+
+async function openLicensesPopup() {
+  const dialog = $('licenses-popup')
+  if (!dialog || dialog.open) return
+  const body = $('licenses-popup-body')
+  if (body) body.innerHTML = '<p class="licenses-loading">読み込み中…</p>'
+  if (typeof dialog.showModal === 'function') dialog.showModal()
+  else dialog.setAttribute('open', '')
+  try {
+    const markdown = await loadLicensesMarkdown()
+    if (body) {
+      body.innerHTML = renderLicensesMarkdown(markdown)
+      body.scrollTop = 0
+    }
+  } catch (err) {
+    if (body) {
+      body.innerHTML = `<p class="licenses-error">${escapeLicenseHtml(err instanceof Error ? err.message : String(err))}</p>`
+    }
+  }
+}
+
+function closeLicensesPopup() {
+  const dialog = $('licenses-popup')
+  if (!dialog) return
+  if (typeof dialog.close === 'function') dialog.close()
+  else dialog.removeAttribute('open')
 }
 
 function openSettingsPopup() {
@@ -3511,7 +4294,7 @@ async function submitMcpSettings(payload, successText) {
     ui.openpianoUrl = res.openpianoUrl || ui.openpianoUrl
     if (res.mcpConfig) ui.mcpConfig = res.mcpConfig
     if (res.defaults) ui.defaults = res.defaults
-    const link = $('openpiano-link')
+    const link = $('openpiano-external-link')
     if (link) {
       link.href = ui.openpianoUrl
       link.title = ui.openpianoUrl
@@ -3575,11 +4358,12 @@ async function applyState(data) {
   ui.defaults = data.defaults || ui.defaults
   ui.openpianoUrl = data.openpianoUrl || ui.openpianoUrl
   if (data.mcpConfig) ui.mcpConfig = data.mcpConfig
+  if (data.embeddedViewer) ui.embeddedViewer = data.embeddedViewer
 
   const dirInput = $('dir-input')
   if (document.activeElement !== dirInput) dirInput.value = ui.baseDir
-  const link = $('openpiano-link')
-  if (link.href !== ui.openpianoUrl) {
+  const link = $('openpiano-external-link')
+  if (link && link.href !== ui.openpianoUrl) {
     link.href = ui.openpianoUrl
     link.title = ui.openpianoUrl
   }
@@ -3594,8 +4378,12 @@ async function applyState(data) {
   const favSig = favSignature(favList)
   if (favSig !== ui.favSig) applyFavorites(favList)
 
-  // マスター音量・ベース音量・その他の音量スライダーの同期（ドラッグ中は上書きしない）
   const settings = data.settings || {}
+  // MIDI 出力（midi💾）ボタンの表示同期
+  if (typeof settings.midiOut === 'boolean') ui.midiOut = settings.midiOut
+  applyMidiOutControls()
+
+  // マスター音量・ベース音量・その他の音量スライダーの同期（ドラッグ中は上書きしない）
   const serverMaster =
     Number.isFinite(settings.masterVolume) ? settings.masterVolume : ui.masterVolume
   ui.masterVolume = serverMaster
@@ -3663,6 +4451,9 @@ async function applyState(data) {
   // ピアノ表現（自動強弱・サスティンペダル）の同期
   if (typeof settings.pianoExpression === 'boolean') ui.pianoExpression = settings.pianoExpression
   if (typeof settings.pianoDynamic === 'string') ui.pianoDynamic = settings.pianoDynamic
+  if (Number.isFinite(settings.pianoContrast)) {
+    ui.pianoContrast = Math.round(settings.pianoContrast)
+  }
   if (typeof settings.sustainPedal === 'boolean') ui.sustainPedal = settings.sustainPedal
   if (typeof settings.pedalStyle === 'string') ui.pedalStyle = settings.pedalStyle
   if (Number.isFinite(settings.timingHumanizeMs)) {
@@ -3698,8 +4489,303 @@ async function applyState(data) {
   // 自動曲送り・前へ／次へ・手動再生で再生中の曲が変わったら、選択中の曲とピアノロールを追従させる
   await syncSelectionToPlayback(data.playback)
 
+  // 内蔵ビューアの接続先ポートが変わったら iframe を読み込み直す
+  if (ui.dockOpen && ui.dockFrameUrl && ui.dockFrameUrl !== embeddedOpenPianoUrl()) {
+    loadPianoDockFrame(true)
+  }
+
   renderStatus(data)
   renderSettingsStatus(data)
+}
+
+// ---------------------------------------------------------------------------
+// OpenPiano 内蔵ビューア（画面下部の背面レイヤー・シネマティック表示）
+//   OpenPiano のページを画面全体（100vw × 100vh）の背面（z-index: 0）に敷き、
+//   メイン画面（z-index: 1）を上半分に収める。下半分にピアノ画面が見える。
+// ---------------------------------------------------------------------------
+const DOCK_OPEN_STORAGE_KEY = 'nsf2openpiano.dock'
+const OPENPIANO_MAIN_BOTTOM_STORAGE_KEY = 'nsf2openpiano.mainPaneBottom'
+
+/** メイン画面（topbar + layout）を上半分に収めるため、トップバーの実測高さを CSS 変数に入れる */
+function syncOpenPianoTopbarHeight() {
+  const topbar = document.querySelector('.topbar')
+  if (!topbar) return
+  document.documentElement.style.setProperty(
+    '--openpiano-topbar-h',
+    `${Math.max(0, Math.round(topbar.getBoundingClientRect().height))}px`,
+  )
+}
+
+/** メイン画面の下限（画面の上からの px）を、トップバー + 最小 220px 〜 画面下端 - 120px に収める */
+function clampOpenPianoMainBottom(px) {
+  const topbar = document.querySelector('.topbar')
+  const topbarH = topbar ? topbar.getBoundingClientRect().height : 80
+  const min = Math.round(topbarH + 220)
+  const max = Math.max(min, Math.round(window.innerHeight - 120))
+  const value = Number(px)
+  if (!Number.isFinite(value)) {
+    return Math.max(min, Math.min(max, Math.round(window.innerHeight * 0.5)))
+  }
+  return Math.max(min, Math.min(max, Math.round(value)))
+}
+
+/** 保存されたメイン画面の下限（px）。未設定なら null */
+function loadOpenPianoMainBottom() {
+  try {
+    const saved = Number(localStorage.getItem(OPENPIANO_MAIN_BOTTOM_STORAGE_KEY))
+    if (Number.isFinite(saved) && saved > 0) return saved
+  } catch {
+    // 読めなくても既定（50%）のまま
+  }
+  return null
+}
+
+/** メイン画面の下限を設定する（CSS 変数 --openpiano-main-bottom。境界ハンドルの位置と layout の高さに使う） */
+function setOpenPianoMainBottom(px, { save = false } = {}) {
+  const value = clampOpenPianoMainBottom(px)
+  ui.mainPaneBottom = value
+  document.documentElement.style.setProperty('--openpiano-main-bottom', `${value}px`)
+  if (save) {
+    try {
+      localStorage.setItem(OPENPIANO_MAIN_BOTTOM_STORAGE_KEY, String(value))
+    } catch {
+      // 保存できなくても動作は続ける
+    }
+  }
+  return value
+}
+
+/** メイン画面の下限を初期値（画面の 50%）に戻す（境界ハンドルのダブルクリック） */
+function resetOpenPianoMainBottom() {
+  setOpenPianoMainBottom(window.innerHeight * 0.5, { save: true })
+  requestAnimationFrame(() => window.dispatchEvent(new Event('resize')))
+}
+
+function embeddedOpenPianoUrl() {
+  const ev = ui.embeddedViewer || {}
+  const base = ev.path || '/openpiano/'
+  const port =
+    Number.isInteger(ev.bridgePort) && ev.bridgePort > 0
+      ? ev.bridgePort
+      : Number.isInteger(ui.mcpConfig && ui.mcpConfig.port) && ui.mcpConfig.port > 0
+        ? ui.mcpConfig.port
+        : 4177
+  // ?mcp=<ブリッジポート> で MCP に接続、?cinema=1 で最初からシネマティックフレーム、
+  // ?camera=pov で初期カメラを First person、?cinemaAlign=bottom でシネマティックフレームを下端に寄せる
+  return `${base}?mcp=${port}&cinema=1&camera=pov&cinemaAlign=bottom`
+}
+
+function loadPianoDockFrame(force = false) {
+  const frame = $('openpiano-frame')
+  if (!frame) return
+  if ((ui.embeddedViewer || {}).available === false) {
+    ui.dockFrameUrl = ''
+    updatePianoDockStatus(null)
+    return
+  }
+  const url = embeddedOpenPianoUrl()
+  if (!force && ui.dockFrameUrl === url && frame.getAttribute('src')) return
+  ui.dockFrameUrl = url
+  if (force && frame.getAttribute('src') === url) {
+    // 同じ URL の再読み込み
+    try {
+      frame.contentWindow.location.reload()
+      return
+    } catch {
+      // クロスオリジン等で触れない場合は src を張り直す
+    }
+  }
+  frame.src = url
+  updatePianoDockStatus(null)
+}
+
+function syncPianoDockToggleButton() {
+  const toggle = $('openpiano-toggle')
+  const extra = $('openpiano-extra')
+  if (extra) extra.classList.toggle('hidden', !ui.dockOpen)
+  if (!toggle) return
+  toggle.setAttribute('aria-pressed', String(!!ui.dockOpen))
+  toggle.textContent = ui.dockOpen ? '🎬 OpenPiano を隠す' : '🎬 OpenPiano を開く'
+  toggle.title = ui.dockOpen
+    ? 'OpenPiano の背面レイヤーを隠す（メイン画面を全画面に戻す）'
+    : '画面下のレイヤーに OpenPiano をシネマティック表示で開く'
+}
+
+function savePianoDockOpen(open) {
+  try {
+    localStorage.setItem(DOCK_OPEN_STORAGE_KEY, open ? '1' : '0')
+  } catch {
+    // 保存できなくても動作は続ける
+  }
+}
+
+function openPianoDock() {
+  const dock = $('openpiano-dock')
+  if (!dock) return
+  dock.classList.remove('hidden')
+  document.body.classList.add('openpiano-open')
+  ui.dockOpen = true
+  savePianoDockOpen(true)
+  syncOpenPianoTopbarHeight()
+  // メイン画面の下限（前回ドラッグで決めた位置、未設定なら 50%）
+  setOpenPianoMainBottom(loadOpenPianoMainBottom() ?? window.innerHeight * 0.5)
+  syncPianoDockToggleButton()
+  loadPianoDockFrame(false)
+  updatePianoDockStatus(null)
+  // メイン画面の高さが変わったので、横型ピアノロールなどの寸法を再計算させる
+  requestAnimationFrame(() => window.dispatchEvent(new Event('resize')))
+}
+
+function closePianoDock() {
+  const dock = $('openpiano-dock')
+  if (!dock) return
+  dock.classList.add('hidden')
+  document.body.classList.remove('openpiano-open')
+  ui.dockOpen = false
+  savePianoDockOpen(false)
+  syncPianoDockToggleButton()
+  updatePianoDockStatus(null)
+  requestAnimationFrame(() => window.dispatchEvent(new Event('resize')))
+}
+
+function togglePianoDock() {
+  if (ui.dockOpen) closePianoDock()
+  else openPianoDock()
+}
+
+/** 内蔵ビューアのステータス表示（900ms ごとの状態更新から呼ばれる） */
+function updatePianoDockStatus(data) {
+  const el = $('openpiano-dock-status')
+  if (!el) return
+  const ev = ui.embeddedViewer || {}
+  if (ev.available === false) {
+    el.className = 'openpiano-dock-status bad'
+    el.textContent = '内蔵ビューア利用不可'
+    el.title =
+      'openpiano/dist がありません。openpiano で vite build --base=/openpiano/ を実行するか、環境変数 NSF2OP_OPENPIANO_DIST でビルド済みディレクトリを指定してください'
+    return
+  }
+  el.title = ''
+  const mcp = (data && data.mcp) || (ui.lastState && ui.lastState.mcp) || {}
+  if (data) ui.lastState = data
+  if (!ui.dockOpen) {
+    el.className = 'openpiano-dock-status'
+    el.textContent = '閉じています'
+    return
+  }
+  if (!ui.dockFrameUrl) {
+    el.className = 'openpiano-dock-status'
+    el.textContent = '未読込'
+    return
+  }
+  if (mcp.connected) {
+    const tabs = Number(mcp.tabs) || 1
+    if (tabs > 1) {
+      el.className = 'openpiano-dock-status warn'
+      el.textContent = `接続済み（タブ ${tabs}）— 別タブを閉じて`
+      el.title = `OpenPiano が ${tabs} タブ・ウィンドウで開いています。再生の送信先が別タブになることがあるので、別タブで開いている OpenPiano は閉じてください`
+    } else {
+      el.className = 'openpiano-dock-status ok'
+      el.textContent = '接続済み'
+      el.title = 'OpenPiano に接続済み'
+    }
+  } else if (mcp.connecting) {
+    el.className = 'openpiano-dock-status warn'
+    el.textContent = 'MCP 起動中…'
+    el.title = 'MCP サーバーを起動しています'
+  } else {
+    el.className = 'openpiano-dock-status'
+    el.textContent = '接続待ち…'
+    el.title = 'OpenPiano を読み込み・接続待ちです'
+  }
+}
+
+function bindPianoDock() {
+  const toggle = $('openpiano-toggle')
+  if (toggle) toggle.addEventListener('click', togglePianoDock)
+  const reloadBtn = $('openpiano-dock-reload')
+  if (reloadBtn) reloadBtn.addEventListener('click', () => loadPianoDockFrame(true))
+
+  const frame = $('openpiano-frame')
+  if (frame) {
+    frame.addEventListener('load', () => {
+      // 読み込み完了後に状態を取り直す（接続済み表示を早める）
+      if (ui.dockFrameUrl) {
+        fetchState().then((s) => {
+          if (s) applyState(s)
+        })
+      }
+    })
+  }
+
+  // ウィンドウサイズが変わったら、上部に収める layout の計算用にトップバーの高さと下限位置を更新する
+  window.addEventListener('resize', () => {
+    syncOpenPianoTopbarHeight()
+    // ドラッグ中はドラッグ側が下限位置を管理するので触らない
+    if (ui.dockOpen && !document.body.classList.contains('openpiano-resizing')) {
+      setOpenPianoMainBottom(loadOpenPianoMainBottom() ?? window.innerHeight * 0.5)
+    }
+  })
+
+  // メイン画面と OpenPiano の境界ドラッグ（下へドラッグでメイン画面が大きくなる）
+  const boundary = $('openpiano-boundary')
+  if (boundary) {
+    let dragging = false
+    let startY = 0
+    let startBottom = 0
+    boundary.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return
+      dragging = true
+      startY = e.clientY
+      startBottom = ui.mainPaneBottom ?? window.innerHeight * 0.5
+      boundary.classList.add('dragging')
+      document.body.classList.add('openpiano-resizing')
+      try {
+        boundary.setPointerCapture(e.pointerId)
+      } catch {
+        // 合成イベントなどで取れなくてもよい
+      }
+      e.preventDefault()
+    })
+    boundary.addEventListener('pointermove', (e) => {
+      if (!dragging) return
+      setOpenPianoMainBottom(startBottom + (e.clientY - startY))
+      // 横型ピアノロールなどの寸法を再計算させる（既存 resize ハンドラはデバウンス済み）
+      requestAnimationFrame(() => window.dispatchEvent(new Event('resize')))
+    })
+    const finish = (e) => {
+      if (!dragging) return
+      dragging = false
+      boundary.classList.remove('dragging')
+      document.body.classList.remove('openpiano-resizing')
+      try {
+        boundary.releasePointerCapture(e.pointerId)
+      } catch {
+        // 取得していない場合は無視
+      }
+      setOpenPianoMainBottom(ui.mainPaneBottom, { save: true })
+      requestAnimationFrame(() => window.dispatchEvent(new Event('resize')))
+    }
+    boundary.addEventListener('pointerup', finish)
+    boundary.addEventListener('pointercancel', finish)
+    // ダブルクリックで初期値（画面の 50%）に戻す
+    boundary.addEventListener('dblclick', resetOpenPianoMainBottom)
+  }
+
+  syncOpenPianoTopbarHeight()
+  syncPianoDockToggleButton()
+}
+
+/** 前回開いていたら開いた状態で復元する（サーバー状態を受け取った後に呼ぶ） */
+function restorePianoDock() {
+  let saved = null
+  try {
+    saved = localStorage.getItem(DOCK_OPEN_STORAGE_KEY)
+  } catch {
+    // 読めなくても既定（閉じた状態）のまま
+  }
+  if (saved === '1') openPianoDock()
+  else syncPianoDockToggleButton()
 }
 
 // ---------------------------------------------------------------------------
@@ -3709,6 +4795,17 @@ function bindEvents() {
   // 右上の設定ボタン → 設定ダイアログ（OpenPiano と接続する URL・MCP 接続）
   const settingsButton = $('settings-button')
   if (settingsButton) settingsButton.addEventListener('click', openSettingsPopup)
+  // 設定の右の L ボタン → ライセンス・クレジットのオーバーレイ
+  const licensesButton = $('licenses-button')
+  if (licensesButton) licensesButton.addEventListener('click', openLicensesPopup)
+  const licensesPopup = $('licenses-popup')
+  if (licensesPopup) {
+    const licensesClose = $('licenses-popup-close')
+    if (licensesClose) licensesClose.addEventListener('click', closeLicensesPopup)
+    licensesPopup.addEventListener('click', (e) => {
+      if (e.target === licensesPopup) closeLicensesPopup()
+    })
+  }
   const settingsPopup = $('settings-popup')
   if (settingsPopup) {
     const settingsClose = $('settings-popup-close')
@@ -3737,6 +4834,10 @@ function bindEvents() {
       const urlInput = $('settings-openpiano-url')
       if (urlInput) urlInput.value = PUBLIC_OPENPIANO_URL
     })
+  }
+  const settingsMidiOut = $('settings-midi-out')
+  if (settingsMidiOut) {
+    settingsMidiOut.addEventListener('change', (e) => setMidiOut(e.target.checked))
   }
   const settingsSave = $('settings-save')
   if (settingsSave) settingsSave.addEventListener('click', saveMcpSettings)
@@ -3862,6 +4963,9 @@ function bindEvents() {
   })
   // 原曲（NSF の音）の再生／停止
   $('original-button').addEventListener('click', toggleOriginal)
+  // GUI 透過（80% 透過 = 不透明度 20%）のトグル
+  $('gui-transparent-toggle').addEventListener('click', toggleGuiTransparent)
+  applyGuiTransparent(loadGuiTransparent())
   $('original-audio').addEventListener('ended', () => {
     // ピアノが再生中なら、次の同期で位置を合わせて裏再生を続ける
     if (!ui.playing) stopOriginal()
@@ -3887,6 +4991,21 @@ function bindEvents() {
   $('piano-dynamic-select').addEventListener('change', (e) => {
     setExpression({ pianoDynamic: e.target.value })
   })
+  // 強弱コントラスト（-30〜+30%。選んだ強弱に対する変化幅の倍率）
+  const pianoContrastSlider = $('piano-contrast-slider')
+  if (pianoContrastSlider) {
+    pianoContrastSlider.addEventListener('input', () => {
+      ui.pianoContrastDragging = true
+      const v = Number(pianoContrastSlider.value)
+      ui.pianoContrast = v
+      $('piano-contrast-value').textContent = formatContrastValue(v)
+    })
+    pianoContrastSlider.addEventListener('change', () => {
+      const v = Number(pianoContrastSlider.value)
+      ui.pianoContrastDragging = false
+      setExpression({ pianoContrast: v })
+    })
+  }
   $('sustain-pedal-check').addEventListener('change', (e) => {
     setExpression({ sustainPedal: e.target.checked })
   })
@@ -4136,6 +5255,12 @@ function bindEvents() {
 
   // ピアノロールの高さ調整（ドラッグ）
   bindPianoRollResize()
+
+  // ピアノロールの表示方向（縦＝落下式 / 横）の切り替え
+  bindRollMode()
+
+  // OpenPiano 内蔵ビューア（下部シネマティック表示）
+  bindPianoDock()
 }
 
 async function init() {
@@ -4151,6 +5276,8 @@ async function init() {
     ui.fileSig = '' // applyState で描画させる
     await applyState(data)
     updateTabs()
+    // 前回 OpenPiano 内蔵ビューアを開いていたら開いた状態で復元する
+    restorePianoDock()
     // 再生中の曲があれば applyState でその曲が選ばれている。なければ先頭の NSF を開く
     if (!ui.selectedPath && ui.files.length) await selectNsf(ui.files[0].path)
   }

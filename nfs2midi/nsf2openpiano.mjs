@@ -26,6 +26,8 @@ import {
   PIANO_DYNAMICS,
   PEDAL_STYLES,
   DEFAULT_PIANO_DYNAMIC,
+  DEFAULT_PIANO_CONTRAST,
+  clampPianoContrast,
   DEFAULT_PEDAL_STYLE,
   DEFAULT_TIMING_HUMANIZE_MS,
   clampTimingHumanizeMs,
@@ -118,6 +120,11 @@ const pianoDynamic =
   typeof opts['piano-dynamic'] === 'string' && PIANO_DYNAMICS.includes(opts['piano-dynamic'])
     ? opts['piano-dynamic']
     : DEFAULT_PIANO_DYNAMIC
+// 強弱コントラスト（%、-30..+30）。選んだ強弱（dynamic）を基準に変化幅を (1 + contrast/100) 倍する（0 = 標準）
+const pianoContrast =
+  opts['piano-contrast'] != null
+    ? clampPianoContrast(opts['piano-contrast'])
+    : DEFAULT_PIANO_CONTRAST
 const sustainPedal = Boolean(opts.pedal) && !opts['no-pedal']
 const pedalStyle =
   typeof opts['pedal-style'] === 'string' && PEDAL_STYLES.includes(opts['pedal-style'])
@@ -168,6 +175,7 @@ function finalizeNotes(notesForOpenPiano, sourceNotes, tempo) {
   const expr = applyPianoExpression(notesForOpenPiano, sourceNotes, {
     enabled: pianoExpression,
     dynamic: pianoDynamic,
+    contrast: pianoContrast,
     pedal: sustainPedal,
     pedalStyle,
     beatSeconds: tempo?.beatSeconds ?? 0.5,
@@ -321,7 +329,7 @@ console.log(
 )
 if (pianoExpression) {
   console.log(
-    `ピアノ表現: 有効（強弱 ${pianoDynamic} / サスティンペダル ${sustainPedal ? `${pedalStyle}（${pedals.length} 区間）` : 'なし'} / アタック揺らぎ +0〜${timingHumanizeMs}ms）  ※強弱はピアノ表現、全体音量はマスター音量を使用（ベース／その他の倍率は使用しません）`,
+    `ピアノ表現: 有効（強弱 ${pianoDynamic} / コントラスト ${pianoContrast > 0 ? '+' : ''}${pianoContrast}% / サスティンペダル ${sustainPedal ? `${pedalStyle}（${pedals.length} 区間）` : 'なし'} / アタック揺らぎ +0〜${timingHumanizeMs}ms）  ※強弱はピアノ表現、全体音量はマスター音量を使用（ベース／その他の倍率は使用しません）`,
   )
 } else {
   console.log(`ピアノ表現: 無効（${formatApi.label} の音量と上の音量倍率を使用）`)
@@ -628,6 +636,7 @@ function printHelp() {
   --length-threshold V  レガートカット対象外のしきい値 0.5〜4（4分音符 = 1。既定: 0.75 = 付点八分音符相当）
   --no-piano-expression  ピアノ表現（piano-velocity による自動強弱・サスティンペダル）を無効にして NSF の音量をそのまま使う
   --piano-dynamic D  ピアノ表現の強弱 ppp/pp/p/mp/mf/f/ff/fff（既定: mf）
+  --piano-contrast V  強弱コントラスト（%、-30〜+30。既定: 0）。選んだ強弱を基準に変化幅を (1 + V/100) 倍する（マイナスで小さく、プラスで大きく）
   --pedal          サスティンペダルを付ける（既定: 付けない）
   --no-pedal       --pedal より優先してサスティンペダルを付けない（既定でもペダルなし）
   --pedal-style S  サスティンペダルのスタイル dry/classical/romantic/wet（既定: classical）

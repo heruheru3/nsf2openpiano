@@ -4,6 +4,239 @@
 NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波と、GBS（ゲームボーイサウンド）の矩形波1・矩形波2・ウェーブを抽出し、MCP で接続した OpenPiano に送って再生する中間アプリを動かす。ループ曲は自動検出して流しっぱなし再生できるようにする。ファイル形式（NSF / GBS、今後増える予定）をタブで切り替えられる一覧→曲選択→再生の GUI アプリを提供する。矩形波2chで同じ旋律を遅らせて重ねるディレイ（エコー）は遅れて鳴る側の音符を自動除去して演奏しやすくする。
 
 ## 【完了したこと】
+- **今回の変更: お気に入りタブで曲選択ペインのヘッダーが潰れる不具合を修正**
+  - ユーザー指摘「お気に入りをえらぶと、ヘッダーが潰れる」
+  - 原因: `@media (min-width:1080px)` の `.panel` は縦 flex。`.favorites-panel` が `flex: 1 1 auto`（内容ベース）で、お気に入りが多数（12 グループ 60 件）だと flex-basis が大きくなり、`flex-shrink: 1` の `h2.songs-head`（`overflow: hidden` で min-height が 0）が押し潰されていた（再現時 h2 の高さ 23.2px → 20.9px、`scrollHeight 22 / clientHeight 21` で文字が切れる）
+  - `public/style.css`:
+    - `.panel h2` に `flex: none;` を追加（全パネルの見出しを shrink 対象外に）
+    - `.nsf-info` に `flex: none;`、`.fav-index` に `flex: none;` を追加
+    - `@media (min-width:1080px)` の `.favorites-panel` を `flex: 1 1 auto` → `flex: 1 1 0` に変更（内容量に関係なく残り高さを取り、中の `#favorite-list` が内部スクロール）
+  - 検証（テストサーバー 5199・Z:\Music\nsf_all・お気に入り 60 件＝12 ファイル × 5 曲を一時追加→解除）:
+    - 修正前：お気に入りタブで h2 高さ 20.9px（scrollH 22 / clientH 21）、すべてタブは 23.2px
+    - 修正後：お気に入りタブでも h2 高さ **23.2px**（scrollH 23 / clientH 23）、`flex-shrink: 0`、`#favorites-panel` は 702px、`#favorite-list` は内部スクロール（scrollH 755 / clientH 674）。すべてタブは 23.2px のまま
+    - OpenPiano 表示時（パネル高 349px）でも h2 23.2px のまま、`#favorite-list` の clientH 255 で内部スクロール
+    - 本番（5180）の `/style.css` に `flex: none`（h2 / fav-index）と `.favorites-panel { flex: 1 1 0 }` が含まれることを確認。public 配信のみのため再起動不要
+  - 未コミット（README は今回変更なし）
+- **前回の変更: トップバーのサブタイトル削除とヘッダーの詰め（タイトルのみに）**
+  - ユーザー要望「ゲーム音楽（NSF・GBS）をピアノで演奏 も不要。その分タイトルも詰められるでしょ」
+  - `public/index.html`: `.brand` 内の `<p class="subtitle">ゲーム音楽（NSF・GBS）をピアノで演奏</p>` を削除（`<h1>NSF / GBS → OpenPiano</h1>` のみ）
+  - `public/style.css`:
+    - `.subtitle` ルールを削除（`@media (max-height: 760px)` 内の `.subtitle { display: none }` も削除）
+    - `.topbar` padding を `clamp(8px, 1.1vh, 14px) … clamp(6px, 0.9vh, 10px)` に縮小（旧 `clamp(10px, 1.6vh, 18px) … clamp(8px, 1.2vh, 14px)`）
+    - `.brand` gap 14→10px、`.brand-mark` 42→36px・font 20→17px、`.brand h1` font 24→22px・line-height 1.2 を追加
+    - `@media (max-height: 760px)`: `.topbar` padding 9/7→7/5px、`.brand-mark` 34→32px・font 17→15px、`.brand h1` 20→19px
+  - 検証（テストサーバー 5199・Electron show:false、1440×900 → view 1426×838）:
+    - トップバー高さ **81px → 53px**、brand 36px、h1 26px。`.subtitle` 0 件・トップバーに「ゲーム音楽」なし
+    - 閉時：layout h 757→786、パネル h 741→769（+28px）。OpenPiano 開時：layout top 53・bottom 419（h 366）、パネル h 349（旧 322、+27px）、`--openpiano-topbar-h` = 53px に自動更新
+    - 1280×720（view 1280×722）：トップバー 47px（旧 51px）、パネル h 660
+    - 本番（5180）：`/` に subtitle なし・タイトルあり、`/style.css` に `.brand-mark` 36px と `.subtitle` なしを確認。public 配信のみのため再起動不要
+  - README 更新（トップバーの説明を追記）。未コミット
+- **前回の変更: ファイル一覧・お気に入り・曲一覧のコンパクト化、ピアノロール拡大率の初期値を「＋」6 回分に**
+  - ユーザー要望「ファイル一覧に、ファイルサイズは全くいりません。ギリギリまで文字を広げ、上下間隔も減らして表示量を増やして下さい」「ディレクトリという文字も不要」「ピアノ・ロールの拡大率ですが、初期状態を+6回分押した状態と同じ拡大率にして」「お気に入りも、タイトルの下のファイル名の行は不要。曲番号のカードも一回り小さくし、上下を詰めて下さい」→「お気に入りとすべては、共通だぞ」
+  - ファイル一覧（`public/app.js` `renderFiles`・`public/style.css`・`public/index.html`）:
+    - ファイルサイズ表示（`.item-meta` と `fmtBytes` 関数）を削除。`.item-name` に `flex: 1 1 auto` を付けてファイル名を一覧幅いっぱいに使用（実測 名前幅 165.8 / 内容幅 165.4 ≈ 100%）
+    - `.list` gap 5→2px、`.list-item` padding 9px 10px→4px 6px・line-height 1.35・border-radius 9→6px・justify-content flex-start・gap 4px。1 件の高さ 約39.4→26.5px、リスト高 542px で 19 件表示（旧 約12件）
+    - `.files-panel .list::-webkit-scrollbar { width: 5px }` を追加（※実測のクライアント幅は 179px のまま。スクロールバーは環境依存）
+    - HTML の `<label for="dir-input">ディレクトリ</label>` を削除し、`#dir-input` に `aria-label="フォルダ"`、読込ボタン title を「フォルダを選ぶ」に変更。`.dir-box label` CSS 削除、`.dir-box` margin-bottom 10→8px
+  - 曲番号カード（「すべての曲」と「お気に入り」で共通化。`public/style.css`）:
+    - `.song-item`（共通ベース）: padding 7px 4px→3px 2px、border-radius 8→6px、font-size 13→11.5px
+    - `.song-cell .fav-btn`: 16→14px、font-size 11→10px、top/right 1→0px
+    - `.song-list`: `grid-template-columns: repeat(auto-fill, 46px)`（旧 `minmax(56px, 1fr)`）、gap 4→3px（8 列表示）
+    - `.fav-song-cell` は `flex: 0 0 46px` のまま、お気に入り個別の `.fav-song-cell .fav-song-item` / `.fav-song-cell .fav-btn` 上書きを削除して共通ベースに統一
+    - 実測：すべての曲・お気に入りともカード 46×20.4px、padding 3px 2px、font 11.5px、radius 6px、星 14×14（カード内に収まる）
+  - お気に入りグループ（`public/app.js` `renderFavorites`・`public/style.css`）:
+    - タイトルの下のファイル名・作者行（`.fav-group-sub` = `[artist, name]`）を削除。`.fav-group-sub` CSS 削除
+    - `.favorite-list` gap 6→4px、`.fav-group` radius 10→8px、`.fav-group-head` padding 6px 10px→4px 8px・gap 6px、`.fav-group-title` font 13→12.5px・line-height 1.35、`.fav-group-go` padding 1px 6px・font 10px、`.fav-songs` gap 4→3px・padding 7px 8px 8px→4px 5px 5px
+    - 実測：グループヘッダ高さ 25.7px（サブ行なし）、グループ全体 59.3px（2 曲）、カード（セル）46×23px・item 20.4px
+  - ピアノロール拡大率の初期値（`public/app.js`）:
+    - `ui.pianoRollZoom` を `{ small: 20, large: 36 }` → `{ small: 76.3, large: 137.32 }`（旧初期値から「＋」1.25 倍を 6 回押した値。small: 20→25→31.25→39.06→48.83→61.04→76.3、large: 36→45→56.25→70.31→87.89→109.86→137.32 ※浮動小数の丸めで 137.33 ではなく 137.32）
+    - `PIANOROLL_ROLES` の config の pixelsPerTimeStep も 76.3 / 137.32 に揃えた（実際は ui.pianoRollZoom で上書き）
+    - 横型の `#pianoroll.config.pixelsPerTimeStep` = 76.3、拡大ポップアップ `#pianoroll-large.config` = 137.32 を確認
+  - 検証（テストサーバー 5199・Z:\Music\nsf_all 1577 件・Electron show:false）:
+    - ファイル一覧：`.item-meta` 0、ディレクトリラベル 0（`aria-label="フォルダ"`）、1 件 26.5px・gap 2px、リスト高 542px で 19 件表示（OpenPiano 開時のリスト高 123px で 4 件）。名前幅 165.8 / 内容幅 165.4 ≈ 100%。クリック選択も動作
+    - お気に入り：`.fav-group-sub` 0、グループヘッダ 25.7px、2 グループ表示、カード 46×20.4、星内包。追加したテストお気に入りは解除済み
+    - 曲番号カード共通化：すべての曲とお気に入りで item 46×20.4・padding 3px 2px・font 11.5px・radius 6px・星 14×14 が一致
+    - ズーム初期値：`ui.pianoRollZoom = { small: 76.3, large: 137.32 }`、横型 config 76.3、拡大 config 137.32。縦型キャンバスは dataUrlLength 28422・明るいピクセルありで描画確認（初期スクショの真っ黒は headless の capture 遅延）
+    - 本番（5180）：`/app.js`（fmtBytes/fav-group-sub なし、pianoRollZoom 76.3/137.32）、`/style.css`（repeat(auto-fill, 46px)、padding 4px 6px、fav-group-sub なし、opacity 0.9）、`/`（for="dir-input" なし、aria-label="フォルダ"）を確認。public 配信のみのため再起動不要
+  - README 更新（ファイル一覧のコンパクト化、お気に入り・曲一覧の共通コンパクトカード、ズーム初期値）。未コミット
+- **前回の変更: GUI透過の不透明度を 90%（10% 透過）に変更**
+  - ユーザー要望「透過を0.9に」
+  - `public/style.css`: `body.gui-transparent .layout, ... { opacity: 0.8 }` → `opacity: 0.9`（コメントも「不透明度 90% = 10% 透過」に）。`public/index.html` のボタン title と `public/app.js` の `applyGuiTransparent()` の title 文言を「不透明度 80%」→「90%」に統一
+  - 検証（テストサーバー 5199・Electron show:false、transition 無効化）：ON で `.layout` 0.9・`.topbar .brand` 0.9・原曲ボタン 0.9・設定ボタン 0.9、GUI透過ボタン自身は 1.0、title「GUI の不透明度を 90% にして背景の OpenPiano を見やすくする」。OFF で全て 1 に戻る
+  - 本番（5180）は public 静的配信のみの変更のため再起動不要。`/style.css` の `opacity: 0.9`、`/app.js`・`/` の「不透明度を 90%」を確認
+  - README 更新（GUI 透過の章を「不透明度 90%」「opacity: 0.9」に）。未コミット
+- **前回の変更: 強弱コントラスト スライダー（`pianoContrast`、-30〜+30%、既定 0）を詳細設定に追加**
+  - ユーザー要望「詳細設定に、強弱の割合の調整を行うスライダーを付けて。選んだ強弱に対し、強弱コントラストとして効くので、マイナスにしたら変化幅が小さくなり、プラスにすると変化幅が大きくなる。初期値は0で、-30%～+30% で調整」
+  - 仕様: `applyPianoExpression` で `assignPianoVelocities` の出力 velocity（1..127）を、選んだ `dynamic` プリセットの `center`（mf=76, pp=38, ff=102 など）を基準に `center + (v - center) × (1 + contrast / 100)` へ変換し、1..127 に四捨五入・クランプする。`contrast = 0` のときは従来の出力そのまま。マイナスで変化幅が小さく（平坦に）、プラスで大きく（メリハリを強く）
+  - `src/piano-expression.mjs`: `PIANO_CONTRAST_MIN = -30` / `PIANO_CONTRAST_MAX = 30` / `DEFAULT_PIANO_CONTRAST = 0`、`clampPianoContrast(value, fallback)` を追加。vendor の `DYNAMIC_PRESETS` を import。`applyPianoExpression` の options に `contrast` を追加し、`withVelocity` の velocity を変換してから既存の `masterVolume` 掛け・0..1 変換へ渡す
+  - `gui-server.mjs`: import に `DEFAULT_PIANO_CONTRAST` / `PIANO_CONTRAST_MIN` / `PIANO_CONTRAST_MAX` / `clampPianoContrast` を追加。`parseFormatSettings`・`defaultFormatSettings`・`formatSettings` 初期化・`exportPianoContrast`・`loadFormatSettings`・`captureFormatSettings` に追加。`handleExpression` で `pianoContrast` を受け付け（-30〜+30 の数値を検証、範囲外は `ok:false` エラー）、保存。`buildScore` の options に `pianoContrast` を追加して `applyPianoExpression` に `contrast: pianoContrast` を渡す。`handleMidiExport`・お気に入り一括書き出し・`handlePlay` の `buildScore` 呼び出しに `pianoContrast: exportPianoContrast` を追加。`playback.expression` に `contrast: playedSettings.pianoContrast` を追加。起動ログ・一括書き出しログのピアノ表現表示にコントラストを追加
+  - `nsf2openpiano.mjs`（CLI）: `--piano-contrast V` を追加（`clampPianoContrast` で -30〜+30 に丸める、既定 0）。`applyPianoExpression` に `contrast` を渡す。dry-run 表示に「コントラスト +20%」等を追加、ヘルプにも追記
+  - `public/index.html`: 詳細設定（その他の設定）の「強弱」セレクト行の下、アタック揺らぎの前にスライダーを追加：
+    `<label class="vol" title="…"><span>強弱コントラスト</span><input id="piano-contrast-slider" type="range" min="-30" max="30" step="5" value="0" aria-label="強弱コントラスト（%）" /><output id="piano-contrast-value" class="vol-value" for="piano-contrast-slider">0%</output></label>`
+  - `public/app.js`: `ui.pianoContrast` / `ui.pianoContrastDragging`、`formatContrastValue(v)`（`+5%` / `-10%` / `0%`）、`applyExpressionControls()` でスライダー値・表示・disabled（ピアノ表現 OFF で無効）・title を同期、`setExpression()` の応答で `ui.pianoContrast` を取り込み summary を「強弱 mf（コントラスト +20%）」形式に、`applyState` で `settings.pianoContrast` を同期、状態カードのピアノ表現表示にコントラストを追加、スライダーの input（ドラッグ中は表示のみ）→ change（`setExpression({ pianoContrast })` → `/api/expression` → `/api/reapply`）を配線
+  - 検証:
+    - ユニット（200 音のテスト列、mf）: contrast 0 → mean 73.04 / sd 12.153 / 範囲 39..100。+30 → mean 72.13 / sd 15.82（0 の約 1.30 倍）/ 範囲 29..107。-30 → mean 73.985 / sd 8.529（約 0.70 倍）/ 範囲 51..93。+15/-15 は中間。期待式との差は丸めで最大 2。`pp`（center 38）でも +30 で sd 10.58 → 13.56。`clampPianoContrast` は ±30 にクランプ
+    - API（テストサーバー 5199）: 初期 0。`POST /api/expression { format: 'nsf', pianoContrast: 20 }` → `ok:true`・settings.pianoContrast 20。`31` / `-31` は `ok:false` エラー。`-30` は保存。NSF のみ変更で GBS は 0 のまま（フォーマット別保存）。`settings.json` の `formats.nsf.pianoContrast` に保存を確認。0 に戻す
+    - GUI（Electron）: 詳細設定を開くと「強弱コントラスト」スライダー（min -30 / max 30 / step 5 / value 0 / 出力 0%）が表示。+20 で出力 +20%・`ui.pianoContrast` 20・サーバー 20・メッセージ「ピアノ表現を設定しました（強弱 mf（コントラスト +20%） / ペダル なし / …）」、-15 で -15%、0 で 0%。ピアノ表現 OFF でスライダー disabled（ラベルも disabled）、ON で復帰。スクショでスライダー表示（つまみ +20% 位置）を確認
+    - CLI dry-run: 既定「コントラスト 0%」、`--piano-contrast 20` → `+20%`、`-30` → `-30%`、`99` → `+30%`（クランプ）
+  - 本番 GUI サーバーを新コードで再起動（PID 38684、`node gui-server.mjs --dir Z:\Music\nsf_all`）。`/api/state?format=nsf` の settings.pianoContrast が 0（既存設定は未変更）、HTML に `piano-contrast-slider`、`/app.js` に `pianoContrast` が含まれることを確認
+  - README 更新（GUI のピアノ表現説明に強弱コントラスト、settings 一覧、CLI オプション表、ピアノ表現の章、制限）。未コミット
+- **前回の変更: 「GUI透過」ボタン（原曲の左）— 押すと GUI の不透明度が 80%（20% 透過）（後に不透明度 90% へ変更、上記「今回の変更」参照）**
+  - ユーザー要望「原曲ボタンの左に、GUI透過ボタンを入れて。押したらGUIが80%透過になる」→ 追加要望「透過割合が逆 opacity0.8」（当初 opacity 0.2 と解釈していたが、不透明度 80% = `opacity: 0.8` に修正）
+  - `public/index.html`: `.top-actions` の `#original-button` の左（`#midi-export-button` の後）に `#gui-transparent-toggle` を追加。SVG の半円コントラストアイコン＋ラベル「GUI透過」、`aria-pressed="false"`、title「GUI の不透明度を 80% にして背景の OpenPiano を見やすくする」
+  - `public/style.css`:
+    - `#gui-transparent-toggle.on`（ON 時は原曲ボタンと同じ金色グラデーション・文字色 #1d160d・box-shadow）
+    - `body.gui-transparent .layout, body.gui-transparent .topbar .brand, body.gui-transparent .top-actions > *:not(#gui-transparent-toggle) { opacity: 0.8; }`（不透明度 80%。透過ボタン自身は戻せるよう不透明のまま）
+  - `public/app.js`: `ui.guiTransparent`、`GUI_TRANSPARENT_STORAGE_KEY = 'nsf2openpiano.guiTransparent'`、`applyGuiTransparent(enabled, { save })`（body の `.gui-transparent` クラス・ボタンの `.on` / `aria-pressed` / title・localStorage）、`toggleGuiTransparent()`、`loadGuiTransparent()`。`bindEvents` で `#gui-transparent-toggle` のクリックを配線し、起動時に保存値を復元
+  - 検証（一時データ・テストサーバー 5199・Electron show:false）:
+    - ボタン位置: GUI透過 x=925 w=99（right 1024）→ 原曲 x=1034。原曲の左に配置、ラベル「GUI透過」
+    - クリック ON: `body.gui-transparent`、`.layout` 0.8・`.topbar .brand` 0.8・原曲ボタン 0.8・設定ボタン 0.8、GUI透過ボタン自身は 1.0、`.on` クラス・`aria-pressed=true`、localStorage `'1'`。もう一度クリックで全て 1 に戻り localStorage `'0'`
+    - リロード復元: localStorage `'1'` を入れてリロード → `body.gui-transparent`・ボタン ON・`.layout` 0.8 で起動
+    - スクショ確認: OpenPiano を開いた状態で GUI が不透明度 80% になり背景の POV ピアノがうっすら透ける。透過ボタンは金色で不透明のまま
+    - 注意: ヘッドレス Electron（show:false）では `.btn` の `transition: opacity 0.12s` が進まず透過中も computed opacity が 1 のままに見えることがあった。テストでは `transition: none !important` を注入して確認（実ブラウザでは 0.12s で遷移）
+  - 本番サーバーは public 静的配信のみの変更のため再起動不要（`/app.js` に `toggleGuiTransparent`・`/style.css` に `body.gui-transparent`・`/` に `gui-transparent-toggle` が含まれることを確認）
+  - README 更新（GUI 透過の章、原曲ボタンの位置表現）。未コミット
+- **前回の変更: ライセンス表記の整備（OpenPiano 内蔵ビューア＋アセット）と GUI の L ボタン（オーバーレイ表示）**
+  - ユーザー要望「とりあえず、まずは必要なライセンス表記を作り、GUIトップ画面からも参照できるようにして下さい。設定ボタンの右に小さく、Lアイコンを作り、押したらオーバーレイで表示するようにして」
+  - `nfs2midi/THIRD-PARTY-NOTICES.md` 追記（694 行・34KB → 1228 行・58.8KB）:
+    - 既存の `## openpiano 1.1.1` の見出しを `## openpiano 1.1.1（CLI / MCP サーバー）` に変更
+    - `## OpenPiano 内蔵ビューア（web ビルド）と同梱アセット` を html-midi-player の前に追加：OpenPiano web アプリ（MIT、既存の openpiano の MIT 全文と同じライセンス・著作権者）、Accurate-Salamander Grand Piano V6.3（CC BY 3.0・帰属・変更点）、内蔵クラシック MIDI 332 曲（CC BY-SA 3.0 DE・Bernd Krueger）、3D ハンドベースメッシュ（CC0 1.0・Dan Ulrich / Blender Studio）、フォント DM Sans / Newsreader（OFL-1.1）、JS 依存（three 0.187.0 = MIT、lucide 1.91.0 = ISC（Feather 由来は MIT）、mediabunny 1.66.7 = MPL-2.0、@vercel/analytics 2.0.1 = MIT）の全文（`openpiano/dist/third-party.md` から転記）
+    - 追記は一時スクリプト `%TEMP%\opencode\add-openpiano-licenses.mjs` で実施
+  - `gui-server.mjs`: `dirname` を import に追加。`findLicensesFile()`（`ROOT_DIR/THIRD-PARTY-NOTICES.md` → `DATA_DIR` → `dirname(process.execPath)/resources/` → `process.resourcesPath`）と `handleLicenses()` を追加。`GET /api/licenses` → `{ ok: true, markdown, bytes }`（無ければ 404）
+  - `public/index.html`: topbar の設定ボタンの右に `#licenses-button`（小さな `L` アイコン `.licenses-l-icon`、title「ライセンス・クレジット」）を追加。設定ポップアップの後に `<dialog id="licenses-popup">`（ヘッダ「ライセンス・クレジット」＋ `#licenses-popup-close`、本文 `#licenses-popup-body`）を追加
+  - `public/style.css`: `.licenses-button`（padding 5px 7px）、`.licenses-l-icon`（17×17 の角丸枠・mono 11px・L）、`.licenses-popup`（幅 min(94vw, 820px)・最大 88vh・`<dialog>` オーバーレイ・背景 rgba(0,0,0,0.62)）、本文の Markdown 要素（h1/h2/h3・p・ul/li・code・pre・a・hr）のスタイル
+  - `public/app.js`: `escapeLicenseHtml`、`renderLicenseInline`（コード・Markdown リンク・太字・生 URL のリンク化。生 URL の除外文字に `()` `（）` `<>"` `。”` を含める）、`renderLicensesMarkdown`（見出し・段落・箇条書き・コードブロック・水平線を HTML に変換）、`loadLicensesMarkdown`（`/api/licenses` を fetch してキャッシュ）、`openLicensesPopup` / `closeLicensesPopup` を追加。`bindEvents` で L ボタン・閉じるボタン・背景クリックを配線（Esc は `<dialog>` のネイティブ動作）
+  - 検証（一時データ・テストサーバー 5199・Electron show:false）:
+    - `/api/licenses` = `{ ok: true, bytes: 58798 }`、markdown に「THIRD-PARTY NOTICES」「OpenPiano 内蔵ビューア」「Accurate-Salamander」「CC BY 3.0」「CC BY-SA 3.0 DE」「mediabunny」を確認
+    - GUI: L ボタンは設定ボタンの右（settings x=1281 w=77 → licenses x=1368 w=33・h=29）で小さい。ラベル「L」
+    - クリックで `#licenses-popup` が開き 820×738、本文はスクロール可（scrollHeight 23013 / clientHeight 679）、見出し（h1「THIRD-PARTY NOTICES」＋ h2/h3 群）、コードブロック 13、リンク 8（CC BY / archive.org / AccurateSalamander / github.com/jlearman/zynthian-salamander-grand / CC BY-SA 3.0 DE ほか）。OpenPiano の MIT 全文・アセット表記・各依存の全文を確認
+    - 閉じるボタン・背景クリック・Esc のすべてで閉じることを確認（`open` が false）
+    - スクショでオーバーレイ表示（ヘッダ「ライセンス・クレジット」、本文の見出し・コードブロック）と L ボタンの見た目を確認
+  - 本番 GUI サーバーを新コードで再起動（PID 20456、`node gui-server.mjs --dir Z:\Music\nsf_all`）。`/api/licenses` ok（58,798 bytes）、`/` に `licenses-button`・`licenses-popup`、`/app.js` に `renderLicensesMarkdown` を確認
+  - README 更新（L ボタン・`/api/licenses`・THIRD-PARTY-NOTICES の追記内容、ファイル構成）。未コミット
+- **前回の変更: シネマティックフレームを幅いっぱいのまま下寄せ（`cinemaAlign=bottom`）**
+  - ユーザー指摘「OpenPiano画面が、下部に設置してない。画面の縦中央だ。幅いっぱいに広げたまま、下寄せにして欲しい」
+  - 原因: iframe 全画面のまま OpenPiano の cinema モードが 21:9 フレームをビューポートの縦中央に置き、上下に黒帯を作っていた（16:9 の 1426×838 で scene y=114〜725、下端に 113px の黒帯）。そのため OpenPiano 画面が画面下部に付いていなかった
+  - OpenPiano（openpiano/apps/web）:
+    - `src/main.ts`: `?cinemaAlign=bottom`（大小文字無視）のとき `playerRoot.classList.add('cinema-bottom')`
+    - `src/style.css`: `@media (orientation: landscape)` で `#player.cinema.cinema-bottom { --cinema-y: max(0px, 100dvh - 100vw * 9 / 21) }`、`#player.cinema.cinema-bottom #scene { align-self: end }`、`#player.cinema.cinema-bottom .transport { transform: none }`（下寄せではシーン下端＝画面下端なのでトランスポートを持ち上げない）、`#player.cinema.cinema-bottom #notice { transform: translate(-50%, 0) }`、`#library`・`.pop.up` の高さ計算を下寄せ用（`100dvh - var(--cinema-y) - ...`）に調整
+    - `cinemaAlign` なしの中央寄せは従来どおり（回帰確認済み）。`openpiano/dist` を `pnpm --filter @openpiano/web exec vite build --base=/openpiano/` で再ビルド
+  - `nfs2midi/public/app.js`: `embeddedOpenPianoUrl()` を `/openpiano/?mcp=<port>&cinema=1&camera=pov&cinemaAlign=bottom` に変更
+  - 検証（テストサーバー 5199・MCP 4188、Electron show:false、iframe 1426×838）:
+    - 内蔵ビューア src `/openpiano/?mcp=4188&cinema=1&camera=pov&cinemaAlign=bottom`、`#player` class `cinema cinema-bottom agent`、`--cinema-y` の計算式 `max(0px, 100dvh - 100vw * 9 / 21)`、`#scene` rect x=0 y=227 w=1426 h=611 **bottom=838（画面下端に一致・幅いっぱい）**、`.transport` top=760 bottom=838（画面下端）、layout bottom 419
+    - スクショで、OpenPiano のピアノ画面が横幅いっぱい・画面最下端まで表示され、トランスポート（音量・First person・Cinematic 等）が最下部に重なるのを確認
+    - 回帰: `?cinemaAlign` なし（`?mcp=4188&cinema=1&camera=pov`）は `--cinema-y: max(0px, (100dvh - 100vw * 9 / 21) / 2)`、scene y=114 / bottom=725 で縦中央のまま
+    - 本番（5180）: `/app.js` に `cinemaAlign=bottom`、`/openpiano/` の CSS/JS が最新ビルド（index-Btz4QjP8.css / index-DDSvp151.js）であることを確認。public と openpiano/dist は no-store 配信のため再起動不要
+  - README 更新（下寄せ・`cinemaAlign=bottom` の説明）。未コミット
+- **前回の変更: メイン画面の高さ可変（境界ドラッグ）・OpenPiano を全画面の背面（GUI の背景）に固定・見出しの 1 行化・「送信中」表示**
+  - ユーザー要望「メイン画面の下限位置は可変にして、好きなサイズにできるように」「曲選択ペインは、タイトルに 曲を選択 すべて お気に入り999 追加順 a-z と1ラインに押し込めて下さい。クリックで再生、という文字は不要」「ピアノ・ロールも、下端の線が発音タイミング 不要。タイトルの横に、↕️縦、↔️横 だけにして」「『次の曲を変換して送信中』も、タイトルの再生の横に 送信中 と一言かけば良い」「OpenPiano は、ウインドウ画面の下部にくっつけて」→ 追加要望「ちがう、下部にくっつけたまま、画面は全画面で、GUI の背景にする。すべて同時に実現するのだ」
+  - メイン画面の高さ可変:
+    - `public/index.html`: `#openpiano-boundary`（`role="separator"`、画面幅いっぱいの境界ハンドル）を追加
+    - `public/style.css`: `.openpiano-boundary { position: fixed; left: 0; right: 0; top: var(--openpiano-main-bottom, 50vh); height: 14px; margin-top: -7px; z-index: 2; cursor: ns-resize }`（`body.openpiano-open` のときだけ表示。`::after` で薄い区切り線、`::before` で中央のつまみ）。`body.openpiano-open .layout { height: calc(var(--openpiano-main-bottom, 50vh) - var(--openpiano-topbar-h, 80px)); min-height: 220px }`。`body.openpiano-resizing { user-select: none; cursor: ns-resize }`。幅 1079px 以下では境界を非表示
+    - `public/app.js`: `OPENPIANO_MAIN_BOTTOM_STORAGE_KEY = 'nsf2openpiano.mainPaneBottom'`。`clampOpenPianoMainBottom(px)`（最小 = トップバー + 220px、最大 = innerHeight - 120px、未設定は 50%）、`loadOpenPianoMainBottom()`、`setOpenPianoMainBottom(px, { save })`（`ui.mainPaneBottom` 更新・CSS 変数 `--openpiano-main-bottom` に px 設定・保存）、`resetOpenPianoMainBottom()`（50% に戻す）。`openPianoDock()` で保存値（未設定なら 50%）を適用。`bindPianoDock()` に境界の pointerdown/pointermove/pointerup（下へドラッグでメイン画面が拡大）・dblclick（50% リセット）・ドラッグ中の rAF `resize` イベント（横型ロールの寸法再計算）を追加。window resize 時はドラッグ中（`body.openpiano-resizing`）以外は保存値（未設定なら 50%）をクランプして再適用
+  - OpenPiano を全画面の背面（GUI の背景）に固定（下部にくっつけたまま）:
+    - 経緯: 最初に一度 `top: var(--openpiano-main-bottom); bottom: 0`（下部領域だけの iframe）にしたが、ユーザー要望は「下部にくっつけたまま、画面は全画面で、GUI の背景にする」だったため `inset: 0`（全画面）に戻した
+    - `public/style.css`: `.openpiano-dock { position: fixed; inset: 0; z-index: 0; width: 100vw; height: 100vh; background: #000 }`。iframe（`.openpiano-stage` / `#openpiano-frame`）は全画面（100vw×100vh）のまま背面（GUI の背景）に固定され、ウィンドウに固定されるので下部にもくっついたまま。OpenPiano のページは全画面サイズでレイアウトされ（Cinematic の 21:9 も全画面基準）、メイン画面の下限（`--openpiano-main-bottom`）から下に下半分（鍵盤・手元）が見える。可変境界ドラッグは layout の高さ（`calc(var(--openpiano-main-bottom) - var(--openpiano-topbar-h))`）と境界ハンドルの位置だけを変え、iframe は全画面のまま
+  - 曲選択ペインの見出し 1 行化:
+    - `public/index.html`: `h2.songs-head` に `step 2` + `songs-head-label`「曲を選択」+ `.song-tabs.songs-head-tabs`（`#tab-all`「すべて」・`#tab-favorites`「お気に入り<span id="fav-count">」）+ `.fav-sort-tabs`（`#fav-sort-added`「追加順」・`#fav-sort-az`「A-Z」）を配置。旧「すべての曲」「★ お気に入り」「クリックで再生」ヒントは削除。`.fav-toolbar` を廃止し `#fav-index` を `#favorites-panel` の先頭へ移動
+    - `public/style.css`: `.songs-panel h2.songs-head { flex-wrap: nowrap; gap: 4px; min-width: 0; overflow: hidden; white-space: nowrap; margin-bottom: 10px }`、`songs-head .song-tabs`（padding 1px・gap 2px・margin-bottom 0）、`songs-head .song-tab`（font 10.5px・padding 2px 5px・letter-spacing 0）、`songs-head .tab-count`（14px・font 9.5px）、`songs-head .fav-sort-tabs { margin-left: auto }`、無効時は opacity 0.42。`.fav-index` に margin-bottom 8px。`step` は各見出しで 19px に統一（`.songs-head/.roll-head/.play-head .step`）
+    - `public/app.js`: `updateTabs()` で `fav-sort-added` / `fav-sort-az` の `disabled` を `!favTab` に設定（お気に入りタブのときだけ有効）
+  - ピアノロール見出しの 1 行化:
+    - `public/index.html`: `h2.roll-head` に `step 3` + `roll-head-label`「ピアノロール」+ `.roll-mode-tabs`（`↕ 縦` / `↔ 横`、右寄せ）。「下端の線が発音タイミング」ヒントと `.roll-mode-row` ラッパーを削除。拡大ポップアップの切替タブはそのまま
+    - `public/style.css`: `.roll-panel h2.roll-head { flex-wrap: nowrap; gap: 5px; margin-bottom: 10px; white-space: nowrap }`、`.roll-head .roll-mode-tabs { display: inline-flex; flex: none; gap: 2px; margin-left: auto; padding: 1px; border-radius: 8px }`、`.roll-mode-tabs .song-tab { flex: none; padding: 2px 7px; font-size: 10.5px }`
+    - `public/app.js`: `syncRollModeUi()` の見出しヒント書換を削除
+  - 「送信中」表示:
+    - `public/index.html`: `#play-loading`（スピナー + `#play-loading-text`「送信中」）を `.play-panel h2.play-head` 内の「再生」の右へ移動。`play-head-label` を追加
+    - `public/style.css`: `.play-head .play-loading` を小さな丸ピル（inline-flex、padding 1px 7px、font 10.5px、border-radius 999px、spinner 10px）に変更し、再生パネル内の旧ブロック表示スタイルを置換
+    - `public/app.js`: `showPlayLoading(text)` はラベルを常に「送信中」に固定し、詳細文言は `box.title` に入れる
+  - 検証（一時データ・テストサーバー 5199・MCP 4188・nsffile_sample。Electron show:false）:
+    - 見出し実測（1440×900・CSS 幅 1426）: 曲選択 h=23・scrollW=clientW=433・hint 0・テキスト「2 曲を選択 すべて お気に入り0 追加順 A-Z」。すべてタブで追加順/A-Z は disabled、お気に入りタブで enabled、`.fav-toolbar` なし・`#fav-index` は `#favorites-panel` 内。ロール h=25「3 ピアノロール ↕ 縦 ↔ 横」hint 0。再生 h=20（非表示時）、`showPlayLoading('次の曲を変換して送信中...')` で「送信中」（title に詳細）が再生見出しと同じ行に表示（inHeadRow true、h2 scrollW=clientW=294）
+    - 全画面背面固定＋可変境界（full-test。1440×900・CSS 幅 1426×838）: OpenPiano 開で dock / stage / frame とも top 0・bottom 838・1426×838、iframe contentWindow も 1426×838、cinema true、body 背景 rgba(0,0,0,0)、layout bottom 419（50vh）。境界ドラッグ 419→300 は最小クランプで layout bottom 301（h=220）になり、dock / iframe は全画面 0〜838 のまま（iframe inner も 1426×838 のまま）、保存 "301"。301→600 で layout bottom 600（h=519）、dock / iframe は全画面のまま、保存 "600"。閉じるで layout h=757 に復帰。スクショで上部メイン画面・境界線とつまみ・下半分に全画面 OpenPiano の POV（鍵盤と手）が見えることを確認
+    - 本番 GUI サーバー（5180）は public を no-store 配信のため再起動不要。`/app.js`（`clampOpenPianoMainBottom`・`textContent = '送信中'`）、`/style.css`（`.openpiano-dock { position: fixed; inset: 0; ... width: 100vw; height: 100vh }`・`.songs-panel h2.songs-head`）、`/`（`openpiano-boundary`・`songs-head`・`roll-head`・`play-head`）が最新であることを確認
+  - README 更新（全画面の背面固定（GUI の背景）・可変境界・見出し 1 行化・送信中表示）。未コミット
+  - 備考: バックグラウンドで走らせた resize-test（境界ドラッグ単体）はテストサーバーの起動パス誤りで未実行のまま。ドラッグ・クランプ・保存・復元は heads-test と full-test で確認済み
+- **前回の変更: OpenPiano を画面下部の背面レイヤー（フルスクリーン）にし、初期カメラを First person に**（※今回の変更で全画面の背面（GUI の背景）固定＋可変境界に更新済み）
+  - ユーザー要望「OpenPiano の下部接続は、横いっぱいまで広げて、縦は下部固定で上側は表示されなくても良いです。つまり、OpenPiano 側ページが下のレイヤーになり、その上に我々のメイン画面が乗る、ということ。ピアノ画面は、下半分が見えていればいい、と言うことです」「表示モードも First person を初期値にできますか？」
+  - 背面レイヤー化:
+    - `public/index.html`: `#openpiano-dock` から旧ヘッダ（`.openpiano-dock-head`・`#openpiano-resize`・`#openpiano-dock-close`）を削除し、`#openpiano-stage > iframe#openpiano-frame` だけに。トップバーの `#openpiano-toggle` の隣に `#openpiano-extra`（`#openpiano-dock-status`・`#openpiano-external-link`・`#openpiano-dock-reload`）を追加
+    - `public/style.css`: `.openpiano-dock { position: fixed; inset: 0; z-index: 0; width: 100vw; height: 100vh; background: #000 }`、`.openpiano-stage` / iframe は `inset: 0` で 100vw×100vh。`.topbar, .layout { position: relative; z-index: 1 }`。`body.openpiano-open { background: transparent }`。`@media (min-width:1080px) body.openpiano-open .layout { flex: 0 0 auto; height: calc(50vh - var(--openpiano-topbar-h, 80px)); min-height: 220px }`、`@media (max-width:1079px) body.openpiano-open .layout { margin-bottom: 55vh }`。旧 `.openpiano-resize`・`--dock-height`・`.openpiano-dock-actions` 等は削除。`.openpiano-extra`（inline-flex、`.hidden` で非表示）と topbar 用の `.openpiano-dock-status`（max-width 240px・省略記号）を追加
+    - `public/app.js`: `syncOpenPianoTopbarHeight()` を追加（topbar の実測高を CSS 変数 `--openpiano-topbar-h` に設定。open 時と window resize 時）。`openPianoDock()` / `closePianoDock()` で `document.body.classList.add/remove('openpiano-open')` と `requestAnimationFrame(() => window.dispatchEvent(new Event('resize')))`（横型ピアノロールの寸法再計算）。`syncPianoDockToggleButton()` で `#openpiano-extra` の hidden を `!ui.dockOpen` で切替。高さドラッグ関連（`DOCK_HEIGHT_STORAGE_KEY`・`clampPianoDockHeight`・`setPianoDockHeight`・`loadPianoDockHeight`）と `scrollIntoView` を削除。閉じる操作は「🎬 OpenPiano を隠す」トグルが兼ねる。`updatePianoDockStatus` の文言を短縮（接続済み／接続待ち…／MCP 起動中…／接続済み（タブ N）— 別タブを閉じて／内蔵ビューア利用不可、詳細は title）
+  - First person 初期カメラ:
+    - `openpiano/apps/web/src/main.ts`: URL クエリ `?camera=<view>` を読み、`Object.hasOwn(labels, cameraParam)` のときだけ採用（未指定・不明な値は従来どおり `chrome.motionReduced ? 'treble' : 'auto'`）。`createRadioGroup('angles', labels, initialCamera, ...)` に渡し、`player` 生成直後に `if (initialCamera !== player.view) player.setView(initialCamera)`（`setView` は同期で `currentView` 更新・ラジオ同期・`draw()`）
+    - `public/app.js`: `embeddedOpenPianoUrl()` を `/openpiano/?mcp=<bridgePort>&cinema=1&camera=pov` に変更
+    - `openpiano/dist` を `pnpm --filter @openpiano/web exec vite build --base=/openpiano/` で再ビルド（index-BuLJWDTM.js）
+  - 検証（一時データ・テストサーバー 5199・MCP 4188・nsffile_sample）:
+    - 背面レイヤー（1440×900 ウィンドウ、view 1426×838・half 419）: 閉 = layout h757／パネル h741。開 = layout y81 h338 bottom419（=50vh）／パネル h322／dock・iframe 1426×838 フル／iframe `cinema agent`／body 背景 rgba(0,0,0,0)／topbar に「接続済み」「↗ 別タブ」「⟳ 再読込」表示。曲 1 クリック → 内蔵ビューアで playing true（notes 256・cinema true・pos 3.2 秒）、スクショで下半分にピアノ鍵盤と手を確認。閉で layout h757 に復帰
+    - 横型ピアノロールで開いた場合: 上半分の高さに合わせて SVG 2400×104・`noteHeight` 8 に再計算（`refreshSmallRollConfig` が resize 経由で動作）
+    - 1280×720（view 1280×722）: layout bottom 361（=50vh）／パネル h295／下部にピアノ表示を確認
+    - First person: 直接 `/openpiano/?mcp=4188&cinema=1&camera=pov` → `#angleName` "First person"・ラジオ `pov`・`get_player_state.camera` "pov"・`cinema` true。再生中も camera "pov" 維持。未指定は "auto"、`?camera=bogus` も "auto" にフォールバック。GUI 内蔵ビューア src `/openpiano/?mcp=4188&cinema=1&camera=pov` → camera "pov"、スクショで鍵盤 POV（手元）を確認
+    - 本番 GUI サーバー（5180）は public と `openpiano/dist` を no-store 配信のため再起動不要。`/app.js` に `camera=pov`、`/openpiano/` の script が `assets/index-BuLJWDTM.js` であることを確認済み
+  - README 更新（背面レイヤー構成、トップバーの補助ボタン、`?camera=<view>` と `camera=pov`）。未コミット
+- **前回の変更: 縦型（落下式）ピアノロールと横型の切り替え、4 列レイアウト（ピアノロールを左から 3 列目へ）**
+  - ユーザー要望「ピアノ・ロールを縦方向にして、上から下にノートが流れてくるタイプにして。一番下に点いたタイミングが音が出るタイミングの、ピアノ演奏支援方式です。そして、配置はお気に入りと右ペインの間、左から３列目に移動させます」「現在の横スタイルとも切り替えができるように」
+  - レイアウト: `.layout` を 4 列（1 ファイル / 2 曲・お気に入り / 3 ピアノロール / 4 再生）に変更。`public/index.html` の `.pianoroll-box` を `songs-panel` から新設の `roll-panel`（左から 3 列目）へ移動し、見出しを「3 ピアノロール」「4 再生」に変更。`@media (max-width:1079px)` は 2×2（`play-panel { grid-column: 1 / -1 }` は削除）、`@media (min-width:1080px)` の `.songs-panel .pianoroll-*` 系を `.roll-panel` に移行（`.pianoroll-box` を `flex:1` でフル高さに）。`pianoroll-resize` ハンドルは撤去し、`songsPianoRollBox()` を `.roll-panel .pianoroll-box` に変更
+  - 切替 UI: `roll-panel` と拡大ポップアップに `↕ 縦（落下式）` / `↔ 横` タブ（`#roll-mode-vertical/horizontal`・`#pianoroll-popup-mode-vertical/horizontal`）。localStorage `nsf2openpiano.rollMode` に保存、既定は縦（未設定・削除時も縦）。`roll-panel[data-mode]`・`#pianoroll-popup[data-mode]` と `syncRollModeUi()` で表示・タブ・ズームボタンの説明・見出しヒントを同期
+  - 縦型（新規・Canvas 2D 描画）:
+    - `buildVerticalRollData(ns, channels, title)`: 既存の `<midi-visualizer>` の `noteSequence`（先頭 120 秒 MIDI。取得は横型と共用の 1 回）から音符（start/end/pitch/チャンネル色×ベロシティ `pianorollVelocityFill`）・CC64 ペダル区間・小節長（tempo/timeSignatures）・鍵盤レイアウト（曲の音域 + 上下 2 鍵、最低 25 鍵、A0〜C8 にクランプ、白鍵/黒鍵、C ラベル）を構築。`ui.verticalRolls[name]` に保持し、`ns` 参照で曲切替を検知（`verticalRolls.small.ns !== #pianoroll.noteSequence` なら再構築）
+    - `drawVerticalPianoRoll(canvas, roll, pos, pxPerSec)`: 上から下へ流れる落下式。`lineY = 高さ - kbH`（`kbH = 高さの 17%`・26〜54px）が判定ライン／鍵盤上端。音符の下端 y = `lineY - (start - pos) × pxPerSec`（発音タイミング＝下端が判定ラインに届く瞬間）。判定ラインより上にクリップし、発音中（`start <= pos < end`）は `hsl(48,100%,84%)` で判定ラインから上へ縮み、鍵盤（白鍵/黒鍵）が金色に光る。拍線・小節線、C の縦線、白鍵の薄縞、ペダル状態インジケーター
+    - 毎フレーム rAF（`updatePianoRollOne` の縦型分岐 → `updateVerticalPianoRoll`）。未再生は曲頭（pos=0）表示。再生中は `ui.playClock` から位置を補間
+    - キャンバス: `#pianoroll-vertical`（3 列目）と `#pianoroll-large-vertical`（拡大ポップアップ）。縦型時は `#pianoroll` / `#pianoroll-preview` / `#pianoroll-large` を `opacity:0` の背面に残して `noteSequence` 生成とデータ共用を維持し、`.pianoroll-pedal-viewport` を非表示
+    - 操作: ホイール / −・＋ で時間方向ズーム（`ui.pianoRollZoom[name]` を共用。既定 20 / 36 px/秒）、縦型キャンバスのクリックでその高さの時刻へシーク（`seekFromPianoRoll`）
+    - ホバープレビュー: `showHoverPreview` の noteSequence 待ちで `setupVerticalPreviewWhenReady` → `ui.verticalPreview` を構築し、縦型時はプレビュー曲を先頭位置で描画（`cancelHoverPreview` で解除）
+    - 拡大ポップアップ: 縦型時は `width: min(94vw,1040px); height: min(88vh,940px)` で `#pianoroll-large-vertical` をメイン表示。状態は `setRollMode` で共通、横型に戻すときは `pianorollConfig` を再適用して横型 SVG を再描画
+  - 検証（一時データ・テストサーバー 5199・MCP 4188・nsffile_sample）:
+    - 4 列レイアウト実測（1440×900 ウィンドウ、DPR 1.25・CSS 幅 1426）: panels x/w = files 26/228, songs 267/466, roll 746/314, play 1073/328、全パネル h=741、横スクロールなし
+    - 縦型: 曲 1 で notes=481・音域 [64,88]（25 鍵・白鍵 15・小節 2 秒）、canvas 259×560。スクショで鍵盤（C5/C6 ラベル）・上から下への音符・判定ラインを確認
+    - 縦型の再生追従: 内蔵ビューアをテスト用 4188 に接続 → 曲 1 クリック → playing true、pos 0.7 → 3.167 → 5.258 秒で追従、押鍵（C5 白鍵）が金色になるのを確認
+    - 横型切替: `roll-mode-horizontal` クリックで data-mode=horizontal、localStorage=horizontal、キャンバス display none、`#pianoroll` opacity 1・SVG 2400×520・ペダル帯表示、タブ active 同期。リロード後も horizontal 復元、localStorage 削除で縦型にフォールバック
+    - 拡大ポップアップ: 縦型 canvas 1038×647・large notes=481、スクショで落下式ロールと鍵盤を確認。ポップアップ内で横型に切替 → SVG 4320×119、縦型 canvas 非表示、両タブ同期
+    - ホバープレビュー: 曲 2 に `scheduleHoverPreview` → `ui.verticalPreview` 863 音、`#pianoroll-info` にプレビュー表示、スクショで縦型プレビュー確認
+    - ズーム: − / ＋ で `ui.pianoRollZoom.small` 20→25
+    - 曲切替: 曲 1（481 音・[64,88]）→ 曲 2 クリック → 曲 2（863 音・[46,98]）に更新、`verticalRolls.small.ns === #pianoroll.noteSequence` を確認
+    - 本番 GUI サーバー（5180）は public の静的ファイルを no-store 配信しているため再起動不要（`/app.js` に `drawVerticalPianoRoll` が含まれることを確認済み。ブラウザの GUI をリロードすれば反映）
+  - README 更新（4 列レイアウト、縦型（落下式）ピアノロールの章、横型切替、拡大ポップアップ）。未コミット
+- **前回の変更: OpenPiano 内蔵ビューア（GUI 下部にシネマティック表示）を追加**
+  - ユーザー要望「OpenPianoも、GUI内で開くようにすることはできる？GUI下部にシネマティックモードで表示することができると思う」への対応
+  - 背景: 公開サイト `https://openpiano.net` は `X-Frame-Options: DENY` / CSP `frame-ancestors 'none'` のため iframe 埋め込み不可。ローカルの `openpiano/dist` を GUI サーバーが `/openpiano/` で同一オリジン配信し、GUI 下部の iframe に `?mcp=<bridgePort>&cinema=1` で表示する方式にした
+  - OpenPiano（openpiano/apps/web）に変更を追加し `openpiano/dist` を再ビルド:
+    - `src/main.ts`: URL クエリ `?cinema=1`（true/on/yes も可）で起動時に `chrome.setCinemaFrame(true)`。`import.meta.env.BASE_URL` から `BASE_PATH` を作り、`syncPieceUrl` のパスを `${BASE_PATH}/piece/...` に、`findPieceFromLocation` に渡す pathname からベースパスを剥がす（`stripBasePath`）。`popstate` と初期曲決定も同様
+    - `src/ui/chrome.ts`: 詳細ダイアログのパーマリンク `deepPath` に `BASE_PATH` を前置
+    - ビルド: `pnpm --filter @openpiano/web exec vite build --base=/openpiano/`（openpiano リポジトリルートで実行、vite 8.4.3・約 2 秒）。dist の assets/stage は 12.4MB
+  - `nfs2midi/gui-server.mjs`:
+    - `/openpiano`・`/openpiano/*` の GET を `serveOpenPianoStatic` で配信（`openpianoDir/dist` → `DEFAULT_OPENPIANO_DIR/dist` → `../openpiano/dist` の順に index.html があるディレクトリ。`NSF2OP_OPENPIANO_DIST` で上書き可）。拡張子のないパス（`/openpiano/piece/...` など）は index.html にフォールバック（SPA）。MIME に webp/jpg/avif/ico/woff2/wasm/webmanifest/txt/md/mid/mp3/wav を追加。dist が無い場合は 503 と案内メッセージ
+    - `/api/state` に `embeddedViewer: { available, path: '/openpiano/', bridgePort: mcpPort ?? 4177 }` を追加。起動ログに内蔵ビューアの配信元を表示
+  - `nfs2midi/public/index.html` / `style.css` / `app.js`:
+    - ヘッダの `#openpiano-link`（OpenPiano と接続 ↗）を `#openpiano-toggle` ボタン（🎬 OpenPiano を開く／隠す）に変更
+    - `main.layout` の下に `#openpiano-dock`（見出し「OpenPiano シネマティック + ステータス」、↗ 別タブ `#openpiano-external-link`、⟳ 再読込、✕ 閉じる、`#openpiano-stage` 内に iframe `#openpiano-frame`）を追加
+    - CSS: `.openpiano-dock`（`--dock-height: clamp(280px, 44vh, 560px)`、上端 `.openpiano-resize` のドラッグで高さ変更）、`.openpiano-stage`（黒背景・角丸。21:9 より横長なので OpenPiano 側の cinema レターボックスが左右の黒帯になる）。720px 以下は `--dock-height: clamp(220px, 38vh, 420px)`
+    - app.js: `ui.embeddedViewer` / `ui.dockOpen` / `ui.dockFrameUrl` を追加。`embeddedOpenPianoUrl()` = `/openpiano/?mcp=<bridgePort>&cinema=1`、`loadPianoDockFrame(force)`（force は `contentWindow.location.reload()`、ダメなら src 再設定）、`openPianoDock` / `closePianoDock` / `togglePianoDock` / `bindPianoDock` / `restorePianoDock`（localStorage `nsf2openpiano.dock`・`nsf2openpiano.dockHeight`）。`updatePianoDockStatus` を `renderStatus` から毎ポーリング呼び、接続済み／接続待ち／MCP 起動中／タブ 2 以上で「別タブで開いている OpenPiano は閉じてください」警告／ビルド無しの案内を表示。iframe URL のポートが変わったら自動再読込。未接続時メッセージを「OpenPiano を開く」ボタン案内に変更
+  - 検証（一時データ・テストサーバー 5199・MCP 4188・nsffile_sample）:
+    - `/openpiano/` 200（index.html）、`/openpiano/piece/041-fur-elise` 200（SPA フォールバック）、`/openpiano/stage/upright/treble.webp` 200、`/openpiano/assets/<hash>.js` 200、存在しない `.js` は 404。`/api/state` の embeddedViewer = `{available:true, path:'/openpiano/', bridgePort:4188}`
+    - Electron（show:false）で GUI を開いて「OpenPiano を開く」をクリック → iframe src `/openpiano/?mcp=4188&cinema=1`、`readyState complete`、`#player` の class が `cinema agent`（シネマティック ON）、ステータス「接続済み」、ドック rect 1426×448
+    - 曲「01」クリックで `/api/play` → 内蔵 OpenPiano が再生（get_player_state: title "'89 Dennou Kyuusei Uranai - Song 1", playing true, cinema true, notes 256、tabs 1）
+    - 再読込ボタン → `/openpiano/piece/015-...?mcp=4188&cinema=1` にリロードされ cinema 維持・接続復帰（ベースパス対応の確認）
+  - 本番 GUI サーバーを新コードで再起動（PID 66844、`node gui-server.mjs --dir Z:\Music\nsf_all`、`--open-browser` なし）。`/api/state` の embeddedViewer.bridgePort=4177、`/openpiano/` 200。Electron で本番 GUI（5180）の内蔵ビューアが `?mcp=4177&cinema=1` で「接続済み」になることを確認
+  - README 更新（Electron 節・GUI 節に内蔵ビューアの説明、設定 URL の説明を「↗ 別タブ」用に変更）。未コミット
+  - 注意: 内蔵ビューアと別タブの openpiano.net を同時に接続すると送信先がぶれる（ドックのステータスがタブ数 2 以上で警告）。内蔵ビューアを使うときは別タブを閉じること。start-gui.bat の `--open-browser` は従来どおり別タブを自動で開く（変更していない）
+- **前回の変更: お気に入り NSF の一括 MIDI 書き出し（`--export-favorites-midi`）を追加し、実行**
+  - ユーザー要望「NSF でお気に入りに入れた曲を一括で全て MIDI 書き出し。書き出し先は midi_out。設定は現在の GUI の設定値だがアタック揺らぎだけ適用しない。フェードアウトせず 2 ループのみ」
+  - `gui-server.mjs`: `--export-favorites-midi`（boolean）を追加。HTTP サーバー起動前に `exportFavoriteNsfMidi()` を実行して終了。`buildScore` に一括書き出し用オプション `timingHumanizeOverride`（`finalize` の `timingHumanizeMs` を上書き）と `exactLoopRepeats`（`fadeSeconds=0`・`extraRepeats=0` にして指定周回数だけを連結）を追加（既存の再生・MIDI 書き出しは未指定なので従来どおり）
+  - 書き出し先は `nfs2midi/midi_out/`。対象は最新の `favorites.json` の NSF エントリ（`format === 'nsf'`）。ファイル名は `safeMidiFileName(\`${info.title} - Song ${songNo}\`)`、同一バッチ内の重複は連番、既存ファイルは上書き。ファイルがない・曲番号範囲外・音符なしはスキップして続行、エラーは記録して続行
+  - 設定: `loadFormatSettings('nsf')` の現在値（settings.json の formats.nsf）を使用し、`timingHumanizeOverride: 0`・`exactLoopRepeats: true`・`loopMode: true`・`loopRepeats: 2`・`fadeToNext: false`。ループ未検出曲は既存仕様どおり曲末（無音 8 秒）まで
+  - 実行結果（`node gui-server.mjs --dir Z:\Music\nsf_all --export-favorites-midi`、本番設定で 114.3 秒）:
+    - お気に入り 274 件 → 成功 268 件 / スキップ 6 件 / エラー 0 件、合計 246,672 音、ループ検出 225 件、`midi_out/` に 268 ファイル（合計 2.02MB）
+    - スキップ 6 件: ファイルなし 5 件（makajima.nsf#2、GunSmoke (1988-02)(Capcom).nsf#2/#3、yiearknf.nsf#1、Arctic.nsf#1）＋音符なし 1 件（Duck Hunt (VS) #1）
+    - ループ未検出で曲末までの書き出しは 43 件（268 − 225）
+    - 2 周のみの確認: Dragon Quest - Song 2 = 62 音（1 周 31 音 × 2、イントロ 0s・周期 30.48s）。3 周目は含まれない
+  - README に一括書き出しの説明を追記。未コミット（MIDI 出力ボタンの設定トグルと合わせて未コミット）
+- **今回の変更: MIDI 出力（midi💾）ボタンを設定で ON/OFF できるようにした**
+  - ユーザー質問「midiout機能をONにするには」への対応。以前は `public/index.html` の `#midi-export-button` に `hidden` クラスを直接付けていた
+  - `gui-server.mjs`: `settings.json` の共通設定に `midiOut`（boolean、既定 false）を追加。`loadSettings` / `settingsPayload` / `defaultsPayload` / `saveSettings` に追加。`POST /api/midi-out` `{ midiOut: boolean, format? }` → `handleMidiOut`（`midiOutEnabled` を保存し `{ ok, midiOut, settings }` を返す）。起動ログに表示状態を追加
+  - `public/index.html` / `style.css`: 設定ダイアログに「MIDI 出力」セクションとチェック `#settings-midi-out`（「midi💾」ボタンを表示する）を追加
+  - `public/app.js`: `ui.midiOut` を追加し、`applyMidiOutControls()` で `#midi-export-button` の `hidden` を切り替え、`#settings-midi-out` と同期。チェック変更で `setMidiOut()` → `POST /api/midi-out`（即時保存）。`applyState`・`fillSettingsForm` でも同期
+  - README の MIDI ボタン説明・MIDI エクスポート章を「設定 → MIDI 出力 のチェックで表示」に更新
+  - 検証（一時データディレクトリ）: 初期 false、`POST /api/midi-out { midiOut: 'yes' }` はエラー、true で保存（NSF/GBS とも settings.midiOut true）、settings.json に `midiOut: true` と `formats` を書き出し。ブラウザで設定ダイアログのチェック ON→ボタン表示・OFF→非表示・再び ON→表示、コンソールエラーなし、再読み込み後も保持
+  - GUI サーバーを再起動して新コードを反映（ユーザーの settings.json は midiOut 未設定のため既定 OFF。⚙ 設定 → MIDI 出力 チェックをオンにすると表示される）
 - **今回の変更: GBS の ugetab「0x44（VBlank + Timer 併用）」曲のテンポ半分バグを修正**
   - ユーザー指摘: `SD Gundam Gaiden - Lacroan Heroes (1990)(Bandai).gbs` 1 曲目が原曲の 1/2 くらいのスピード
   - 原因: この GBS はヘッダ TMA=0xDC・TAC=0x44（ugetab 拡張の VBlank + Timer 併用。タイマーは (256-220)*1024 = 36864 サイクル ≈ 113.8Hz）。GBS 側のコードは VBlank フック(load+0x40)で 0xC030=1、タイマーフック(load+0x48)で 0xC031=1 を立て、play(0x3EE0) が 0xC030 なら音楽ルーチン 0x4000、0xC031 なら 0x4B34（タイマー駆動のシーケンサ）を呼ぶ構造。ところが gbsplay（libgbs）の ugetab 分岐は「VBlank ベクタから play を呼ぶ」だけで、タイマーベクタは フック(load+0x48) を呼んで reti するだけ（gbs.c に「ugetab is not well-spec'd, unclear where to call play from」とコメントあり）。そのため 0x4B34 が 1 フレームに 1 回（約 60Hz）しか呼ばれず、タイマー本来の約 114Hz から見て約半分のテンポになっていた（抽出のフレーム間隔で pulse1 の音程変化が 24 フレーム → 正しくは 12〜13 フレーム）

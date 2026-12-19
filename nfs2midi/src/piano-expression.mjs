@@ -13,12 +13,30 @@
 //     0〜+timingHumanizeMs（ms）の範囲で決定的にずらす（ベースは動かさない）。同時和音の各音のアタックが
 //     人間らしい揺らぎが出るとともに、OpenPiano の「同時押しで手が届かない」判定も緩和される。
 //   - 拍への変換にはテンポ推定の beatSeconds（4分音符の秒数）を使う。拍子は 4/4 固定。
-import { assignPianoVelocities, assignSustainPedal } from '../vendor/piano-velocity/src/index.mjs'
+import {
+  assignPianoVelocities,
+  assignSustainPedal,
+  DYNAMIC_PRESETS,
+} from '../vendor/piano-velocity/src/index.mjs'
 
 export const PIANO_DYNAMICS = ['ppp', 'pp', 'p', 'mp', 'mf', 'f', 'ff', 'fff']
 export const PEDAL_STYLES = ['dry', 'classical', 'romantic', 'wet']
 export const DEFAULT_PIANO_DYNAMIC = 'mf'
 export const DEFAULT_PEDAL_STYLE = 'classical'
+
+// 強弱コントラスト（%）: 選んだ強弱（dynamic）の center を基準に、velocity の変化幅を
+// (1 + contrast / 100) 倍する。マイナスで変化幅が小さく（平坦に）、プラスで大きく（メリハリを強く）。
+// 0 = 標準（piano-velocity の出力そのまま）。-30〜+30。
+export const PIANO_CONTRAST_MIN = -30
+export const PIANO_CONTRAST_MAX = 30
+export const DEFAULT_PIANO_CONTRAST = 0
+
+/** 強弱コントラスト（%）を -30..+30 の整数に丸める（非数は fallback） */
+export function clampPianoContrast(value, fallback = DEFAULT_PIANO_CONTRAST) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(PIANO_CONTRAST_MAX, Math.max(PIANO_CONTRAST_MIN, Math.round(n)))
+}
 
 // アタック揺らぎ（タイミングのヒューマナイズ、ms）。0 で無効、ベースは動かさない
 export const DEFAULT_TIMING_HUMANIZE_MS = 10
@@ -93,6 +111,7 @@ const round = (value, digits) => {
  * @param {{
  *   enabled?: boolean,       // false なら何も変更しない（従来の velocity のまま、ペダルなし）
  *   dynamic?: string,        // ppp..fff（既定 mf）
+ *   contrast?: number,       // 強弱コントラスト（%、-30..+30、既定 0）。dynamic の center を基準に velocity の変化幅を (1 + contrast/100) 倍する
  *   pedal?: boolean,         // サスティンペダルを付けるか（既定 false = 付けない。付けるときは true）
  *   pedalStyle?: string,     // dry | classical | romantic | wet（既定 classical）
  *   beatSeconds?: number,    // 4分音符の秒数（テンポ推定の値。既定 0.5 = 120 BPM）
@@ -117,6 +136,8 @@ export function applyPianoExpression(opNotes, sourceNotes, options = {}) {
     : 1
   // アタック揺らぎ（タイミングのヒューマナイズ、ms）
   const timingHumanizeMs = clampTimingHumanizeMs(options.timingHumanizeMs)
+  // 強弱コントラスト（%）。0 なら piano-velocity の出力そのまま
+  const contrast = clampPianoContrast(options.contrast)
 
   // piano-velocity の入力（拍単位）。ベース声部だけ role: 'bass' を明示し、
   // それ以外は同時発音の最高音を旋律とする推定に任せる。
@@ -139,8 +160,20 @@ export function applyPianoExpression(opNotes, sourceNotes, options = {}) {
     seed: 1,
     humanize: 2,
   })
+  // 強弱コントラスト: 選んだ強弱（dynamic）の center を基準に、velocity の変化幅を
+  // (1 + contrast/100) 倍する（マイナスで変化幅が小さく、プラスで大きく）。
+  // 0 のときは piano-velocity の出力そのまま（従来と同じ）。
+  let adjustedVelocities = withVelocity.map((n) => n.velocity)
+  if (contrast !== 0) {
+    const center = DYNAMIC_PRESETS[dynamic]?.center ?? DYNAMIC_PRESETS[DEFAULT_PIANO_DYNAMIC].center
+    const factor = 1 + contrast / 100
+    adjustedVelocities = withVelocity.map((n) => {
+      const v = center + (Number(n.velocity) - center) * factor
+      return Math.min(127, Math.max(1, Math.round(v)))
+    })
+  }
   const notes = opNotes.map((n, i) => {
-    const velocity = (withVelocity[i].velocity / 127) * masterVolume
+    const velocity = (adjustedVelocities[i] / 127) * masterVolume
     return {
       ...n,
       velocity: Math.round(Math.min(1, Math.max(0.01, velocity)) * 100) / 100,

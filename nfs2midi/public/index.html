@@ -16,7 +16,6 @@
         <span class="brand-mark" aria-hidden="true">♪</span>
         <div>
           <h1>NSF / GBS → OpenPiano</h1>
-          <p class="subtitle">ゲーム音楽（NSF・GBS）をピアノで演奏</p>
         </div>
       </div>
       <div class="top-actions">
@@ -29,6 +28,19 @@
           aria-label="選択中の曲を MIDI ファイルとしてエクスポート"
         >
           midi💾
+        </button>
+        <button
+          id="gui-transparent-toggle"
+          class="btn ghost"
+          type="button"
+          aria-pressed="false"
+          title="GUI の不透明度を 90% にして背景の OpenPiano を見やすくする"
+        >
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="8.5" />
+            <path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor" stroke="none" />
+          </svg>
+          GUI透過
         </button>
         <button
           id="original-button"
@@ -46,9 +58,32 @@
           </svg>
           原曲
         </button>
-        <a id="openpiano-link" class="btn ghost" href="http://127.0.0.1:5173/" target="_blank" rel="noopener">
-          OpenPiano と接続 ↗
-        </a>
+        <button
+          id="openpiano-toggle"
+          class="btn ghost"
+          type="button"
+          aria-pressed="false"
+          aria-controls="openpiano-dock"
+          title="画面下のレイヤーに OpenPiano をシネマティック表示で開く"
+        >
+          🎬 OpenPiano を開く
+        </button>
+        <span id="openpiano-extra" class="openpiano-extra hidden">
+          <span id="openpiano-dock-status" class="openpiano-dock-status"></span>
+          <a
+            id="openpiano-external-link"
+            class="btn small ghost"
+            href="http://127.0.0.1:5173/"
+            target="_blank"
+            rel="noopener"
+            title="別タブで開く"
+          >
+            ↗ 別タブ
+          </a>
+          <button id="openpiano-dock-reload" class="btn small ghost" type="button" title="内蔵ビューアを再読み込み">
+            ⟳ 再読込
+          </button>
+        </span>
         <button
           id="settings-button"
           class="btn ghost"
@@ -64,6 +99,17 @@
           </svg>
           設定
         </button>
+        <button
+          id="licenses-button"
+          class="btn ghost licenses-button"
+          type="button"
+          title="ライセンス・クレジット"
+          aria-label="ライセンスとクレジットを表示"
+          aria-haspopup="dialog"
+          aria-controls="licenses-popup"
+        >
+          <span class="licenses-l-icon" aria-hidden="true">L</span>
+        </button>
       </div>
     </header>
 
@@ -77,14 +123,13 @@
           <span class="file-kind">ファイル</span>
         </h2>
         <div class="dir-box">
-          <label for="dir-input">ディレクトリ</label>
           <div class="dir-row">
-            <input id="dir-input" type="text" spellcheck="false" autocomplete="off" />
+            <input id="dir-input" type="text" spellcheck="false" autocomplete="off" aria-label="フォルダ" />
             <button
               id="dir-button"
               class="btn small"
               type="button"
-              title="フォルダ選択ダイアログを開いてディレクトリを選ぶ（パスを直接入力して Enter でも変更できます）"
+              title="フォルダ選択ダイアログを開いてフォルダを選ぶ（パスを直接入力して Enter でも変更できます）"
             >
               読込
             </button>
@@ -118,48 +163,67 @@
       </section>
 
       <section class="panel songs-panel">
-        <h2><span class="step">2</span>曲を選択<span class="hint">クリックで再生</span></h2>
-        <div class="song-tabs" role="tablist" aria-label="曲リストの切り替え">
-          <button id="tab-all" class="song-tab active" type="button" role="tab" aria-selected="true">すべての曲</button>
-          <button id="tab-favorites" class="song-tab" type="button" role="tab" aria-selected="false">
-            ★ お気に入り <span id="fav-count" class="tab-count">0</span>
-          </button>
-        </div>
+        <h2 class="songs-head">
+          <span class="step">2</span>
+          <span class="songs-head-label">曲を選択</span>
+          <div class="song-tabs songs-head-tabs" role="tablist" aria-label="曲リストの切り替え">
+            <button id="tab-all" class="song-tab active" type="button" role="tab" aria-selected="true">すべて</button>
+            <button id="tab-favorites" class="song-tab" type="button" role="tab" aria-selected="false">お気に入り<span id="fav-count" class="tab-count">0</span></button>
+          </div>
+          <div class="song-tabs fav-sort-tabs" role="tablist" aria-label="お気に入りの並び順">
+            <button id="fav-sort-added" class="song-tab active" type="button" role="tab" aria-selected="true">追加順</button>
+            <button id="fav-sort-az" class="song-tab" type="button" role="tab" aria-selected="false">A-Z</button>
+          </div>
+        </h2>
         <div id="nsf-info" class="nsf-info empty">左の一覧からファイルを選択してください。</div>
         <ul id="song-list" class="song-list"></ul>
         <div id="favorites-panel" class="favorites-panel hidden">
-          <div class="fav-toolbar">
-            <div class="song-tabs fav-sort-tabs" role="tablist" aria-label="お気に入りの並び順">
-              <button id="fav-sort-added" class="song-tab active" type="button" role="tab" aria-selected="true">追加順</button>
-              <button id="fav-sort-az" class="song-tab" type="button" role="tab" aria-selected="false">A-Z</button>
-            </div>
-            <div id="fav-index" class="file-index fav-index" role="group" aria-label="お気に入りの ABC インデックス"></div>
-          </div>
+          <div id="fav-index" class="file-index fav-index" role="group" aria-label="お気に入りの ABC インデックス"></div>
           <ul id="favorite-list" class="favorite-list"></ul>
           <p id="favorites-empty" class="empty hidden">
             お気に入りはまだありません。曲の ☆ をクリックすると追加できます。
           </p>
         </div>
+      </section>
 
+      <section class="panel roll-panel" data-mode="vertical" aria-label="ピアノロール">
+        <h2 class="roll-head">
+          <span class="step">3</span>
+          <span class="roll-head-label">ピアノロール</span>
+          <div class="roll-mode-tabs song-tabs" role="tablist" aria-label="ピアノロールの表示方向">
+            <button
+              id="roll-mode-vertical"
+              class="song-tab active"
+              type="button"
+              role="tab"
+              aria-selected="true"
+              title="縦型（落下式）: 上から下へノートが流れ、一番下の判定ラインに届いた瞬間が発音タイミング"
+            >
+              ↕ 縦
+            </button>
+            <button
+              id="roll-mode-horizontal"
+              class="song-tab"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              title="横型（従来の表示）: 時間が左から右へ流れる"
+            >
+              ↔ 横
+            </button>
+          </div>
+        </h2>
         <div class="pianoroll-box">
-          <div
-            id="pianoroll-resize"
-            class="pianoroll-resize"
-            role="separator"
-            aria-orientation="horizontal"
-            aria-label="ピアノロールの高さを変更"
-            title="ドラッグでピアノロールの高さを変更"
-          ></div>
           <div class="pianoroll-head">
-            <span>ピアノロール</span>
+            <span>ロール</span>
             <span id="pianoroll-info" class="pianoroll-info">曲を選択してください</span>
-            <div class="pianoroll-tool-group" role="group" aria-label="横方向の拡大縮小">
+            <div class="pianoroll-tool-group" role="group" aria-label="拡大縮小">
               <button
                 id="pianoroll-zoom-out"
                 class="pianoroll-tool"
                 type="button"
-                title="横方向に縮小（ピアノロール上でホイール下）"
-                aria-label="ピアノロールを横方向に縮小"
+                title="縮小（ピアノロール上でホイール下）"
+                aria-label="ピアノロールを縮小"
                 disabled
               >
                 −
@@ -168,8 +232,8 @@
                 id="pianoroll-zoom-in"
                 class="pianoroll-tool"
                 type="button"
-                title="横方向に拡大（ピアノロール上でホイール上）"
-                aria-label="ピアノロールを横方向に拡大"
+                title="拡大（ピアノロール上でホイール上）"
+                aria-label="ピアノロールを拡大"
                 disabled
               >
                 ＋
@@ -188,6 +252,7 @@
           </div>
           <div class="pianoroll-viewport">
             <midi-visualizer id="pianoroll" type="piano-roll"></midi-visualizer>
+            <canvas id="pianoroll-vertical" class="pianoroll-vertical" aria-label="縦型ピアノロール（落下式）"></canvas>
             <!-- ホバー中の曲のプレビュー（元のロールの上に重ねる。離すと隠すだけで即座に戻る） -->
             <midi-visualizer id="pianoroll-preview" class="pianoroll-preview hidden" type="piano-roll"></midi-visualizer>
           </div>
@@ -198,7 +263,14 @@
       </section>
 
       <section class="panel play-panel">
-        <h2><span class="step">3</span>再生</h2>
+        <h2 class="play-head">
+          <span class="step">4</span>
+          <span class="play-head-label">再生</span>
+          <span id="play-loading" class="play-loading hidden" role="status" aria-live="polite">
+            <span class="spinner" aria-hidden="true"></span>
+            <span id="play-loading-text">送信中</span>
+          </span>
+        </h2>
         <div class="play-controls">
           <button id="prev-button" class="btn icon" type="button" title="前の曲へ（再生キューの順）" aria-label="前の曲へ" disabled>
             <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M3 2.5h2v11H3zM13 2.5v11L6.2 8z"/></svg>
@@ -229,11 +301,6 @@
               <path d="M12 9.6l2 2.2-2 2.2" />
             </svg>
           </button>
-        </div>
-
-        <div id="play-loading" class="play-loading hidden" role="status" aria-live="polite">
-          <span class="spinner" aria-hidden="true"></span>
-          <span id="play-loading-text">変換して送信中...</span>
         </div>
 
         <div class="seek-row">
@@ -358,6 +425,11 @@
                 </select>
               </label>
             </div>
+            <label class="vol" title="選んだ強弱（上）を基準に、強弱の変化幅を調整します。マイナスで変化幅が小さく（平坦に）、プラスで大きく（メリハリを強く）なります（-30%〜+30%・5%刻み）">
+              <span>強弱コントラスト</span>
+              <input id="piano-contrast-slider" type="range" min="-30" max="30" step="5" value="0" aria-label="強弱コントラスト（%）" />
+              <output id="piano-contrast-value" class="vol-value" for="piano-contrast-slider">0%</output>
+            </label>
             <label class="vol">
               <span>アタック揺らぎ（ms）</span>
               <input id="timing-humanize-slider" type="range" min="0" max="100" step="1" value="10" aria-label="アタック揺らぎ（ヒューマナイズ、ミリ秒）" />
@@ -440,10 +512,57 @@
       </section>
     </main>
 
-    <dialog id="pianoroll-popup" class="pianoroll-popup" aria-label="ピアノロール（拡大表示）">
+    <!-- メイン画面と OpenPiano の境界（上下ドラッグでメイン画面の高さを変更。ダブルクリックで 50% に戻す） -->
+    <div
+      id="openpiano-boundary"
+      class="openpiano-boundary"
+      role="separator"
+      aria-orientation="horizontal"
+      aria-label="メイン画面の高さを変更"
+      title="ドラッグでメイン画面の高さを変更（ダブルクリックで 50% に戻す）"
+    ></div>
+
+    <!-- OpenPiano 内蔵ビューア: 画面全体の背面レイヤー（横いっぱい・下部固定のフルスクリーン）。
+         メイン画面は上半分（z-index: 1）に乗り、下半分に OpenPiano のピアノ画面が見える。
+         openpiano/dist を /openpiano/ で同一オリジン配信。 -->
+    <section id="openpiano-dock" class="openpiano-dock hidden" aria-label="OpenPiano 内蔵ビューア">
+      <div id="openpiano-stage" class="openpiano-stage">
+        <iframe
+          id="openpiano-frame"
+          class="openpiano-frame"
+          title="OpenPiano（シネマティック表示）"
+          allow="autoplay; fullscreen; clipboard-write"
+          allowfullscreen
+        ></iframe>
+      </div>
+    </section>
+
+    <dialog id="pianoroll-popup" class="pianoroll-popup" data-mode="vertical" aria-label="ピアノロール（拡大表示）">
       <div class="pianoroll-popup-head">
         <div class="pianoroll-popup-row">
           <span class="pianoroll-popup-title">ピアノロール</span>
+          <div class="roll-mode-tabs song-tabs pianoroll-popup-mode-tabs" role="tablist" aria-label="ピアノロールの表示方向">
+            <button
+              id="pianoroll-popup-mode-vertical"
+              class="song-tab active"
+              type="button"
+              role="tab"
+              aria-selected="true"
+              title="縦型（落下式）"
+            >
+              ↕ 縦
+            </button>
+            <button
+              id="pianoroll-popup-mode-horizontal"
+              class="song-tab"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              title="横型（従来の表示）"
+            >
+              ↔ 横
+            </button>
+          </div>
           <span id="pianoroll-large-info" class="pianoroll-info"></span>
           <button id="pianoroll-popup-close" class="btn small ghost" type="button">✕ 閉じる</button>
         </div>
@@ -538,6 +657,7 @@
       </div>
       <div class="pianoroll-popup-body">
         <midi-visualizer id="pianoroll-large" type="piano-roll"></midi-visualizer>
+        <canvas id="pianoroll-large-vertical" class="pianoroll-vertical pianoroll-large-vertical" aria-label="縦型ピアノロール（拡大表示）"></canvas>
       </div>
       <div id="pianoroll-large-pedal-viewport" class="pianoroll-pedal-viewport" aria-hidden="true">
         <div id="pianoroll-large-pedal-track" class="pianoroll-pedal-track"></div>
@@ -641,6 +761,17 @@
           <div id="settings-mcp-status" class="settings-status">接続確認中...</div>
         </section>
 
+        <section class="settings-section">
+          <h3>MIDI 出力</h3>
+          <label class="settings-check" for="settings-midi-out">
+            <input id="settings-midi-out" type="checkbox" />
+            <span>「midi💾」ボタンを表示する（選択中の曲を MIDI ファイルとして保存）</span>
+          </label>
+          <p class="settings-hint">
+            オンにすると画面右上に midi💾 ボタンが表示され、選択中の曲を現在の設定（NSF / GBS 各形式の音量・音の長さ・強弱・ペダル・ループ設定など）で標準 MIDI ファイル（.mid）として書き出せます。チェックを切り替えるとすぐに保存されます。
+          </p>
+        </section>
+
         <div id="settings-message" class="settings-message hidden"></div>
       </div>
       <div class="settings-footer">
@@ -654,6 +785,14 @@
         </button>
         <button id="settings-save" class="btn primary" type="button">保存して適用</button>
       </div>
+    </dialog>
+
+    <dialog id="licenses-popup" class="licenses-popup" aria-labelledby="licenses-title">
+      <div class="licenses-popup-head">
+        <h2 id="licenses-title" class="licenses-popup-title">ライセンス・クレジット</h2>
+        <button id="licenses-popup-close" class="btn small ghost" type="button">✕ 閉じる</button>
+      </div>
+      <div id="licenses-popup-body" class="licenses-popup-body">読み込み中…</div>
     </dialog>
 
     <dialog id="sound-held-popup" class="notice-popup" aria-labelledby="sound-held-title">

@@ -52,7 +52,7 @@ body {
   justify-content: space-between;
   gap: 16px;
   width: 100%;
-  padding: clamp(10px, 1.6vh, 18px) clamp(16px, 2vw, 26px) clamp(8px, 1.2vh, 14px);
+  padding: clamp(8px, 1.1vh, 14px) clamp(16px, 2vw, 26px) clamp(6px, 0.9vh, 10px);
   margin: 0 auto;
 }
 
@@ -66,19 +66,19 @@ body {
 .brand {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 10px;
 }
 
 .brand-mark {
   display: grid;
   place-items: center;
-  width: 42px;
-  height: 42px;
+  width: 36px;
+  height: 36px;
   border-radius: 50%;
   border: 1px solid var(--border-strong);
   background: linear-gradient(145deg, #2a2219, #15120f);
   color: var(--gold);
-  font-size: 20px;
+  font-size: 17px;
   box-shadow: 0 0 0 4px rgba(230, 192, 122, 0.04);
 }
 
@@ -86,23 +86,22 @@ body {
   margin: 0;
   font-family: var(--serif);
   font-weight: 600;
-  font-size: 24px;
+  font-size: 22px;
+  line-height: 1.2;
   letter-spacing: 0.02em;
   color: var(--gold-strong);
-}
-
-.subtitle {
-  margin: 1px 0 0;
-  color: var(--muted);
-  font-size: 12.5px;
 }
 
 /* ---------- レイアウト ---------- */
 .layout {
   display: grid;
-  /* 画面幅に合わせて左右の列もなめらかに伸縮する（16:9 など横長でも余白が偏らない） */
-  grid-template-columns: clamp(240px, 21vw, 320px) minmax(0, 1fr) clamp(300px, 27vw, 400px);
-  gap: clamp(10px, 1.1vw, 16px);
+  /* 4 列: 1 ファイル / 2 曲・お気に入り / 3 ピアノロール / 4 再生 */
+  grid-template-columns:
+    clamp(200px, 16vw, 280px)
+    minmax(200px, 1fr)
+    clamp(230px, 22vw, 330px)
+    clamp(250px, 23vw, 360px);
+  gap: clamp(8px, 0.9vw, 14px);
   align-items: start;
   width: 100%;
   margin: 0 auto;
@@ -113,8 +112,8 @@ body {
   .layout {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
-  .play-panel {
-    grid-column: 1 / -1;
+  .roll-panel {
+    min-height: 360px;
   }
 }
 
@@ -140,6 +139,7 @@ body {
 .panel h2 {
   display: flex;
   align-items: center;
+  flex: none;
   gap: 9px;
   margin: 0 0 12px;
   font-size: 14px;
@@ -329,6 +329,26 @@ input[type='checkbox'] {
   border-color: #ffe3a8;
 }
 
+/* GUI 透過ボタン: ON のときは原曲ボタンと同じく金色で塗りつぶす */
+#gui-transparent-toggle.on {
+  background: linear-gradient(180deg, #f3d492, #d3ab62);
+  border-color: #f0d193;
+  color: #1d160d;
+  box-shadow: 0 0 0 3px rgba(230, 192, 122, 0.18);
+}
+
+#gui-transparent-toggle.on:hover:not(:disabled) {
+  background: linear-gradient(180deg, #ffe3a8, #dfb76c);
+  border-color: #ffe3a8;
+}
+
+/* GUI 透過モード（不透明度 90% = 10% 透過）。透過ボタン自身は戻せるよう不透明のまま */
+body.gui-transparent .layout,
+body.gui-transparent .topbar .brand,
+body.gui-transparent .top-actions > *:not(#gui-transparent-toggle) {
+  opacity: 0.9;
+}
+
 
 .btn.primary {
   background: linear-gradient(180deg, #f3d492, #d3ab62);
@@ -352,14 +372,7 @@ input[type='checkbox'] {
 
 /* ---------- NSF 一覧 ---------- */
 .dir-box {
-  margin-bottom: 10px;
-}
-
-.dir-box label {
-  display: block;
-  margin-bottom: 4px;
-  color: var(--muted);
-  font-size: 11.5px;
+  margin-bottom: 8px;
 }
 
 .dir-row {
@@ -496,24 +509,34 @@ input[type='checkbox'] {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 2px;
   max-height: 560px;
   overflow-y: auto;
+}
+
+/* ファイル一覧のスクロールバーは細くして、ファイル名に使える幅を稼ぐ */
+.files-panel .list::-webkit-scrollbar {
+  width: 5px;
+}
+
+.files-panel .list::-webkit-scrollbar-thumb {
+  border-radius: 3px;
 }
 
 .list-item {
   width: 100%;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 9px 10px;
-  border-radius: 9px;
+  justify-content: flex-start;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text);
   font-family: inherit;
   font-size: 12.5px;
+  line-height: 1.35;
   text-align: left;
   cursor: pointer;
 }
@@ -528,6 +551,7 @@ input[type='checkbox'] {
 }
 
 .list-item .item-name {
+  flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -538,13 +562,6 @@ input[type='checkbox'] {
   color: var(--gold-strong);
 }
 
-.list-item .item-meta {
-  flex: none;
-  color: var(--faint);
-  font-family: var(--mono);
-  font-size: 11px;
-}
-
 .empty {
   color: var(--muted);
   font-size: 12.5px;
@@ -552,6 +569,7 @@ input[type='checkbox'] {
 
 /* ---------- 曲リスト ---------- */
 .nsf-info {
+  flex: none;
   border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--panel-2);
@@ -583,8 +601,9 @@ input[type='checkbox'] {
   margin: 0;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(56px, 1fr));
-  gap: 4px;
+  /* お気に入りの曲番号カードと同じコンパクトなサイズ（46px 固定・.song-item 共通） */
+  grid-template-columns: repeat(auto-fill, 46px);
+  gap: 3px;
   max-height: 480px;
   overflow-y: auto;
   align-content: start;
@@ -592,13 +611,13 @@ input[type='checkbox'] {
 
 .song-item {
   width: 100%;
-  padding: 7px 4px;
-  border-radius: 8px;
+  padding: 3px 2px;
+  border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--panel-2);
   color: var(--text);
   font-family: var(--mono);
-  font-size: 13px;
+  font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
   text-align: center;
@@ -627,6 +646,76 @@ input[type='checkbox'] {
   border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--panel-2);
+}
+
+/* 曲選択ペインの見出し: タイトル・タブ・お気に入りの並び替えを 1 行に押し込める */
+.songs-panel h2.songs-head {
+  flex-wrap: nowrap;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  margin-bottom: 10px;
+  white-space: nowrap;
+}
+
+.songs-head .step,
+.roll-head .step,
+.play-head .step {
+  flex: none;
+  width: 19px;
+  height: 19px;
+  font-size: 10.5px;
+}
+
+.songs-head-label,
+.roll-head-label,
+.play-head-label {
+  flex: none;
+  font-size: 13px;
+  letter-spacing: 0.03em;
+}
+
+.songs-head .song-tabs {
+  flex: 0 1 auto;
+  min-width: 0;
+  gap: 2px;
+  padding: 1px;
+  margin-bottom: 0;
+  border-radius: 8px;
+}
+
+.songs-head .song-tab {
+  flex: none;
+  gap: 3px;
+  padding: 2px 5px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+
+.songs-head .tab-count {
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 7px;
+  font-size: 9.5px;
+}
+
+.songs-head .fav-sort-tabs {
+  flex: none;
+  margin-left: auto;
+  margin-bottom: 0;
+  padding: 1px;
+}
+
+.songs-head .fav-sort-tabs .song-tab:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.songs-head .fav-sort-tabs .song-tab:disabled:hover {
+  color: var(--muted);
 }
 
 .song-tab {
@@ -679,18 +768,18 @@ input[type='checkbox'] {
 
 .song-cell .fav-btn {
   position: absolute;
-  top: 1px;
-  right: 1px;
+  top: 0;
+  right: 0;
   display: grid;
   place-items: center;
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
   padding: 0;
   border: none;
   border-radius: 50%;
   background: transparent;
   color: var(--faint);
-  font-size: 11px;
+  font-size: 10px;
   line-height: 1;
   cursor: pointer;
   opacity: 0.6;
@@ -715,32 +804,21 @@ input[type='checkbox'] {
   min-height: 96px;
 }
 
-.fav-toolbar {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 6px;
-  margin-bottom: 8px;
-}
-
+/* お気に入りの並び替えは曲選択ペインの見出し行に置く（.songs-head 側で 1 行に収める） */
 .fav-sort-tabs {
-  align-self: flex-end;
   margin-bottom: 0;
-  padding: 2px;
+  padding: 1px;
 }
 
 /* お気に入りの A-Z インデックスは幅があるので 1 行に並べる（狭いときは最小 14px で横スクロール） */
 .fav-index {
+  flex: none;
   grid-template-columns: none;
   grid-auto-flow: column;
   grid-auto-columns: minmax(14px, 1fr);
   max-width: none;
   overflow-x: auto;
-}
-
-.fav-sort-tabs .song-tab {
-  padding: 3px 10px;
-  font-size: 11.5px;
+  margin-bottom: 8px;
 }
 
 .favorite-list {
@@ -749,7 +827,7 @@ input[type='checkbox'] {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   max-height: 480px;
   overflow-y: auto;
 }
@@ -759,7 +837,7 @@ input[type='checkbox'] {
   /* 縦 flex の .favorite-list 内で高さが押し潰されないように flex: none にする */
   flex: none;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 8px;
   background: var(--panel-2);
   overflow: hidden;
 }
@@ -773,8 +851,8 @@ input[type='checkbox'] {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
+  gap: 6px;
+  padding: 4px 8px;
   border: none;
   border-bottom: 1px solid var(--border);
   background: transparent;
@@ -799,7 +877,6 @@ input[type='checkbox'] {
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 1px;
 }
 
 .fav-group-title {
@@ -808,40 +885,34 @@ input[type='checkbox'] {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--gold-strong);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
-}
-
-.fav-group-sub {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--muted);
-  font-size: 10.5px;
+  line-height: 1.35;
 }
 
 .fav-group-go {
   flex: none;
-  padding: 2px 7px;
+  padding: 1px 6px;
   border: 1px solid var(--border);
   border-radius: 999px;
   color: var(--muted);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 10px;
   white-space: nowrap;
 }
 
 .fav-songs {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
-  padding: 7px 8px 8px;
+  gap: 3px;
+  padding: 4px 5px 5px;
 }
 
 .fav-song-cell {
-  flex: 0 0 56px;
+  flex: 0 0 46px;
 }
+
+/* 曲番号カード（.song-item）と星ボタン（.song-cell .fav-btn）は「すべての曲」と共通のコンパクトサイズ */
 
 /* ---------- 再生パネル ---------- */
 .options {
@@ -1196,6 +1267,144 @@ input[type='checkbox'] {
   min-height: 0;
 }
 
+/* ピアノロールパネル（左から 3 列目） */
+.roll-panel .pianoroll-box {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 0;
+}
+
+.roll-panel .pianoroll-viewport {
+  min-height: 300px;
+}
+
+.roll-panel .pianoroll-head {
+  flex-wrap: wrap;
+  row-gap: 3px;
+}
+
+.roll-panel .pianoroll-info {
+  order: 3;
+  flex-basis: 100%;
+  text-align: left;
+  white-space: nowrap;
+}
+
+/* ピアノロールパネルの見出し: タイトルの横に表示方向の切替（↕ 縦 / ↔ 横）を 1 行で置く */
+.roll-panel h2.roll-head {
+  flex-wrap: nowrap;
+  gap: 5px;
+  min-width: 0;
+  margin-bottom: 10px;
+  white-space: nowrap;
+}
+
+.roll-head .roll-mode-tabs {
+  display: inline-flex;
+  flex: none;
+  gap: 2px;
+  margin-left: auto;
+  margin-bottom: 0;
+  padding: 1px;
+  border-radius: 8px;
+}
+
+.roll-mode-tabs .song-tab {
+  flex: none;
+  gap: 3px;
+  justify-content: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+
+/* 縦型（落下式）ピアノロールのキャンバス。横型の <midi-visualizer> はデータ取得用に透明で背面に残す */
+.pianoroll-vertical {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: none;
+  width: 100%;
+  height: 100%;
+  border-radius: 6px;
+  background: #0b0907;
+  cursor: pointer;
+}
+
+.roll-panel[data-mode="vertical"] .pianoroll-vertical {
+  display: block;
+}
+
+.roll-panel[data-mode="vertical"] #pianoroll {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.roll-panel[data-mode="vertical"] .pianoroll-preview {
+  z-index: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.roll-panel[data-mode="vertical"] .pianoroll-pedal-viewport {
+  display: none;
+}
+
+/* 拡大ポップアップの縦型表示 */
+.pianoroll-popup-mode-tabs {
+  flex: 0 0 auto;
+  width: auto;
+  margin-bottom: 0;
+}
+
+.pianoroll-popup-mode-tabs .song-tab {
+  flex: none;
+  padding: 3px 8px;
+  font-size: 11px;
+}
+
+.pianoroll-popup[data-mode="vertical"] {
+  width: min(94vw, 1040px);
+  height: min(88vh, 940px);
+}
+
+.pianoroll-popup[data-mode="vertical"] .pianoroll-popup-body {
+  position: relative;
+}
+
+.pianoroll-large-vertical {
+  display: none;
+  border-radius: 8px;
+}
+
+.pianoroll-popup[data-mode="vertical"] .pianoroll-large-vertical {
+  display: block;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+}
+
+.pianoroll-popup[data-mode="vertical"] #pianoroll-large {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  top: 12px;
+  bottom: 6px;
+  z-index: 0;
+  width: auto;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.pianoroll-popup[data-mode="vertical"] > .pianoroll-pedal-viewport {
+  display: none;
+}
+
 #pianoroll {
   display: block;
   flex: 1 1 auto;
@@ -1410,6 +1619,171 @@ input[type='checkbox'] {
   margin: 0 14px 12px;
 }
 
+/* ---------- ライセンス・クレジット（L ボタン → オーバーレイ） ---------- */
+.licenses-button {
+  padding: 5px 7px;
+}
+
+.licenses-l-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  border: 1.5px solid currentColor;
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.licenses-popup {
+  width: min(94vw, 820px);
+  max-width: 94vw;
+  max-height: 88vh;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.65);
+  overflow: hidden;
+}
+
+.licenses-popup::backdrop {
+  background: rgba(0, 0, 0, 0.62);
+}
+
+.licenses-popup[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.licenses-popup-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.licenses-popup-title {
+  margin: 0;
+  font-family: var(--serif);
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--gold-strong);
+}
+
+.licenses-popup-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 18px 22px;
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--text);
+  scrollbar-width: thin;
+  scrollbar-color: rgba(230, 192, 122, 0.5) rgba(255, 255, 255, 0.04);
+}
+
+.licenses-popup-body h1 {
+  margin: 0 0 4px;
+  font-family: var(--serif);
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--gold-strong);
+}
+
+.licenses-popup-body h2 {
+  margin: 22px 0 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--gold);
+  letter-spacing: 0.02em;
+}
+
+.licenses-popup-body h3 {
+  margin: 16px 0 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--gold-strong);
+}
+
+.licenses-popup-body p {
+  margin: 0 0 8px;
+  color: var(--muted);
+  word-break: break-word;
+}
+
+.licenses-popup-body ul {
+  margin: 0 0 10px;
+  padding-left: 1.3em;
+  color: var(--muted);
+}
+
+.licenses-popup-body li {
+  margin: 2px 0;
+  word-break: break-word;
+}
+
+.licenses-popup-body code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.07);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--gold-strong);
+}
+
+.licenses-popup-body pre {
+  margin: 6px 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--text);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.licenses-popup-body pre code {
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 10.5px;
+  line-height: 1.55;
+}
+
+.licenses-popup-body a {
+  color: var(--gold);
+  text-decoration: underline;
+  word-break: break-all;
+}
+
+.licenses-popup-body hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 14px 0;
+}
+
+.licenses-popup-body .licenses-loading,
+.licenses-popup-body .licenses-error {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.licenses-popup-body .licenses-error {
+  color: var(--danger);
+}
+
 /* 設定ポップアップ（<dialog>） */
 .settings-popup {
   width: min(94vw, 580px);
@@ -1524,6 +1898,23 @@ input[type='checkbox'] {
 }
 
 .settings-radio-row input[type='radio'] {
+  flex: none;
+  margin-top: 3px;
+  accent-color: var(--gold);
+  cursor: pointer;
+}
+
+.settings-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.settings-check input[type='checkbox'] {
   flex: none;
   margin-top: 3px;
   accent-color: var(--gold);
@@ -1671,20 +2062,22 @@ input[type='checkbox'] {
   padding: 0 18px 14px;
 }
 
-/* 曲の変換・送信中のローディング表示（再生ボタンの下） */
-.play-loading {
-  display: flex;
+/* 曲の変換・送信中の表示（再生パネルの見出し「再生」の横に「送信中」と出す） */
+.play-head .play-loading {
+  display: inline-flex;
+  flex: none;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 10px;
-  padding: 6px 10px;
+  gap: 5px;
+  margin: 0 0 0 3px;
+  padding: 1px 7px;
   border: 1px solid var(--border-strong);
-  border-radius: 8px;
+  border-radius: 999px;
   background: var(--gold-bg);
   color: var(--gold-strong);
-  font-size: 12.5px;
+  font-size: 10.5px;
   font-weight: 600;
-  line-height: 1.4;
+  line-height: 1.5;
+  letter-spacing: 0;
 }
 
 .play-loading #play-loading-text {
@@ -1696,9 +2089,9 @@ input[type='checkbox'] {
 
 .play-loading .spinner {
   flex: none;
-  width: 14px;
-  height: 14px;
-  border: 2px solid currentColor;
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid currentColor;
   border-right-color: transparent;
   border-radius: 50%;
   animation: play-loading-spin 0.8s linear infinite;
@@ -2108,28 +2501,32 @@ html {
   }
 
   .favorites-panel {
-    flex: 1 1 auto;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-  }
-
-  /* ピアノロールは曲一覧の下で、画面の高さに合わせて縦にも伸びる */
-  .songs-panel .pianoroll-box {
+    /* flex-basis を 0 にして、お気に入りが増えても曲パネルの他の要素（見出し）を押し潰さないようにする */
     flex: 1 1 0;
-    min-height: 130px;
-    max-height: 45%;
-    margin: 10px 0 0;
+    min-height: 0;
     display: flex;
     flex-direction: column;
   }
 
-  .songs-panel .pianoroll-viewport {
+  /* ピアノロール（3 列目）は画面の高さいっぱいを使う */
+  .roll-panel {
+    overflow: hidden;
+  }
+
+  .roll-panel .pianoroll-box {
+    flex: 1 1 auto;
+    min-height: 0;
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .roll-panel .pianoroll-viewport {
     flex: 1 1 auto;
     min-height: 0;
   }
 
-  .songs-panel #pianoroll .piano-roll-visualizer {
+  .roll-panel #pianoroll .piano-roll-visualizer {
     height: 100%;
     overflow-y: auto;
   }
@@ -2138,22 +2535,18 @@ html {
 /* 縦が短い画面（16:9 の 720p など）は、上下の余白とヘッダーを詰めて収まりを良くする */
 @media (max-height: 760px) {
   .topbar {
-    padding-top: 9px;
-    padding-bottom: 7px;
+    padding-top: 7px;
+    padding-bottom: 5px;
   }
 
   .brand-mark {
-    width: 34px;
-    height: 34px;
-    font-size: 17px;
+    width: 32px;
+    height: 32px;
+    font-size: 15px;
   }
 
   .brand h1 {
-    font-size: 20px;
-  }
-
-  .subtitle {
-    display: none;
+    font-size: 19px;
   }
 
   .panel {
@@ -2212,5 +2605,158 @@ html {
 
   .message {
     margin-top: 8px;
+  }
+}
+
+/* ---------- OpenPiano 内蔵ビューア（画面下部の背面レイヤー・シネマティック表示） ----------
+   OpenPiano のページを画面全体（100vw × 100vh）の背面レイヤーに敷き、メイン画面（z-index: 1）は
+   上半分に収める。ピアノ画面は下半分が見えていればよい（上側はメイン画面の背後に隠れる）。 */
+.topbar,
+.layout {
+  position: relative;
+  z-index: 1;
+}
+
+.openpiano-dock {
+  /* 画面全体（全画面・100vw × 100vh）に固定して GUI の背面（背景）にする。
+     ウィンドウに固定されるので下部にもくっついたまま。GUI は上部に重なり、
+     メイン画面の下限（--openpiano-main-bottom）から下に OpenPiano のピアノ画面が見える */
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  width: 100vw;
+  height: 100vh;
+  background: #000;
+}
+
+.openpiano-stage {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #000;
+}
+
+.openpiano-frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #000;
+}
+
+/* トップバーの OpenPiano 表示中だけ出す補助情報（状態・別タブ・再読込） */
+.openpiano-extra {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.openpiano-dock-status {
+  min-width: 0;
+  max-width: 240px;
+  color: var(--muted);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.openpiano-dock-status.ok {
+  color: var(--ok);
+}
+
+.openpiano-dock-status.warn {
+  color: var(--gold);
+}
+
+.openpiano-dock-status.bad {
+  color: var(--danger);
+}
+
+/* メイン画面の背後に OpenPiano を敷くとき: body の背景を透明にし、上半分だけ使う
+   メイン画面の下限（--openpiano-main-bottom）は境界ハンドルのドラッグで変更できる */
+body.openpiano-open {
+  background: transparent;
+}
+
+.openpiano-boundary {
+  display: none;
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: var(--openpiano-main-bottom, 50vh);
+  height: 14px;
+  margin-top: -7px;
+  z-index: 2;
+  cursor: ns-resize;
+  touch-action: none;
+}
+
+body.openpiano-open .openpiano-boundary {
+  display: block;
+}
+
+/* 画面幅いっぱいの薄い区切り線 */
+.openpiano-boundary::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 6px;
+  height: 1px;
+  background: rgba(230, 192, 122, 0.22);
+  pointer-events: none;
+}
+
+/* 中央のつまみ */
+.openpiano-boundary::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 5px;
+  width: 52px;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(230, 192, 122, 0.6);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5);
+  transform: translateX(-50%);
+  transition: background 0.12s ease;
+}
+
+.openpiano-boundary:hover::before,
+.openpiano-boundary.dragging::before {
+  background: var(--gold-strong);
+}
+
+body.openpiano-resizing {
+  user-select: none;
+  cursor: ns-resize;
+}
+
+@media (min-width: 1080px) {
+  body.openpiano-open .layout {
+    flex: 0 0 auto;
+    height: calc(var(--openpiano-main-bottom, 50vh) - var(--openpiano-topbar-h, 80px));
+    min-height: 220px;
+  }
+}
+
+@media (max-width: 1079px) {
+  body.openpiano-open .layout {
+    margin-bottom: 55vh;
+  }
+
+  body.openpiano-open .openpiano-boundary {
+    display: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .openpiano-dock-status {
+    max-width: 140px;
   }
 }

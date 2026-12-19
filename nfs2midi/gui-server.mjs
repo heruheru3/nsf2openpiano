@@ -8,7 +8,7 @@
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
-import { extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { parseNsf, NsfPlayer } from '@xromdev/nsf'
 import { parseCliArgs, ROOT_DIR } from './src/lib/args.mjs'
 import {
@@ -25,6 +25,10 @@ import {
   PIANO_DYNAMICS,
   PEDAL_STYLES,
   DEFAULT_PIANO_DYNAMIC,
+  DEFAULT_PIANO_CONTRAST,
+  PIANO_CONTRAST_MIN,
+  PIANO_CONTRAST_MAX,
+  clampPianoContrast,
   DEFAULT_TIMING_HUMANIZE_MS,
   MAX_TIMING_HUMANIZE_MS,
   clampTimingHumanizeMs,
@@ -41,6 +45,7 @@ import { connectOpenPiano, DEFAULT_OPENPIANO_DIR } from './src/openpiano-mcp.mjs
 const PUBLIC_DIR = join(ROOT_DIR, 'public')
 const opts = parseCliArgs(process.argv.slice(2), [
   'help',
+  'export-favorites-midi',
   'no-remove-delay',
   'no-remove-tom-sweeps',
   'no-merge-micro-notes',
@@ -326,6 +331,7 @@ function parseFormatSettings(raw) {
   }
   if (typeof raw.pianoExpression === 'boolean') out.pianoExpression = raw.pianoExpression
   if (PIANO_DYNAMICS.includes(raw.pianoDynamic)) out.pianoDynamic = raw.pianoDynamic
+  if (Number.isFinite(raw.pianoContrast)) out.pianoContrast = clampPianoContrast(raw.pianoContrast)
   if (typeof raw.sustainPedal === 'boolean') out.sustainPedal = raw.sustainPedal
   if (PEDAL_STYLES.includes(raw.pedalStyle)) out.pedalStyle = raw.pedalStyle
   if (Number.isFinite(raw.timingHumanizeMs)) {
@@ -399,6 +405,8 @@ function loadSettings() {
     if (raw && typeof raw.mcpHttpUrl === 'string' && isValidHttpUrl(raw.mcpHttpUrl)) {
       out.mcpHttpUrl = raw.mcpHttpUrl.trim()
     }
+    // MIDI 出力（midi💾）ボタンを表示するか（共通・既定は非表示）
+    if (raw && typeof raw.midiOut === 'boolean') out.midiOut = raw.midiOut
     return out
   } catch {
     return {}
@@ -419,6 +427,7 @@ function defaultFormatSettings() {
     lengthThreshold: DEFAULT_LENGTH_THRESHOLD,
     pianoExpression: DEFAULT_PIANO_EXPRESSION,
     pianoDynamic: DEFAULT_PIANO_DYNAMIC,
+    pianoContrast: DEFAULT_PIANO_CONTRAST,
     sustainPedal: DEFAULT_SUSTAIN_PEDAL,
     pedalStyle: DEFAULT_PEDAL_STYLE,
     timingHumanizeMs: DEFAULT_TIMING_HUMANIZE_MS,
@@ -457,6 +466,7 @@ for (const f of FORMAT_DEFS) {
     lengthThreshold: saved.lengthThreshold ?? defaults.lengthThreshold,
     pianoExpression: saved.pianoExpression ?? defaults.pianoExpression,
     pianoDynamic: saved.pianoDynamic ?? defaults.pianoDynamic,
+    pianoContrast: clampPianoContrast(saved.pianoContrast ?? defaults.pianoContrast),
     sustainPedal: saved.sustainPedal ?? defaults.sustainPedal,
     pedalStyle: saved.pedalStyle ?? defaults.pedalStyle,
     timingHumanizeMs: saved.timingHumanizeMs ?? defaults.timingHumanizeMs,
@@ -536,6 +546,7 @@ let exportDurationScale = formatSettings[DEFAULT_FORMAT].durationScale
 let exportLengthThreshold = formatSettings[DEFAULT_FORMAT].lengthThreshold
 let exportPianoExpression = formatSettings[DEFAULT_FORMAT].pianoExpression
 let exportPianoDynamic = formatSettings[DEFAULT_FORMAT].pianoDynamic
+let exportPianoContrast = formatSettings[DEFAULT_FORMAT].pianoContrast
 let exportSustainPedal = formatSettings[DEFAULT_FORMAT].sustainPedal
 let exportPedalStyle = formatSettings[DEFAULT_FORMAT].pedalStyle
 let exportTimingHumanizeMs = formatSettings[DEFAULT_FORMAT].timingHumanizeMs
@@ -568,6 +579,7 @@ function loadFormatSettings(formatId) {
   exportLengthThreshold = fs.lengthThreshold
   exportPianoExpression = fs.pianoExpression
   exportPianoDynamic = fs.pianoDynamic
+  exportPianoContrast = fs.pianoContrast
   exportSustainPedal = fs.sustainPedal
   exportPedalStyle = fs.pedalStyle
   exportTimingHumanizeMs = fs.timingHumanizeMs
@@ -600,6 +612,7 @@ function captureFormatSettings(formatId = activeFormat) {
   fs.lengthThreshold = exportLengthThreshold
   fs.pianoExpression = exportPianoExpression
   fs.pianoDynamic = exportPianoDynamic
+  fs.pianoContrast = exportPianoContrast
   fs.sustainPedal = exportSustainPedal
   fs.pedalStyle = exportPedalStyle
   fs.timingHumanizeMs = exportTimingHumanizeMs
@@ -654,6 +667,8 @@ let mcpPort =
   envMcpPort.ok && envMcpPort.port != null ? envMcpPort.port : (savedSettings.mcpPort ?? null)
 /** http モードで接続する MCP Streamable HTTP の URL */
 let mcpHttpUrl = savedSettings.mcpHttpUrl ?? DEFAULT_MCP_HTTP_URL
+/** MIDI 出力（midi💾）ボタンを表示するか（settings.json の midiOut。共通設定・既定は false） */
+let midiOutEnabled = savedSettings.midiOut === true
 
 /** rise 分割の方式を表示用のラベルにする */
 function riseSplitModeLabel(mode) {
@@ -681,6 +696,7 @@ function settingsPayload(formatId = activeFormat) {
     openpianoDir,
     mcpPort,
     mcpHttpUrl,
+    midiOut: midiOutEnabled,
   }
 }
 
@@ -699,6 +715,7 @@ function defaultsPayload() {
     openpianoDir: DEFAULT_OPENPIANO_DIR,
     mcpPort: null,
     mcpHttpUrl: DEFAULT_MCP_HTTP_URL,
+    midiOut: false,
   }
 }
 
@@ -718,6 +735,7 @@ function saveSettings() {
           openpianoDir,
           mcpPort,
           mcpHttpUrl,
+          midiOut: midiOutEnabled,
           formats: formatSettings,
         },
         null,
@@ -1677,6 +1695,11 @@ async function collectState(formatId = DEFAULT_FORMAT) {
       tabs,
       error: connected || (mcpConnecting && !mcp) ? null : error,
     },
+    embeddedViewer: {
+      available: !!resolveOpenPianoWebDist(),
+      path: '/openpiano/',
+      bridgePort: mcpPort ?? DEFAULT_MCP_BRIDGE_PORT,
+    },
     player,
     playback: {
       title: playback.title,
@@ -2056,6 +2079,16 @@ function handleExpression(body) {
     }
     exportPianoDynamic = v
   }
+  if (body.pianoContrast != null) {
+    const v = Number(body.pianoContrast)
+    if (!Number.isFinite(v) || v < PIANO_CONTRAST_MIN || v > PIANO_CONTRAST_MAX) {
+      return {
+        ok: false,
+        error: `pianoContrast は ${PIANO_CONTRAST_MIN}〜+${PIANO_CONTRAST_MAX} の数値（%）で指定してください。`,
+      }
+    }
+    exportPianoContrast = clampPianoContrast(v)
+  }
   if (body.sustainPedal != null) {
     if (typeof body.sustainPedal !== 'boolean') {
       return { ok: false, error: 'sustainPedal は true または false で指定してください。' }
@@ -2108,6 +2141,17 @@ function handleFade(body) {
   }
   saveFormatSettings(formatId)
   return { ok: true, settings: settingsPayload(formatId) }
+}
+
+/** MIDI 出力（midi💾）ボタンの表示設定を変更して保存する */
+function handleMidiOut(body) {
+  if (typeof body.midiOut !== 'boolean') {
+    return { ok: false, error: 'midiOut は true または false で指定してください。' }
+  }
+  const formatId = normalizeFormat(body.format ?? activeFormat)
+  midiOutEnabled = body.midiOut
+  saveSettings()
+  return { ok: true, midiOut: midiOutEnabled, settings: settingsPayload(formatId) }
 }
 
 function handleNsfInfo(query) {
@@ -2291,6 +2335,7 @@ function buildScore(
     lengthThreshold,
     pianoExpression,
     pianoDynamic,
+    pianoContrast,
     sustainPedal,
     pedalStyle,
     removeDelay,
@@ -2300,6 +2345,9 @@ function buildScore(
     splitRise,
     riseSplitMode,
     keyTranspose,
+    // 一括書き出し用の上書き（省略時は通常のフォーマット設定どおり）
+    timingHumanizeOverride,
+    exactLoopRepeats = false,
   },
 ) {
   const result = { extracted: null, opNotes: null, pedals: [], loop: null, tempo: null, bass: null, delay: null }
@@ -2316,10 +2364,11 @@ function buildScore(
     const expr = applyPianoExpression(opNotes, sourceNotes, {
       enabled: pianoExpression,
       dynamic: pianoDynamic,
+      contrast: pianoContrast,
       pedal: sustainPedal,
       pedalStyle,
       beatSeconds: tempo?.beatSeconds ?? 0.5,
-      timingHumanizeMs: scoreSettings.timingHumanizeMs,
+      timingHumanizeMs: timingHumanizeOverride ?? scoreSettings.timingHumanizeMs,
     })
     // キーの上下は強弱・ペダルを元のキーで計算した後に送信音符の pitch だけをシフトする
     // （範囲外の音は OpenPiano に送れないため除外される）
@@ -2383,12 +2432,16 @@ function buildScore(
       // 自動曲送りは N 周の後に 3 秒続けて再生してからフェードアウトして次の曲へ進む。
       // 通常のループ再生は N+1 周目の冒頭からフェードアウトして停止する。
       // どちらもフェードアウト中も音が鳴るので、その分を含めて N+1 周以上を連結する
-      const fadeSeconds = scoreSettings.fadeOut ? Math.max(0, scoreSettings.fadeOutMs) / 1000 : 0
+      // exactLoopRepeats（一括書き出し）ではフェードアウト用の余分な周を付けず、指定した周回数だけを連結する
+      const fadeSeconds = exactLoopRepeats
+        ? 0
+        : scoreSettings.fadeOut
+          ? Math.max(0, scoreSettings.fadeOutMs) / 1000
+          : 0
       const leadSeconds = fadeToNext ? AUTO_ADVANCE_FADE_LEAD_SECONDS : 0
-      const extraRepeats = Math.max(
-        1,
-        Math.ceil((leadSeconds + fadeSeconds + 0.5) / Math.max(periodSeconds, 0.001)),
-      )
+      const extraRepeats = exactLoopRepeats
+        ? 0
+        : Math.max(1, Math.ceil((leadSeconds + fadeSeconds + 0.5) / Math.max(periodSeconds, 0.001)))
       // 送信前に「イントロ + ループ本体 × (repeatsWanted + extraRepeats) 周」を連結しておく
       // （OpenPiano 側ではシークなしで、つなぎ目もそのまま弾ける）
       const looped = buildLoopedNotes(
@@ -2520,6 +2573,7 @@ function handleMidiExport(body) {
       lengthThreshold: exportLengthThreshold,
       pianoExpression: exportPianoExpression,
       pianoDynamic: exportPianoDynamic,
+      pianoContrast: exportPianoContrast,
       sustainPedal: exportSustainPedal,
       pedalStyle: exportPedalStyle,
       removeDelay: exportRemoveDelay,
@@ -2588,6 +2642,119 @@ function sendMidiResult(res, result) {
     'cache-control': 'no-store',
   })
   res.end(Buffer.from(result.bytes))
+}
+
+/**
+ * お気に入り（NSF）の曲を一括で MIDI ファイルに書き出す（--export-favorites-midi）。
+ *   - 書き出し先: nfs2midi/midi_out/
+ *   - 設定: 現在の NSF の設定（settings.json の formats.nsf）
+ *     ただしアタック揺らぎ（timingHumanizeMs）は 0、フェードアウトなし・ループ 2 周のみ
+ *   - ループを検出できない曲は曲末（全チャンネル無音 + 8 秒）までを書き出す
+ * @returns {Promise<number>} 終了コード（エラーがあれば 1）
+ */
+async function exportFavoriteNsfMidi() {
+  const outDir = resolve(ROOT_DIR, 'midi_out')
+  mkdirSync(outDir, { recursive: true })
+  // 最新の favorites.json を読み直す（起動時ロードとは別）
+  const loaded = loadFavorites()
+  const list = loaded.favorites.filter((f) => f.format === 'nsf')
+  loadFormatSettings('nsf')
+  console.log(`お気に入り（NSF）一括 MIDI 書き出し: ${list.length} 件 → ${outDir}`)
+  console.log(
+    `設定: NSF の現在の設定（マスター ${Math.round(exportMasterVolume * 100)}% / ピアノ表現 ${exportPianoExpression ? `有効・${exportPianoDynamic}・コントラスト ${exportPianoContrast > 0 ? '+' : ''}${exportPianoContrast}%` : '無効'} / キー ${exportKeyTranspose} 半音 / アタック揺らぎ 0ms・フェードなし・ループ 2 周）`,
+  )
+  const usedNames = new Set()
+  let okCount = 0
+  let skipped = 0
+  let errorCount = 0
+  let totalNotes = 0
+  let loopCount = 0
+  const startedAt = Date.now()
+  for (let i = 0; i < list.length; i++) {
+    const f = list[i]
+    const label = `[${i + 1}/${list.length}] ${f.file} song ${f.song}`
+    try {
+      const abs = toAbsoluteFile(f.file, 'nsf')
+      if (!isInside(BASE_DIRS.nsf, abs) || !existsSync(abs) || !statSync(abs).isFile()) {
+        skipped++
+        console.log(`スキップ（ファイルなし）: ${label}`)
+        continue
+      }
+      const { file, info } = readFileInfo(abs)
+      const songNo = Number(f.song)
+      if (!Number.isInteger(songNo) || songNo < 1 || songNo > info.songs) {
+        skipped++
+        console.log(`スキップ（曲番号が範囲外）: ${label}（全 ${info.songs} 曲）`)
+        continue
+      }
+      const built = buildScore(file, info, songNo, {
+        format: 'nsf',
+        loopMode: true,
+        loopRepeats: 2,
+        fadeToNext: false,
+        seconds: DEFAULT_SECONDS,
+        masterVolume: exportMasterVolume,
+        bassVolume: exportBassVolume,
+        otherVolume: exportOtherVolume,
+        durationScale: exportDurationScale,
+        lengthThreshold: exportLengthThreshold,
+        pianoExpression: exportPianoExpression,
+        pianoDynamic: exportPianoDynamic,
+        pianoContrast: exportPianoContrast,
+        sustainPedal: exportSustainPedal,
+        pedalStyle: exportPedalStyle,
+        removeDelay: exportRemoveDelay,
+        removeTomSweeps: exportRemoveTomSweeps,
+        mergeMicroNotes: exportMergeMicroNotes,
+        splitReattacks: exportSplitReattacks,
+        splitRise: exportRiseSplit,
+        riseSplitMode: exportRiseSplitMode,
+        keyTranspose: exportKeyTranspose,
+        timingHumanizeOverride: 0,
+        exactLoopRepeats: true,
+      })
+      if (!built.opNotes || !built.opNotes.length) {
+        skipped++
+        console.log(`スキップ（音符なし）: ${label}`)
+        continue
+      }
+      const title = `${info.title} - Song ${songNo}`
+      const channelLabels = Object.fromEntries(
+        Object.entries(built.extracted?.stats?.perChannel ?? {}).map(([id, s]) => [id, s.label]),
+      )
+      const bytes = buildMidiFile({
+        title,
+        notes: built.opNotes,
+        pedals: built.pedals,
+        tempoBpm: built.tempo?.bpm ?? 120,
+        channelLabels,
+      })
+      // 同じファイル名が同じバッチ内で重複したら連番を付ける（既存ファイルは上書き）
+      const baseName = safeMidiFileName(title).replace(/\.mid$/, '')
+      let name = `${baseName}.mid`
+      for (let n = 2; usedNames.has(name.toLowerCase()); n++) {
+        name = `${baseName} (${n}).mid`
+      }
+      usedNames.add(name.toLowerCase())
+      writeFileSync(join(outDir, name), Buffer.from(bytes))
+      okCount++
+      totalNotes += built.opNotes.length
+      if (built.loop) loopCount++
+      const loopInfo = built.loop
+        ? `ループ ${built.loop.repeats} 周（周期 ${built.loop.periodSeconds.toFixed(2)}s・イントロ ${built.loop.loopStartSeconds.toFixed(2)}s）`
+        : 'ループ未検出（曲末まで）'
+      console.log(`${label} → ${name}（${built.opNotes.length} 音・${loopInfo}）`)
+    } catch (err) {
+      errorCount++
+      console.log(`エラー: ${label}: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+  const seconds = ((Date.now() - startedAt) / 1000).toFixed(1)
+  console.log(
+    `完了: 成功 ${okCount} 件 / スキップ ${skipped} 件 / エラー ${errorCount} 件 / 合計 ${totalNotes} 音 / ループ検出 ${loopCount} 件 / ${seconds} 秒`,
+  )
+  console.log(`出力先: ${outDir}`)
+  return errorCount > 0 ? 1 : 0
 }
 
 /**
@@ -2915,6 +3082,7 @@ async function handlePlay(body) {
       lengthThreshold,
       pianoExpression: exportPianoExpression,
       pianoDynamic: exportPianoDynamic,
+      pianoContrast: exportPianoContrast,
       sustainPedal: exportSustainPedal,
       pedalStyle: exportPedalStyle,
       removeDelay: exportRemoveDelay,
@@ -3072,11 +3240,12 @@ async function handlePlay(body) {
       ? {
           enabled: true,
           dynamic: playedSettings.pianoDynamic,
+          contrast: playedSettings.pianoContrast,
           pedal: playedSettings.sustainPedal,
           pedalStyle: playedSettings.sustainPedal ? playedSettings.pedalStyle : null,
           pedals: built.pedals.length,
         }
-      : { enabled: false, dynamic: null, pedal: false, pedalStyle: null, pedals: 0 }
+      : { enabled: false, dynamic: null, contrast: null, pedal: false, pedalStyle: null, pedals: 0 }
     playback.keyTranspose = keyTranspose
     playback.seconds = built.loop ? null : seconds
     playback.error = null
@@ -3267,6 +3436,46 @@ async function handleControl(body) {
 }
 
 // ---------------------------------------------------------------------------
+// ライセンス・クレジット（GET /api/licenses）
+// ---------------------------------------------------------------------------
+/** THIRD-PARTY-NOTICES.md の場所を探す（開発時は nfs2midi/、Electron 配布版は resources/） */
+function findLicensesFile() {
+  const candidates = [
+    join(ROOT_DIR, 'THIRD-PARTY-NOTICES.md'),
+    join(DATA_DIR, 'THIRD-PARTY-NOTICES.md'),
+  ]
+  try {
+    candidates.push(join(dirname(process.execPath), 'resources', 'THIRD-PARTY-NOTICES.md'))
+  } catch {
+    // ignore
+  }
+  if (typeof process.resourcesPath === 'string' && process.resourcesPath) {
+    candidates.push(join(process.resourcesPath, 'THIRD-PARTY-NOTICES.md'))
+  }
+  for (const file of candidates) {
+    try {
+      if (existsSync(file) && statSync(file).isFile()) return file
+    } catch {
+      // 次の候補へ
+    }
+  }
+  return null
+}
+
+function handleLicenses() {
+  const file = findLicensesFile()
+  if (!file) {
+    return { ok: false, error: 'THIRD-PARTY-NOTICES.md が見つかりません。' }
+  }
+  try {
+    const markdown = readFileSync(file, 'utf8')
+    return { ok: true, markdown, bytes: Buffer.byteLength(markdown, 'utf8') }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // HTTP サーバー
 // ---------------------------------------------------------------------------
 const MIME = {
@@ -3332,6 +3541,91 @@ function serveStatic(res, pathname) {
   res.end(readFileSync(filePath))
 }
 
+// ---------------------------------------------------------------------------
+// OpenPiano 内蔵ビューア用の静的配信（/openpiano/ 配下）
+// GUI 下部の iframe に同じオリジンで埋め込むため、openpiano リポジトリの
+// ビルド済み web アプリ（openpiano/dist、`vite build --base=/openpiano/`）を配信する。
+// openpiano.net 本体は X-Frame-Options: DENY のため iframe 埋め込みできない。
+// ---------------------------------------------------------------------------
+const OPENPIANO_MIME = {
+  ...MIME,
+  '.webp': 'image/webp',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.avif': 'image/avif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.wasm': 'application/wasm',
+  '.webmanifest': 'application/manifest+json',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.mid': 'audio/midi',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+}
+
+/** 配信する OpenPiano web ビルド（index.html があるディレクトリ）を探す */
+function resolveOpenPianoWebDist() {
+  const candidates = []
+  const envDir = process.env.NSF2OP_OPENPIANO_DIST
+  if (envDir && envDir.trim()) candidates.push(resolve(envDir.trim()))
+  candidates.push(join(openpianoDir, 'dist'))
+  candidates.push(join(DEFAULT_OPENPIANO_DIR, 'dist'))
+  candidates.push(join(ROOT_DIR, '..', 'openpiano', 'dist'))
+  for (const dir of candidates) {
+    try {
+      if (existsSync(join(dir, 'index.html'))) return dir
+    } catch {
+      // 見つからなければ次の候補へ
+    }
+  }
+  return null
+}
+
+function serveOpenPianoStatic(res, pathname) {
+  const distDir = resolveOpenPianoWebDist()
+  if (!distDir) {
+    res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end(
+      'OpenPiano の web ビルド（openpiano/dist）が見つかりません。\n' +
+        'openpiano リポジトリで `pnpm --filter @openpiano/web exec vite build --base=/openpiano/` を実行するか、' +
+        '環境変数 NSF2OP_OPENPIANO_DIST でディレクトリを指定してください。',
+    )
+    return
+  }
+  let rel = pathname.replace(/^\/openpiano\/?/, '')
+  if (!rel || rel.endsWith('/')) rel += 'index.html'
+  let filePath = resolve(distDir, rel)
+  if (!isInside(distDir, filePath)) {
+    res.writeHead(403)
+    res.end('Forbidden')
+    return
+  }
+  if (!existsSync(filePath) || !statSync(filePath).isFile()) {
+    // SPA フォールバック: 拡張子のないパス（/openpiano/piece/... など）は index.html を返す
+    if (extname(rel) === '') {
+      filePath = join(distDir, 'index.html')
+    } else {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('Not found')
+      return
+    }
+  }
+  res.writeHead(200, {
+    'content-type':
+      OPENPIANO_MIME[extname(filePath).toLowerCase()] ?? 'application/octet-stream',
+    'cache-control': 'no-store',
+  })
+  res.end(readFileSync(filePath))
+}
+
+// --export-favorites-midi: お気に入り（NSF）を一括で MIDI 書き出しして終了する（HTTP サーバーは起動しない）
+if (opts['export-favorites-midi'] === true) {
+  const code = await exportFavoriteNsfMidi()
+  process.exit(code)
+}
+
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url ?? '/', `http://${GUI_HOST}:${GUI_PORT}`)
@@ -3339,6 +3633,11 @@ const server = createServer(async (req, res) => {
 
     if (req.method === 'GET' && pathname === '/api/state') {
       return sendJson(res, await collectState(normalizeFormat(url.searchParams.get('format'))))
+    }
+    if (req.method === 'GET' && pathname === '/api/licenses') {
+      // GUI の L ボタン（ライセンス・クレジット）用: THIRD-PARTY-NOTICES.md を返す
+      const result = handleLicenses()
+      return sendJson(res, result, result.ok ? 200 : 404)
     }
     if (req.method === 'GET' && pathname === '/api/nsf') {
       return sendJson(res, handleNsfInfo(url.searchParams))
@@ -3433,6 +3732,9 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/fade') {
       return sendJson(res, handleFade(await readBody(req)))
     }
+    if (req.method === 'POST' && pathname === '/api/midi-out') {
+      return sendJson(res, handleMidiOut(await readBody(req)))
+    }
     if (req.method === 'POST' && pathname === '/api/key') {
       return sendJson(res, handleKey(await readBody(req)))
     }
@@ -3455,6 +3757,9 @@ const server = createServer(async (req, res) => {
           seconds: url.searchParams.get('seconds'),
         }),
       )
+    }
+    if (req.method === 'GET' && (pathname === '/openpiano' || pathname.startsWith('/openpiano/'))) {
+      return serveOpenPianoStatic(res, pathname)
     }
     if (req.method === 'GET') {
       return serveStatic(res, pathname)
@@ -3499,10 +3804,21 @@ server.listen(GUI_PORT, GUI_HOST, () => {
       `  [${f.label}] マスター ${Math.round(fs.masterVolume * 100)}% / ベース ${Math.round(fs.bassVolume * 100)}% / その他 ${Math.round(fs.otherVolume * 100)}% / 長さ ${Math.round(fs.durationScale * 100)}% / しきい値 ${fs.lengthThreshold} 拍 / キー ${keyLabel} / 原曲 ${Math.round(fs.originalVolume * 100)}%`,
     )
     console.log(
-      `         ピアノ表現 ${fs.pianoExpression ? `有効（${fs.pianoDynamic} / ペダル ${fs.sustainPedal ? fs.pedalStyle : 'なし'} / 揺らぎ +0〜${fs.timingHumanizeMs}ms）` : '無効'} / ディレイ除去 ${fs.removeDelay ? '有効' : '無効'} / 下降スイープ除去 ${fs.removeTomSweeps ? '有効' : '無効'} / 同音再アタック分割 ${fs.splitReattacks ? '有効' : '無効'} / 音量上昇分割 ${fs.riseSplit ? `有効（方式 ${fs.riseSplitMode}）` : '無効'} / 微小音符融合 ${fs.mergeMicroNotes ? '有効' : '無効'}`,
+      `         ピアノ表現 ${fs.pianoExpression ? `有効（強弱 ${fs.pianoDynamic} / コントラスト ${fs.pianoContrast > 0 ? '+' : ''}${fs.pianoContrast}% / ペダル ${fs.sustainPedal ? fs.pedalStyle : 'なし'} / 揺らぎ +0〜${fs.timingHumanizeMs}ms）` : '無効'} / ディレイ除去 ${fs.removeDelay ? '有効' : '無効'} / 下降スイープ除去 ${fs.removeTomSweeps ? '有効' : '無効'} / 同音再アタック分割 ${fs.splitReattacks ? '有効' : '無効'} / 音量上昇分割 ${fs.riseSplit ? `有効（方式 ${fs.riseSplitMode}）` : '無効'} / 微小音符融合 ${fs.mergeMicroNotes ? '有効' : '無効'}`,
     )
     console.log(
       `         自動曲送り ${fs.autoAdvance ? `有効（シャッフル ${fs.shufflePlay ? '有効' : '無効'} / 効果音除外 ${fs.skipShortTracks ? '有効' : '無効'} / ループ ${fs.loopRepeats} 周）` : '無効'} / フェードアウト ${fs.fadeOut ? `有効（${fs.fadeOutMs}ms）` : '無効'}`,
+    )
+  }
+  console.log(`MIDI 出力ボタン     :  ${midiOutEnabled ? '表示する（midi💾）' : '非表示（設定ダイアログの MIDI 出力で切り替え）'}`)
+  {
+    const distDir = resolveOpenPianoWebDist()
+    console.log(
+      `OpenPiano 内蔵ビューア:  ${
+        distDir
+          ? `${distDir}（http://${GUI_HOST}:${GUI_PORT}/openpiano/ で配信）`
+          : '利用不可（openpiano/dist が見つかりません。openpiano で vite build --base=/openpiano/ を実行）'
+      }`,
     )
   }
   // 起動時に MCP サーバー（と WS ブリッジ 4177）を立ち上げておく
@@ -3557,6 +3873,7 @@ function printHelp() {
   --no-split-reattacks  同音の再アタック（再トリガー書き込み・周波数下位レジスタの書き直し・音量上昇。例: ゼルダの同音連打）で音符を分割しない（既定: 分割する）
   --no-rise-split     音量の段階上昇（複数フレームかけての上げ直し。例: Final Fantasy 1 のスウェル）による同音分割を行わない（既定: 行う）
   --rise-split-mode M 音量上昇による同音分割の方式 A/B/C（既定: C。A=+2 以上の上昇を含む / B=A かつ 4 フレーム以内 / C=A かつ 3 フレーム以内に +6 到達）
+  --export-favorites-midi  お気に入り（NSF）の曲を一括で midi_out/ に MIDI 書き出しして終了する（現在の NSF 設定・アタック揺らぎなし・フェードなし・ループ 2 周）
   --no-fade-out       曲の切り替え・停止時のフェードアウトを行わない（既定: 有効）
   --fade-out-ms N     フェードアウトの長さ（ms、0〜2000。既定: 800。settings.json があればそちらを優先）
   --key N             キーの上下（半音、-12〜12 の整数。既定: 0 = 原調。settings.json があればそちらを優先）
