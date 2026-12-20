@@ -4,7 +4,27 @@
 NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波と、GBS（ゲームボーイサウンド）の矩形波1・矩形波2・ウェーブを抽出し、MCP で接続した OpenPiano に送って再生する中間アプリを動かす。ループ曲は自動検出して流しっぱなし再生できるようにする。ファイル形式（NSF / GBS、今後増える予定）をタブで切り替えられる一覧→曲選択→再生の GUI アプリを提供する。矩形波2chで同じ旋律を遅らせて重ねるディレイ（エコー）は遅れて鳴る側の音符を自動除去して演奏しやすくする。
 
 ## 【完了したこと】
-- **今回の変更: お気に入りタブで曲選択ペインのヘッダーが潰れる不具合を修正**
+- **今回の変更: ホバープレビューの ON/OFF スイッチをトップバー（GUI透過の隣）に追加**
+  - ユーザー要望「マウスオーバーのピアノ・ロールプレビューは、スイッチを作ってON/OFF切り替え」「スイッチはGUI透過の隣」
+  - `public/index.html`: `#gui-transparent-toggle` の直後に `#hover-preview-toggle`（class `btn ghost on`、aria-pressed="true"、目アイコン＋「プレビュー」）を追加。トップバーのボタン順は `midi-export → GUI透過 → プレビュー → 原曲 → OpenPiano → 設定 → L`
+  - `public/app.js`:
+    - `ui.hoverPreview: true`（既定 ON）、`HOVER_PREVIEW_STORAGE_KEY = 'nsf2openpiano.hoverPreview'`
+    - `applyHoverPreview(enabled, { save })` / `toggleHoverPreview()` / `loadHoverPreview()` を追加（未保存・'0' 以外は ON。OFF にした瞬間に `cancelHoverPreview()` で表示中の横型・縦型プレビューを閉じ、ボタンの `.on`・`aria-pressed`・title を更新、localStorage に '1'/'0' を保存）
+    - `scheduleHoverPreview()` の先頭で `if (!ui.hoverPreview) { cancelHoverPreview(); return }`（OFF 中は 500ms タイマーも fetch も走らせない）
+    - 初期化で `$('hover-preview-toggle').addEventListener('click', toggleHoverPreview)` → `applyHoverPreview(loadHoverPreview())`
+  - `public/style.css`: `#gui-transparent-toggle.on` の金色ルールを `#hover-preview-toggle.on` と共通セレクタに（ON = 金色、OFF = 通常のゴースト表示）
+  - 検証（テストサーバー 5199・Z:\Music\nsf_all・Electron show:false、1440×900）:
+    - ボタン存在・`gui-transparent-toggle` の直後（nextElementSibling）・左位置 928px（GUI透過は 819px）を確認。サイズ 96×35px
+    - 既定（localStorage 未設定）：`ui.hoverPreview=true`、aria-pressed="true"、`.on` あり
+    - ホバー ON：曲 2 に pointerover → プレビュー表示（`#pianoroll-preview` hidden 解除・src あり、`ui.verticalPreview` あり、info「プレビュー: '89 Dennou Kyuusei Uranai … - Song 2」）
+    - 表示中にスイッチ OFF：即座に hidden・src なし・verticalPreview null・info が元の曲に戻る。aria-pressed="false"、`.on` なし、localStorage '0'
+    - OFF のままホバー：1300ms 待ってもプレビュー非表示のまま
+    - リロード：OFF を保持（aria-pressed="false"、ui.hoverPreview=false、stored '0'）
+    - ON に戻す：stored '1'、ホバーで再表示、pointerleave で閉じる
+    - OFF 時の computed style は `background-image: none`（金色が消える）。トップバー ON/OFF のスクショ確認済み（`preview-toggle-topbar-on.png` / `preview-toggle-topbar-off2.png` / `preview-toggle-1-hover-on.png`）
+    - 本番（5180）の `/`・`/app.js`・`/style.css` に新コードが含まれることを確認。public 配信のみのため再起動不要
+  - README 更新（「ホバープレビューの ON/OFF スイッチ」節を追加、原曲ボタン位置の説明を「プレビューの右」に修正、ピアノロール節にスイッチの案内を追記）。未コミット
+- **前回の変更: お気に入りタブで曲選択ペインのヘッダーが潰れる不具合を修正**
   - ユーザー指摘「お気に入りをえらぶと、ヘッダーが潰れる」
   - 原因: `@media (min-width:1080px)` の `.panel` は縦 flex。`.favorites-panel` が `flex: 1 1 auto`（内容ベース）で、お気に入りが多数（12 グループ 60 件）だと flex-basis が大きくなり、`flex-shrink: 1` の `h2.songs-head`（`overflow: hidden` で min-height が 0）が押し潰されていた（再現時 h2 の高さ 23.2px → 20.9px、`scrollHeight 22 / clientHeight 21` で文字が切れる）
   - `public/style.css`:

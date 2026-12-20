@@ -242,6 +242,8 @@ const ui = {
   soundHeldNotified: false,
   /** GUI 透過モード（不透明度 90% = 10% 透過） */
   guiTransparent: false,
+  /** 曲のホバーでピアノロールをプレビューするか（トップバーのプレビュー スイッチ） */
+  hoverPreview: true,
   seeking: false,
   masterVolume: 0.8,
   masterVolumeDragging: false,
@@ -1352,6 +1354,8 @@ function pianoRollUrl() {
 // プレビューは重ねた別の <midi-visualizer> に描くので、元のロールはそのまま残り、戻りは即時。
 const HOVER_PREVIEW_DELAY_MS = 500
 const hoverPreview = { timer: null, token: 0, blob: '', key: '', controller: null, savedInfo: null }
+// ホバープレビューの ON/OFF スイッチ（トップバー。既定は ON）
+const HOVER_PREVIEW_STORAGE_KEY = 'nsf2openpiano.hoverPreview'
 
 /** プレビューを閉じて元の表示に戻す（元のロールは触っていないので即時） */
 function cancelHoverPreview() {
@@ -1419,6 +1423,11 @@ function decoratePreviewWhenReady(channels, token, tries = 60) {
 /** 曲にマウスを乗せたときのプレビューを予約する（500ms 以上乗せたままのときだけ表示） */
 function scheduleHoverPreview(btn) {
   if (!btn) return
+  // プレビュー スイッチが OFF のあいだは予約しない（表示中のプレビューがあれば閉じる）
+  if (!ui.hoverPreview) {
+    cancelHoverPreview()
+    return
+  }
   const song = Number(btn.dataset.song)
   if (!Number.isInteger(song)) return
   if (hoverPreview.timer) clearTimeout(hoverPreview.timer)
@@ -2815,6 +2824,42 @@ function loadGuiTransparent() {
     return localStorage.getItem(GUI_TRANSPARENT_STORAGE_KEY) === '1'
   } catch {
     return false
+  }
+}
+
+// ---- ホバープレビュー（トップバーの プレビュー スイッチ。ON/OFF を保存） ----
+function applyHoverPreview(enabled, { save = false } = {}) {
+  const on = !!enabled
+  ui.hoverPreview = on
+  // OFF にした瞬間に表示中のプレビュー（横型・縦型）も閉じて元のロールに戻す
+  if (!on) cancelHoverPreview()
+  const btn = $('hover-preview-toggle')
+  if (btn) {
+    btn.classList.toggle('on', on)
+    btn.setAttribute('aria-pressed', String(on))
+    btn.title = on
+      ? '曲にマウスを乗せたときのピアノロールプレビューを OFF にする'
+      : '曲にマウスを乗せたときのピアノロールプレビューを ON にする'
+  }
+  if (save) {
+    try {
+      localStorage.setItem(HOVER_PREVIEW_STORAGE_KEY, on ? '1' : '0')
+    } catch {
+      // 保存できなくても動作は続ける
+    }
+  }
+}
+
+function toggleHoverPreview() {
+  applyHoverPreview(!ui.hoverPreview, { save: true })
+}
+
+function loadHoverPreview() {
+  try {
+    // 未保存（初回）は既定で ON
+    return localStorage.getItem(HOVER_PREVIEW_STORAGE_KEY) !== '0'
+  } catch {
+    return true
   }
 }
 
@@ -4966,6 +5011,9 @@ function bindEvents() {
   // GUI 透過（80% 透過 = 不透明度 20%）のトグル
   $('gui-transparent-toggle').addEventListener('click', toggleGuiTransparent)
   applyGuiTransparent(loadGuiTransparent())
+  // ホバープレビュー（曲にマウスを乗せたときのロール表示）の ON/OFF スイッチ
+  $('hover-preview-toggle').addEventListener('click', toggleHoverPreview)
+  applyHoverPreview(loadHoverPreview())
   $('original-audio').addEventListener('ended', () => {
     // ピアノが再生中なら、次の同期で位置を合わせて裏再生を続ける
     if (!ui.playing) stopOriginal()

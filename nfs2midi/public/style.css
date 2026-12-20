@@ -329,15 +329,17 @@ input[type='checkbox'] {
   border-color: #ffe3a8;
 }
 
-/* GUI 透過ボタン: ON のときは原曲ボタンと同じく金色で塗りつぶす */
-#gui-transparent-toggle.on {
+/* GUI 透過ボタン・プレビュースイッチ: ON のときは原曲ボタンと同じく金色で塗りつぶす */
+#gui-transparent-toggle.on,
+#hover-preview-toggle.on {
   background: linear-gradient(180deg, #f3d492, #d3ab62);
   border-color: #f0d193;
   color: #1d160d;
   box-shadow: 0 0 0 3px rgba(230, 192, 122, 0.18);
 }
 
-#gui-transparent-toggle.on:hover:not(:disabled) {
+#gui-transparent-toggle.on:hover:not(:disabled),
+#hover-preview-toggle.on:hover:not(:disabled) {
   background: linear-gradient(180deg, #ffe3a8, #dfb76c);
   border-color: #ffe3a8;
 }
