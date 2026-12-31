@@ -270,6 +270,8 @@ const ui = {
   timingHumanizeMs: 10,
   timingHumanizeDragging: false,
   removeDelay: true,
+  removeDelayExpansion: true,
+  removeDecayEcho: true,
   removeTomSweeps: true,
   mergeMicroNotes: true,
   splitReattacks: true,
@@ -351,6 +353,7 @@ const CHANNEL_LABELS = {
   mmc5_pulse2: 'MMC5 矩形波2',
   fds: 'FDS',
 }
+for (let i = 1; i <= 8; i++) CHANNEL_LABELS[`n163_${i}`] = `N163-${i}`
 
 /** ディレイ除去の結果を表示用の短い文字列にする */
 function delaySummary(dl) {
@@ -375,6 +378,20 @@ function delaySummary(dl) {
     return `${src} → ${dst}（遅延 ${g.delayFrames}f${sec}、${g.notes} 音・${g.segments} 区間）`
   })
   return `${dl.removedNotes} 音を除去 — ${parts.join(' / ')}`
+}
+
+/** 同一チャンネル内の減衰ディレイ除去の結果を表示用の短い文字列にする */
+function decayEchoSummary(de) {
+  if (!de) return '—'
+  if (!de.enabled) return 'オフ'
+  if (!de.removedNotes) return '対象なし'
+  const parts = (de.delays || [])
+    .slice()
+    .sort((x, y) => y.notes - x.notes)
+    .slice(0, 4)
+    .map((x) => `${CHANNEL_LABELS[x.ch] || x.ch}（遅延 ${x.delayFrames}f、${x.notes} 音）`)
+  const merged = de.mergedNotes ? `、${de.mergedNotes} 音は元の音へ連結` : ''
+  return `${de.removedNotes} 音を除去${merged} — ${parts.join(' / ')}`
 }
 
 /** 微小な同音ノートの融合の結果を表示用の短い文字列にする */
@@ -529,6 +546,60 @@ function jumpToFileLetter(letter) {
   if (btn) {
     btn.classList.add('flash')
     setTimeout(() => btn.classList.remove('flash'), 350)
+  }
+}
+
+/** スクロール一覧の中の要素が縦に見えていなければ、中央付近へスクロールして見せる（即時） */
+function revealItemInList(list, item) {
+  if (!list || !item) return false
+  if (list.clientHeight <= 0) return false
+  const listRect = list.getBoundingClientRect()
+  const itemRect = item.getBoundingClientRect()
+  if (itemRect.height <= 0) return false
+  if (itemRect.top >= listRect.top && itemRect.bottom <= listRect.bottom) return false
+  list.scrollTop += itemRect.top - listRect.top - (listRect.height - itemRect.height) / 2
+  return true
+}
+
+/** お気に入り一覧の曲チップで、選択中（再生中）の曲だけをハイライトする */
+function updateFavoritePlayingHighlight() {
+  const list = $('favorite-list')
+  if (!list) return
+  const selPath = ui.selectedPath ? normPath(ui.selectedPath) : ''
+  const selSong = Number(ui.selectedSong)
+  for (const btn of list.querySelectorAll('.fav-song-item')) {
+    const on =
+      !!selPath &&
+      normPath(btn.dataset.path || '') === selPath &&
+      Number(btn.dataset.song) === selSong
+    btn.classList.toggle('active', on)
+  }
+}
+
+/**
+ * シャッフル再生で曲が切り替わったとき、再生中の曲がファイル一覧・お気に入り一覧の
+ * 見えない位置にあれば、その位置まで自動でスクロールする（見えていれば動かさない）。
+ */
+function revealPlayingTrackInLists() {
+  if (!ui.selectedPath || ui.selectedSong == null) return
+  const selPath = normPath(ui.selectedPath)
+  const selSong = Number(ui.selectedSong)
+  // ファイル一覧（左パネル）: 選択中ファイルの項目。検索で絞り込まれて非表示なら何もしない
+  const fileList = $('file-list')
+  if (fileList && fileList.clientHeight > 0) {
+    const item = [...fileList.children].find((li) => {
+      const btn = li.querySelector('.list-item')
+      return btn && normPath(btn.title || '') === selPath
+    })
+    revealItemInList(fileList, item)
+  }
+  // お気に入り一覧: 再生中の曲チップ（お気に入りでない曲なら見つからないので何もしない）
+  const favList = $('favorite-list')
+  if (favList && favList.clientHeight > 0) {
+    const chip = [...favList.querySelectorAll('.fav-song-item')].find(
+      (btn) => normPath(btn.dataset.path || '') === selPath && Number(btn.dataset.song) === selSong,
+    )
+    revealItemInList(favList, chip)
   }
 }
 
@@ -945,6 +1016,7 @@ function renderFavorites() {
     li.append(head, songs)
     list.append(li)
   }
+  updateFavoritePlayingHighlight()
 }
 
 /** お気に入りのソフト名から、その NSF の「すべての曲」へ移動する */
@@ -1032,6 +1104,7 @@ function setSelectedSong(songNo) {
   for (const btn of $('song-list').querySelectorAll('.song-item')) {
     btn.classList.toggle('active', Number(btn.dataset.song) === songNo)
   }
+  updateFavoritePlayingHighlight()
   updatePlayButton()
 }
 
@@ -1041,6 +1114,7 @@ async function selectNsf(path) {
   ui.nsf = null
   ui.selectedSong = null
   renderFiles()
+  updateFavoritePlayingHighlight()
   updatePlayButton()
   $('song-list').innerHTML = ''
   const el = $('nsf-info')
@@ -3459,6 +3533,16 @@ async function setFadeOut(patch) {
 /** 抽出時の音符整理（ディレイ除去・下降スイープ除去・同音再アタック分割・音量上昇の同音分割・微小音符の融合）チェックの表示を ui の状態に合わせる */
 function applyDelayControls() {
   $('remove-delay-check').checked = !!ui.removeDelay
+  const expCheck = $('remove-delay-expansion-check')
+  if (expCheck) {
+    expCheck.checked = !!ui.removeDelayExpansion
+    // マスター（2chディレイを除去）が OFF のときは拡張音源のスイッチも無効にする
+    expCheck.disabled = !ui.removeDelay
+    const expLabel = expCheck.closest('label')
+    if (expLabel) expLabel.classList.toggle('disabled', !ui.removeDelay)
+  }
+  const decayEchoCheck = $('remove-decay-echo-check')
+  if (decayEchoCheck) decayEchoCheck.checked = !!ui.removeDecayEcho
   $('remove-tom-sweeps-check').checked = !!ui.removeTomSweeps
   $('split-reattacks-check').checked = !!ui.splitReattacks
   $('merge-micro-notes-check').checked = !!ui.mergeMicroNotes
@@ -3484,6 +3568,8 @@ async function setNoteEdit(patch) {
     return
   }
   ui.removeDelay = res.settings.removeDelay
+  ui.removeDelayExpansion = res.settings.removeDelayExpansion
+  ui.removeDecayEcho = res.settings.removeDecayEcho
   ui.removeTomSweeps = res.settings.removeTomSweeps
   ui.splitReattacks = res.settings.splitReattacks
   ui.mergeMicroNotes = res.settings.mergeMicroNotes
@@ -3493,6 +3579,12 @@ async function setNoteEdit(patch) {
   const messages = []
   if ('removeDelay' in patch) {
     messages.push(`ディレイ除去を${ui.removeDelay ? '有効' : '無効'}に設定しました。`)
+  }
+  if ('removeDelayExpansion' in patch) {
+    messages.push(`拡張音源のディレイ除去を${ui.removeDelayExpansion ? '有効' : '無効'}に設定しました。`)
+  }
+  if ('removeDecayEcho' in patch) {
+    messages.push(`減衰ディレイの弾き直し除去を${ui.removeDecayEcho ? '有効' : '無効'}に設定しました。`)
   }
   if ('removeTomSweeps' in patch) {
     messages.push(`下降スイープの除去を${ui.removeTomSweeps ? '有効' : '無効'}に設定しました。`)
@@ -3898,6 +3990,13 @@ function renderStatus(data) {
   $('st-delay').textContent = delayText
   $('st-delay').title = delayText
 
+  // 同一チャンネル内の減衰ディレイ除去
+  const decayEchoText = pb.title ? decayEchoSummary(pb.decayEcho) : '—'
+  if ($('st-decay-echo')) {
+    $('st-decay-echo').textContent = decayEchoText
+    $('st-decay-echo').title = decayEchoText
+  }
+
   // 下降スイープ除去（矩形波1・2 のタム等）
   const sweepText = pb.title ? tomSweepSummary(pb.tomSweeps) : '—'
   $('st-sweep').textContent = sweepText
@@ -4006,6 +4105,7 @@ async function syncSelectionToPlayback(pb) {
     ui.lastPlaybackKey = ''
     return
   }
+  const switched = !!ui.lastPlaybackKey && ui.lastPlaybackKey !== key
   if (key === ui.lastPlaybackKey) return
   ui.lastPlaybackKey = key
   // 表示中のファイル形式と違う形式の曲（例: GBS 一覧を開きながら NSF を再生中）は選択を追従させない
@@ -4014,11 +4114,18 @@ async function syncSelectionToPlayback(pb) {
   // 同じファイル内なら曲だけ切り替える（曲リストのハイライトとピアノロールが更新される）
   if (ui.selectedPath && normPath(ui.selectedPath) === normPath(nsf)) {
     if (Number(ui.selectedSong) !== song) setSelectedSong(song)
-    return
+  } else {
+    // 別の NSF に移った: NSF の曲リストを読み込んでから曲を合わせる
+    const ok = await selectNsf(nsf)
+    if (ok) setSelectedSong(song)
+    else return
   }
-  // 別の NSF に移った: NSF の曲リストを読み込んでから曲を合わせる
-  const ok = await selectNsf(nsf)
-  if (ok) setSelectedSong(song)
+  // シャッフル再生で曲が切り替わったときは、再生中の曲までファイル一覧・お気に入り一覧を自動でジャンプする
+  const shuffleActive =
+    !!(ui.autoAdvance && ui.shufflePlay) ||
+    !!(pb && pb.autoAdvance && pb.autoAdvance.shuffle) ||
+    !!(pb && pb.queue && pb.queue.shuffle)
+  if (switched && shuffleActive) revealPlayingTrackInLists()
 }
 
 // ---------------------------------------------------------------------------
@@ -4508,6 +4615,12 @@ async function applyState(data) {
 
   // 音符整理（ディレイ除去・下降スイープ除去・同音再アタック分割・音量上昇の同音分割・微小音符の融合）の同期
   if (typeof settings.removeDelay === 'boolean') ui.removeDelay = settings.removeDelay
+  if (typeof settings.removeDelayExpansion === 'boolean') {
+    ui.removeDelayExpansion = settings.removeDelayExpansion
+  }
+  if (typeof settings.removeDecayEcho === 'boolean') {
+    ui.removeDecayEcho = settings.removeDecayEcho
+  }
   if (typeof settings.removeTomSweeps === 'boolean') ui.removeTomSweeps = settings.removeTomSweeps
   if (typeof settings.splitReattacks === 'boolean') ui.splitReattacks = settings.splitReattacks
   if (typeof settings.riseSplit === 'boolean') ui.riseSplit = settings.riseSplit
@@ -4534,8 +4647,8 @@ async function applyState(data) {
   // 自動曲送り・前へ／次へ・手動再生で再生中の曲が変わったら、選択中の曲とピアノロールを追従させる
   await syncSelectionToPlayback(data.playback)
 
-  // 内蔵ビューアの接続先ポートが変わったら iframe を読み込み直す
-  if (ui.dockOpen && ui.dockFrameUrl && ui.dockFrameUrl !== embeddedOpenPianoUrl()) {
+  // 内蔵ビューア／背面 OpenPiano の接続先（MCP ポート・設定の OpenPiano URL・内蔵 dist の有無）が変わったら読み込み直す
+  if (ui.dockOpen && ui.dockFrameUrl && ui.dockFrameUrl !== desiredPianoDockUrl()) {
     loadPianoDockFrame(true)
   }
 
@@ -4606,29 +4719,94 @@ function resetOpenPianoMainBottom() {
   requestAnimationFrame(() => window.dispatchEvent(new Event('resize')))
 }
 
+/** MCP ブリッジのポート（OpenPiano の ?mcp= に渡す） */
+function openPianoBridgePort() {
+  const ev = ui.embeddedViewer || {}
+  if (Number.isInteger(ev.bridgePort) && ev.bridgePort > 0) return ev.bridgePort
+  if (Number.isInteger(ui.mcpConfig && ui.mcpConfig.port) && ui.mcpConfig.port > 0) return ui.mcpConfig.port
+  return 4177
+}
+
 function embeddedOpenPianoUrl() {
   const ev = ui.embeddedViewer || {}
   const base = ev.path || '/openpiano/'
-  const port =
-    Number.isInteger(ev.bridgePort) && ev.bridgePort > 0
-      ? ev.bridgePort
-      : Number.isInteger(ui.mcpConfig && ui.mcpConfig.port) && ui.mcpConfig.port > 0
-        ? ui.mcpConfig.port
-        : 4177
   // ?mcp=<ブリッジポート> で MCP に接続、?cinema=1 で最初からシネマティックフレーム、
   // ?camera=pov で初期カメラを First person、?cinemaAlign=bottom でシネマティックフレームを下端に寄せる
-  return `${base}?mcp=${port}&cinema=1&camera=pov&cinemaAlign=bottom`
+  return `${base}?mcp=${openPianoBridgePort()}&cinema=1&camera=pov&cinemaAlign=bottom`
+}
+
+/**
+ * 公開サイト／設定の OpenPiano URL（デスクトップ版で内蔵 dist が無いときに背面ウィンドウで開く）。
+ * 配布版（ポータブル・インストーラ）は openpiano の Web ビルドを持たない想定なので、
+ * openpiano.net などの URL に ?mcp=<ブリッジポート> を付けて HTTP で接続する。
+ */
+function externalOpenPianoUrl() {
+  const base = ui.openpianoUrl || PUBLIC_OPENPIANO_URL
+  try {
+    const url = new URL(base)
+    url.searchParams.set('mcp', String(openPianoBridgePort()))
+    return url.href
+  } catch {
+    return PUBLIC_OPENPIANO_URL
+  }
+}
+
+// 2 ウィンドウ方式の main が未対応（古い main のまま GUI だけリロードした等）で失敗したら iframe に戻す
+let nativeBackdropUnavailable = false
+
+/** デスクトップ版の 2 ウィンドウ方式（背面 OpenPiano = 別ウィンドウ）が使えるか */
+function isNativeBackdrop() {
+  if (nativeBackdropUnavailable) return false
+  const desktop = window.nsf2opDesktop
+  return !!(desktop && desktop.isNativeWindow && typeof desktop.openPianoBackdrop === 'function')
+}
+
+/**
+ * 背面に開くべき OpenPiano の URL。
+ * - デスクトップ版: 内蔵 dist があれば内蔵ビューア（絶対 URL）、無ければ設定の OpenPiano URL
+ *   （既定は公開サイト https://openpiano.net/?mcp=<port>）を背面ウィンドウで開く
+ * - ブラウザ版: 内蔵 dist があれば iframe 用の相対 URL、無ければ ''（内蔵ビューア利用不可）
+ */
+function desiredPianoDockUrl() {
+  const ev = ui.embeddedViewer || {}
+  if (isNativeBackdrop()) {
+    return ev.available === false
+      ? externalOpenPianoUrl()
+      : new URL(embeddedOpenPianoUrl(), location.origin).href
+  }
+  return ev.available === false ? '' : embeddedOpenPianoUrl()
 }
 
 function loadPianoDockFrame(force = false) {
-  const frame = $('openpiano-frame')
-  if (!frame) return
-  if ((ui.embeddedViewer || {}).available === false) {
+  const url = desiredPianoDockUrl()
+  if (!url) {
     ui.dockFrameUrl = ''
     updatePianoDockStatus(null)
     return
   }
-  const url = embeddedOpenPianoUrl()
+  if (isNativeBackdrop()) {
+    // デスクトップ版: iframe ではなく背面の別ウィンドウで OpenPiano を開く（同じ URL なら再読込しない）
+    if (!force && ui.dockFrameUrl === url) return
+    ui.dockFrameUrl = url
+    window.nsf2opDesktop
+      .openPianoBackdrop(url)
+      .then((res) => {
+        if (res && res.ok === false) throw new Error('native backdrop unavailable')
+      })
+      .catch(() => {
+        // main が 2 ウィンドウ方式に未対応のときは従来の iframe 表示にフォールバックする
+        if (!ui.dockOpen || !isNativeBackdrop()) return
+        nativeBackdropUnavailable = true
+        ui.dockFrameUrl = ''
+        const dock = $('openpiano-dock')
+        if (dock) dock.classList.remove('hidden')
+        loadPianoDockFrame(false)
+      })
+    updatePianoDockStatus(null)
+    return
+  }
+  const frame = $('openpiano-frame')
+  if (!frame) return
   if (!force && ui.dockFrameUrl === url && frame.getAttribute('src')) return
   ui.dockFrameUrl = url
   if (force && frame.getAttribute('src') === url) {
@@ -4653,7 +4831,7 @@ function syncPianoDockToggleButton() {
   toggle.textContent = ui.dockOpen ? '🎬 OpenPiano を隠す' : '🎬 OpenPiano を開く'
   toggle.title = ui.dockOpen
     ? 'OpenPiano の背面レイヤーを隠す（メイン画面を全画面に戻す）'
-    : '画面下のレイヤーに OpenPiano をシネマティック表示で開く'
+    : '画面下のレイヤーに OpenPiano を開く'
 }
 
 function savePianoDockOpen(open) {
@@ -4667,8 +4845,10 @@ function savePianoDockOpen(open) {
 function openPianoDock() {
   const dock = $('openpiano-dock')
   if (!dock) return
-  dock.classList.remove('hidden')
+  // デスクトップ版は iframe を使わず、背面の別ウィンドウに OpenPiano を開く
+  if (!isNativeBackdrop()) dock.classList.remove('hidden')
   document.body.classList.add('openpiano-open')
+  document.documentElement.classList.add('openpiano-open')
   ui.dockOpen = true
   savePianoDockOpen(true)
   syncOpenPianoTopbarHeight()
@@ -4677,19 +4857,32 @@ function openPianoDock() {
   syncPianoDockToggleButton()
   loadPianoDockFrame(false)
   updatePianoDockStatus(null)
+  syncWindowShape(true)
   // メイン画面の高さが変わったので、横型ピアノロールなどの寸法を再計算させる
-  requestAnimationFrame(() => window.dispatchEvent(new Event('resize')))
+  requestAnimationFrame(() => {
+    window.dispatchEvent(new Event('resize'))
+    syncWindowShape(true)
+  })
 }
 
 function closePianoDock() {
   const dock = $('openpiano-dock')
   if (!dock) return
+  if (isNativeBackdrop()) {
+    // 背面の OpenPiano ウィンドウを閉じる。
+    // 次に開くときは同じウィンドウを作り直すので、読み込み済み URL の記録もクリアする
+    window.nsf2opDesktop.closePianoBackdrop().catch(() => {})
+    ui.dockFrameUrl = ''
+  }
   dock.classList.add('hidden')
   document.body.classList.remove('openpiano-open')
+  document.documentElement.classList.remove('openpiano-open')
   ui.dockOpen = false
   savePianoDockOpen(false)
   syncPianoDockToggleButton()
   updatePianoDockStatus(null)
+  // 形状を解除して通常のウィンドウに戻す
+  syncWindowShape(true)
   requestAnimationFrame(() => window.dispatchEvent(new Event('resize')))
 }
 
@@ -4703,7 +4896,7 @@ function updatePianoDockStatus(data) {
   const el = $('openpiano-dock-status')
   if (!el) return
   const ev = ui.embeddedViewer || {}
-  if (ev.available === false) {
+  if (ev.available === false && !isNativeBackdrop()) {
     el.className = 'openpiano-dock-status bad'
     el.textContent = '内蔵ビューア利用不可'
     el.title =
@@ -4749,7 +4942,16 @@ function bindPianoDock() {
   const toggle = $('openpiano-toggle')
   if (toggle) toggle.addEventListener('click', togglePianoDock)
   const reloadBtn = $('openpiano-dock-reload')
-  if (reloadBtn) reloadBtn.addEventListener('click', () => loadPianoDockFrame(true))
+  if (reloadBtn) {
+    reloadBtn.addEventListener('click', () => {
+      // デスクトップ版は背面の OpenPiano ウィンドウを再読み込みする
+      if (isNativeBackdrop()) {
+        window.nsf2opDesktop.reloadPianoBackdrop().catch(() => {})
+        return
+      }
+      loadPianoDockFrame(true)
+    })
+  }
 
   const frame = $('openpiano-frame')
   if (frame) {
@@ -4770,6 +4972,8 @@ function bindPianoDock() {
     if (ui.dockOpen && !document.body.classList.contains('openpiano-resizing')) {
       setOpenPianoMainBottom(loadOpenPianoMainBottom() ?? window.innerHeight * 0.5)
     }
+    // デスクトップ版: ウィンドウサイズが変わったら透過部分の形状も合わせ直す
+    syncWindowShape(true)
   })
 
   // メイン画面と OpenPiano の境界ドラッグ（下へドラッグでメイン画面が大きくなる）
@@ -4795,6 +4999,8 @@ function bindPianoDock() {
     boundary.addEventListener('pointermove', (e) => {
       if (!dragging) return
       setOpenPianoMainBottom(startBottom + (e.clientY - startY))
+      // デスクトップ版: 境界の移動に合わせて透過部分の形状を更新する
+      syncWindowShape(true)
       // 横型ピアノロールなどの寸法を再計算させる（既存 resize ハンドラはデバウンス済み）
       requestAnimationFrame(() => window.dispatchEvent(new Event('resize')))
     })
@@ -4809,6 +5015,7 @@ function bindPianoDock() {
         // 取得していない場合は無視
       }
       setOpenPianoMainBottom(ui.mainPaneBottom, { save: true })
+      syncWindowShape(true)
       requestAnimationFrame(() => window.dispatchEvent(new Event('resize')))
     }
     boundary.addEventListener('pointerup', finish)
@@ -4819,6 +5026,136 @@ function bindPianoDock() {
 
   syncOpenPianoTopbarHeight()
   syncPianoDockToggleButton()
+  syncWindowShape(true)
+}
+
+// ---------------------------------------------------------------------------
+// デスクトップ版（案2: 透明 GUI ウィンドウ + 背面 OpenPiano ウィンドウ）のウィンドウ形状
+//   GUI が見えている領域（トップバー・4列パネル・境界ハンドル・ダイアログ・ヘルプ）だけを
+//   OS のウィンドウ形状（setShape）に残し、それ以外の透過部分は描画もクリックも
+//   背面の OpenPiano へ通す。OpenPiano を閉じているときは形状を解除する。
+// ---------------------------------------------------------------------------
+let lastWindowShapeJson = ''
+
+/** 形状に残す矩形リスト（null = 形状解除） */
+function windowShapeRects() {
+  if (!ui.dockOpen) return null
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  // モーダル（dialog）が開いているときは backdrop を画面全体に描くので全画面形状にする
+  if (document.querySelector('dialog[open]')) return [{ x: 0, y: 0, width: vw, height: vh }]
+  const rects = []
+  const pushRect = (left, top, right, bottom) => {
+    const x = Math.max(0, Math.floor(left))
+    const y = Math.max(0, Math.floor(top))
+    const r = Math.min(vw, Math.ceil(right))
+    const b = Math.min(vh, Math.ceil(bottom))
+    if (r - x < 1 || b - y < 1) return
+    rects.push({ x, y, width: r - x, height: b - y })
+  }
+  const push = (el) => {
+    if (!el) return
+    const r = el.getBoundingClientRect()
+    if (r.width < 1 || r.height < 1) return
+    pushRect(r.left, r.top, r.right, r.bottom)
+  }
+  push(document.querySelector('.topbar'))
+  push(document.querySelector('.layout'))
+  push($('openpiano-boundary'))
+  // ウィンドウ端のリサイズゾーン（幅 5px）を形状に含める。透過部分の端でも掴めるように 6px の帯を残す
+  if (!document.body.classList.contains('window-maximized')) {
+    pushRect(0, 0, vw, 6)
+    pushRect(0, vh - 6, vw, vh)
+    pushRect(0, 0, 6, vh)
+    pushRect(vw - 6, 0, vw, vh)
+  }
+  // ? ボタンのヘルプ（fixed のツールチップ）が出ているときはそれも残す
+  const tip = $('help-tooltip')
+  if (tip && tip.classList.contains('visible')) push(tip)
+  return rects.length ? rects : null
+}
+
+/** ウィンドウ形状を計算し、変わったときだけ main に送る（null = 形状解除） */
+function syncWindowShape(force = false) {
+  const desktop = window.nsf2opDesktop
+  if (!isNativeBackdrop() || typeof desktop.setWindowShape !== 'function') return
+  const rects = windowShapeRects()
+  const json = JSON.stringify(rects)
+  if (!force && json === lastWindowShapeJson) return
+  lastWindowShapeJson = json
+  desktop.setWindowShape(rects)
+}
+
+/** 端ドラッグによる自前リサイズ（透過ウィンドウでは OS のリサイズ枠が効かないため） */
+function bindWindowResizeZones() {
+  const desktop = window.nsf2opDesktop
+  if (!desktop || typeof desktop.resizeWindowStart !== 'function') return
+  for (const zone of document.querySelectorAll('.resize-zone')) {
+    zone.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return
+      const dir = zone.dataset.dir
+      if (!dir) return
+      e.preventDefault()
+      desktop.resizeWindowStart(dir, e.screenX, e.screenY)
+      document.body.classList.add('window-resizing', `resize-${dir}`)
+      try {
+        zone.setPointerCapture(e.pointerId)
+      } catch {
+        // 合成イベントなどで取れなくてもよい
+      }
+      const onMove = (ev) => desktop.resizeWindowMove(ev.screenX, ev.screenY)
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove)
+        window.removeEventListener('pointerup', onUp)
+        window.removeEventListener('pointercancel', onUp)
+        document.body.classList.remove('window-resizing', `resize-${dir}`)
+        desktop.resizeWindowEnd()
+        syncWindowShape(true)
+      }
+      window.addEventListener('pointermove', onMove)
+      window.addEventListener('pointerup', onUp)
+      window.addEventListener('pointercancel', onUp)
+    })
+  }
+}
+
+/** デスクトップ版（フレームレスウィンドウ）の操作ボタンと形状の更新を結びつける */
+function bindNativeWindow() {
+  const desktop = window.nsf2opDesktop
+  if (!desktop || !desktop.isNativeWindow) return
+  document.body.classList.add('desktop-app')
+
+  // トップバー右端の最小化・最大化・閉じる
+  const bindControl = (id, action) => {
+    const el = $(id)
+    if (el) el.addEventListener('click', () => desktop.windowControl(action))
+  }
+  bindControl('window-minimize', 'minimize')
+  bindControl('window-maximize', 'toggle-maximize')
+  bindControl('window-close', 'close')
+  const maximizeBtn = $('window-maximize')
+  if (maximizeBtn && typeof desktop.onWindowMaximized === 'function') {
+    desktop.onWindowMaximized((maximized) => {
+      maximizeBtn.title = maximized ? '元に戻す' : '最大化'
+      maximizeBtn.setAttribute('aria-label', maximizeBtn.title)
+      maximizeBtn.classList.toggle('maximized', maximized)
+      document.body.classList.toggle('window-maximized', maximized)
+      requestAnimationFrame(() => syncWindowShape(true))
+    })
+  }
+  bindWindowResizeZones()
+
+  // ダイアログの開閉で形状を即時更新（backdrop を含む全画面形状にする）
+  for (const dialog of document.querySelectorAll('dialog')) {
+    if (typeof MutationObserver === 'function') {
+      new MutationObserver(() => syncWindowShape(true)).observe(dialog, {
+        attributes: true,
+        attributeFilter: ['open'],
+      })
+    }
+  }
+  // 安全ネット: レイアウトやヘルプ表示の変化を 150ms ごとに拾って形状を揃える
+  setInterval(() => syncWindowShape(false), 150)
 }
 
 /** 前回開いていたら開いた状態で復元する（サーバー状態を受け取った後に呼ぶ） */
@@ -5080,6 +5417,18 @@ function bindEvents() {
   $('remove-delay-check').addEventListener('change', (e) => {
     setNoteEdit({ removeDelay: e.target.checked })
   })
+  const expDelayCheck = $('remove-delay-expansion-check')
+  if (expDelayCheck) {
+    expDelayCheck.addEventListener('change', (e) => {
+      setNoteEdit({ removeDelayExpansion: e.target.checked })
+    })
+  }
+  const decayEchoCheck = $('remove-decay-echo-check')
+  if (decayEchoCheck) {
+    decayEchoCheck.addEventListener('change', (e) => {
+      setNoteEdit({ removeDecayEcho: e.target.checked })
+    })
+  }
   $('remove-tom-sweeps-check').addEventListener('change', (e) => {
     setNoteEdit({ removeTomSweeps: e.target.checked })
   })
@@ -5309,6 +5658,9 @@ function bindEvents() {
 
   // OpenPiano 内蔵ビューア（下部シネマティック表示）
   bindPianoDock()
+
+  // デスクトップ版（フレームレスウィンドウ）の操作ボタン・形状更新
+  bindNativeWindow()
 }
 
 async function init() {

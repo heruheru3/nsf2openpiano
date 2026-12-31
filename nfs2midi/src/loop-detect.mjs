@@ -147,6 +147,8 @@ export function detectNsfLoop(file, options = {}) {
       song,
       seconds,
       removeDelay: options.removeDelay,
+      removeDelayExpansion: options.removeDelayExpansion,
+      removeDecayEcho: options.removeDecayEcho,
       removeTomSweeps: options.removeTomSweeps,
       mergeMicroNotes: options.mergeMicroNotes,
       splitReattacks: options.splitReattacks,

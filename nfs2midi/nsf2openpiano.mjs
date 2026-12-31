@@ -46,6 +46,8 @@ const BOOLEAN_KEYS = [
   'pedal',
   'no-pedal',
   'no-remove-delay',
+  'no-remove-delay-expansion',
+  'no-remove-decay-echo',
   'no-remove-tom-sweeps',
   'no-merge-micro-notes',
   'no-split-reattacks',
@@ -135,8 +137,12 @@ const timingHumanizeMs =
   opts['timing-humanize'] != null
     ? clampTimingHumanizeMs(opts['timing-humanize'])
     : DEFAULT_TIMING_HUMANIZE_MS
-// 矩形波2chのディレイ（同じ旋律を遅らせて重ねるエコー）音符を除去するか。既定は除去する
+// 2chのディレイ（同じ旋律を遅らせて重ねるエコー）音符を除去するか。既定は除去する
 const removeDelay = !opts['no-remove-delay']
+// 拡張音源が関わる2chディレイ（拡張同士・拡張とPSGの間）も除去するか。既定は除去する
+const removeDelayExpansion = !opts['no-remove-delay-expansion']
+// 同一チャンネル内の減衰ディレイ（同じ音をより小さい音量で弾き直す音符）を除去するか。既定は除去する
+const removeDecayEcho = !opts['no-remove-decay-echo']
 // 矩形波1・2・三角波の下降スイープ（タム・バスドラ等のドラム／効果音）を除去するか。既定は除去する
 const removeTomSweeps = !opts['no-remove-tom-sweeps']
 // 微小な同音ノート（前後どちらか 5 フレーム以下の levelJump 同音継続）を 1 音に融合するか。既定は融合する
@@ -197,6 +203,8 @@ if (loopMode) {
       song,
       probeLengths,
       removeDelay,
+      removeDelayExpansion,
+      removeDecayEcho,
       removeTomSweeps,
       mergeMicroNotes,
       splitReattacks,
@@ -216,6 +224,8 @@ if (loopMode) {
       song: probe.song,
       seconds: endSeconds,
       removeDelay,
+      removeDelayExpansion,
+      removeDecayEcho,
       removeTomSweeps,
       mergeMicroNotes,
       splitReattacks,
@@ -264,6 +274,8 @@ if (loopMode) {
       song,
       seconds,
       removeDelay,
+      removeDelayExpansion,
+      removeDecayEcho,
       removeTomSweeps,
       mergeMicroNotes,
       splitReattacks,
@@ -289,6 +301,8 @@ if (loopMode) {
       song,
       seconds,
       removeDelay,
+      removeDelayExpansion,
+      removeDecayEcho,
       removeTomSweeps,
       mergeMicroNotes,
       splitReattacks,
@@ -391,9 +405,9 @@ if (extracted.microMerge) {
 if (extracted.delay) {
   const dl = extracted.delay
   if (!dl.enabled) {
-    console.log('ディレイ除去: 無効（矩形波2chの遅延重複もそのまま演奏）')
+    console.log('ディレイ除去: 無効（2chの遅延重複もそのまま演奏）')
   } else if (!dl.removedNotes) {
-    console.log('ディレイ除去: 有効（ディレイ音符なし）')
+    console.log(`ディレイ除去: 有効${removeDelayExpansion ? '' : '（拡張音源は対象外）'}（ディレイ音符なし）`)
   } else {
     const labelOf = (id) => stats.perChannel[id]?.label ?? id
     const groups = new Map()
@@ -412,7 +426,29 @@ if (extracted.delay) {
         `${labelOf(g.source)} → ${labelOf(g.target)}（遅延 ${g.delayFrames}f = ${g.delaySeconds != null ? `${g.delaySeconds.toFixed(3)}s` : '?'}、${g.notes} 音・${g.segments} 区間）`,
     )
     console.log(
-      `ディレイ除去: 有効 — ${parts.join(' / ')} の遅延音符を除去（検出 ${dl.detectedNotes} 音 → ${dl.detectedNotes - dl.removedNotes} 音）`,
+      `ディレイ除去: 有効${removeDelayExpansion ? '' : '（拡張音源は対象外）'} — ${parts.join(' / ')} の遅延音符を除去（検出 ${dl.detectedNotes} 音 → ${dl.detectedNotes - dl.removedNotes} 音）`,
+    )
+  }
+}
+if (extracted.decayEcho) {
+  const de = extracted.decayEcho
+  if (!de.enabled) {
+    console.log('減衰ディレイ除去: 無効（同一チャンネル内の弱い弾き直しもそのまま演奏）')
+  } else if (!de.removedNotes) {
+    console.log('減衰ディレイ除去: 有効（対象なし）')
+  } else {
+    const labelOf = (id) => stats.perChannel[id]?.label ?? id
+    const groups = new Map()
+    for (const e of de.entries) {
+      const key = `${e.ch}:${e.delayFrames}`
+      groups.set(key, (groups.get(key) ?? 0) + 1)
+    }
+    const parts = [...groups.entries()].map(([k, n]) => {
+      const i = k.lastIndexOf(':')
+      return `${labelOf(k.slice(0, i))}（遅延 ${k.slice(i + 1)}f、${n} 音）`
+    })
+    console.log(
+      `減衰ディレイ除去: 有効 — 同一チャンネル内の弱い弾き直し ${de.removedNotes} 音を除去（${de.mergedNotes} 音は元の音符へ連結。${parts.join(' / ')}）`,
     )
   }
 }
@@ -448,6 +484,7 @@ if (opts.json) {
         keyTranspose,
         timingHumanizeMs,
         delay: extracted.delay,
+        decayEcho: extracted.decayEcho,
         tuning: extracted.tuning,
         stats,
         notes: extracted.notes,
@@ -642,7 +679,9 @@ function printHelp() {
   --pedal-style S  サスティンペダルのスタイル dry/classical/romantic/wet（既定: classical）
   --timing-humanize MS  アタック揺らぎ（ヒューマナイズ、ms 0〜100。既定: 10。ベース以外の音符の開始時刻を後ろに 0〜+MS 揺らす。0 で無効）
   --key N          キーの上下（半音、-12〜12 の整数。既定: 0 = 原調。送信音符の音高を一律シフト）
-  --no-remove-delay  矩形波2chのディレイ（同じ旋律を遅らせて重ねるエコー）音符を除去しない（既定: 除去する）
+  --no-remove-delay  2chのディレイ（同じ旋律を遅らせて重ねるエコー）音符を除去しない（既定: 除去する）
+  --no-remove-delay-expansion  拡張音源が関わる2chディレイ（拡張同士・拡張とPSGの間）の除去を行わない（矩形波系のペアだけ除去する。既定: 除去する）
+  --no-remove-decay-echo  同一チャンネル内の減衰ディレイ（少し後に同じ音をより小さい音量で弾き直す音符。例: DQ4 曲4）を除去しない（既定: 除去する）
   --no-remove-tom-sweeps  矩形波1・2・三角波の下降スイープ（タム・バスドラ等のドラム／効果音。1〜2 フレーム刻みで下降する短い連続音）を音符から除去しない（既定: 除去する）
   --no-merge-micro-notes  微小な同音ノート（前後どちらか 5 フレーム以下で、再トリガー書き込みなしの音量再立ち上げにより分割された同音継続）を 1 音に融合しない（既定: 融合する）
   --no-split-reattacks    同音の再アタック（再トリガー書き込み・周波数下位レジスタの書き直し・単発の音量ジャンプ。例: ゼルダの同音連打）で音符を分割しない（既定: 分割する）

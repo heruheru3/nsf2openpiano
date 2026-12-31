@@ -284,6 +284,8 @@ export function detectGbsLoop(file, options = {}) {
     : 0
   const extractOptions = {
     removeDelay: options.removeDelay,
+    removeDelayExpansion: options.removeDelayExpansion,
+    removeDecayEcho: options.removeDecayEcho,
     removeTomSweeps: options.removeTomSweeps,
     mergeMicroNotes: options.mergeMicroNotes,
     splitReattacks: options.splitReattacks,

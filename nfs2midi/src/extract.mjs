@@ -826,6 +826,11 @@ export const DELAY_DEFAULTS = {
    */
   durationTolerance: 3,
   /**
+   * 遅延側の音符が元より短くなる許容差（フレーム）。
+   * 拡張音源（N163 など）では遅延側がゲートで短く切られることがある（例: Mappy Kids は 12f → 8f）
+   */
+  durationShorterTolerance: 6,
+  /**
    * 遅延（アタックの開始フレーム）の揺らぎの許容差（フレーム）。
    * 同じ旋律でも先頭や一部の音で 1〜2 フレーム遅延がずれる曲がある
    */
@@ -840,12 +845,40 @@ export const DELAY_DEFAULTS = {
   minDistinctPitches: 2,
 }
 
-/** ディレイの対象にする矩形波チャンネルのペア（[元, ディレイ側の候補]） */
+/** ディレイの対象にする矩形波チャンネルのペア（[元, ディレイ側の候補]）。拡張音源を対象にしないときの既定 */
 export const DELAY_PAIRS = [
   ['pulse1', 'pulse2'],
   ['vrc6_pulse1', 'vrc6_pulse2'],
   ['mmc5_pulse1', 'mmc5_pulse2'],
 ]
+
+/** ディレイの対象外にするチャンネル（低音・波形系。エコーで重ねる旋律には使わない） */
+const DELAY_EXCLUDED_CHANNELS = new Set(['triangle', 'wave'])
+
+/**
+ * 拡張音源も含めたディレイ対象ペア（トーン系チャンネルの全組み合わせ）を作る。
+ *   - 内蔵 APU: pulse1 / pulse2
+ *   - VRC6: vrc6_pulse1 / vrc6_pulse2 / vrc6_saw
+ *   - MMC5: mmc5_pulse1 / mmc5_pulse2
+ *   - FDS: fds
+ *   - N163: n163_1 〜 n163_8
+ * 三角波（ベース）と GBS の wave は対象外。拡張音源と PSG の間（拡張がメイン・PSG がディレイ等）も
+ * 同じペアとして調べる。
+ * @param {Array<{id: string}>} [channels]
+ * @returns {string[][]}
+ */
+export function delayPairsForChannels(channels = CHANNELS) {
+  const ids = []
+  for (const ch of channels || []) {
+    if (!ch || !ch.id || DELAY_EXCLUDED_CHANNELS.has(ch.id)) continue
+    if (!ids.includes(ch.id)) ids.push(ch.id)
+  }
+  const pairs = []
+  for (let i = 0; i < ids.length; i++) {
+    for (let j = i + 1; j < ids.length; j++) pairs.push([ids[i], ids[j]])
+  }
+  return pairs
+}
 
 /**
  * 音符列からディレイ音符を検出する（音符は変更しない）。
@@ -855,18 +888,21 @@ export const DELAY_PAIRS = [
  * 1 対 1 に連続して対応しているかで判定する。
  *   - 同じチャンネルの音符列のうち、遅れている側の連続する音符 dst[i..] が、元の側の連続する音符
  *     src[j..] に同じ順序で 1 対 1 に対応すること（和声の偶然の一致や、同じ音程の反復を拾わない）
- *   - 長さの差は durationTolerance まで許す（遅延側はエンベロープ減衰で少し短く検出される）
+ *   - 長さの差は durationTolerance（遅延側が長い場合）/ durationShorterTolerance（遅延側が短い場合）まで許す
  *   - 遅延の揺らぎは ±delayJitterFrames まで許す（同じ旋律でも一部の音で遅延がずれる曲がある）
  *   - 同じ開始フレーム・同じ音程の音符（同時ユニゾン）はディレイ側とみなさない
  *   - 個々の音符は重ならなくてもよい（音価が遅延より短いと、元の音符が終わってから遅れた音符が始まる）。
  *     ただし、ラン全体で 1 音以上は重なって鳴っていること（完全な交互奏法・アルペジオを除外する）
  *   - 同じ音程の対応が minRun 音以上連続し、minDistinctPitches 種類以上の音程を含むランだけをディレイとみなす
  *   - 曲の一部だけディレイで、残りが別の旋律（対旋律）の曲では、対応が切れた区間は除去されない
+ *   - 1 つのペアに遅延の異なる区間が複数あっても、それぞれの区間を別々のランとして検出する
+ *   - 同じペアの逆方向や別ペアの候補と衝突する（元の音符を消してしまう）場合は、
+ *     元の側が遅延側より大きい音量（velAdvantage）・先に鳴り始めたチャンネル・短い遅延・長いランの順で優先する
  *
  * @param {Array} notes 抽出済みの音符
  * @param {{ playHz?: number, maxDelayFrames?: number, minRun?: number, durationTolerance?: number,
- *           delayJitterFrames?: number, minOverlapFrames?: number, minDistinctPitches?: number,
- *           pairs?: string[][] }} [options]
+ *           durationShorterTolerance?: number, delayJitterFrames?: number, minOverlapFrames?: number,
+ *           minDistinctPitches?: number, pairs?: string[][] }} [options]
  * @returns {{ removed: Set<object>, segments: Array<object> }}
  */
 export function detectDelayNotes(notes, options = {}) {
@@ -874,6 +910,10 @@ export function detectDelayNotes(notes, options = {}) {
   const maxDelayFrames = options.maxDelayFrames ?? DELAY_DEFAULTS.maxDelayFrames
   const minRun = options.minRun ?? DELAY_DEFAULTS.minRun
   const durationTolerance = options.durationTolerance ?? DELAY_DEFAULTS.durationTolerance
+  const durationShorterTolerance = Math.max(
+    durationTolerance,
+    options.durationShorterTolerance ?? DELAY_DEFAULTS.durationShorterTolerance,
+  )
   const delayJitterFrames = Math.max(
     0,
     options.delayJitterFrames ?? DELAY_DEFAULTS.delayJitterFrames,
@@ -881,13 +921,23 @@ export function detectDelayNotes(notes, options = {}) {
   const minOverlapFrames = options.minOverlapFrames ?? DELAY_DEFAULTS.minOverlapFrames
   const minDistinctPitches = options.minDistinctPitches ?? DELAY_DEFAULTS.minDistinctPitches
 
-  const removed = new Set()
-  const segments = []
-  // 同じ矩形波ファミリーの中でのみ、両方向（pulse1→pulse2 と pulse2→pulse1）を調べる
+  // 音符の添字（候補の重複・衝突判定に使う）と、チャンネルごとの最初の音符のフレーム
+  // （先に鳴り始めたチャンネルを元の旋律側とみなす手がかり）
+  const noteIndex = new Map()
+  for (let i = 0; i < notes.length; i++) noteIndex.set(notes[i], i)
+  const firstFrameByCh = new Map()
+  for (const n of notes) {
+    const cur = firstFrameByCh.get(n.ch)
+    if (cur == null || n.startFrame < cur) firstFrameByCh.set(n.ch, n.startFrame)
+  }
+
   const pairList = []
   for (const [a, b] of options.pairs ?? DELAY_PAIRS) {
     pairList.push([a, b], [b, a])
   }
+
+  /** @type {Array<object>} */
+  const candidates = []
 
   for (const [srcId, dstId] of pairList) {
     const src = notes.filter((n) => n.ch === srcId)
@@ -896,28 +946,27 @@ export function detectDelayNotes(notes, options = {}) {
 
     // 同じ開始フレームに同じ音程の音符がある場合（同時ユニゾン）は、遅れて重ねるディレイではなく
     // 2ch が同時に同じ音を鳴らしているだけなので、ディレイ側の音符（dst）とはみなさない。
-    // これが無いと、同じ音程の反復（例: C5 と C#5 を 4 フレームずつ繰り返す曲）で
-    // 「n 音後の同じ音」が遅延と誤判定され、両方向のランで両チャンネルとも消えてしまう。
     const srcAtFrame = new Map()
     for (const a of src) {
       let set = srcAtFrame.get(a.startFrame)
       if (!set) srcAtFrame.set(a.startFrame, (set = new Set()))
       set.add(a.midi)
     }
+    // src を (開始フレーム, 音程) で引ける索引（遅延 d ごとに作り直さない）
+    const srcByKey = new Map()
+    for (let j = 0; j < src.length; j++) {
+      const a = src[j]
+      const key = `${a.startFrame}:${a.midi}`
+      let arr = srcByKey.get(key)
+      if (!arr) srcByKey.set(key, (arr = []))
+      arr.push(j)
+    }
 
-    let best = null
+    /** 同じ dst ラン（と対応する src の開始位置）の候補は、代表遅延 d が実際の遅延に最も近いものだけ残す */
+    const bestRuns = new Map()
     for (let d = 1; d <= maxDelayFrames; d++) {
-      // src を (開始フレーム + d, 音程) で引ける索引にする（値は src の添字）
-      const index = new Map()
-      for (let j = 0; j < src.length; j++) {
-        const a = src[j]
-        const key = `${a.startFrame + d}:${a.midi}`
-        let arr = index.get(key)
-        if (!arr) index.set(key, (arr = []))
-        arr.push(j)
-      }
       // dst の各音符 i について、対応する src の音符の添字 j を探す。
-      // 遅延は ±delayJitterFrames 揺れることがあるので、b.startFrame + jj（jj = d - 実際の遅延）も見る
+      // 遅延は ±delayJitterFrames 揺れることがあるので、b.startFrame - d + jj の位置も見る
       /** 対応する src の添字。対応なしは -1 */
       const matchJ = new Array(dst.length).fill(-1)
       /** 対応したときの実際の遅延（フレーム） */
@@ -929,18 +978,15 @@ export function detectDelayNotes(notes, options = {}) {
         let bestJ = -1
         let bestDiff = Infinity
         for (let jj = -delayJitterFrames; jj <= delayJitterFrames; jj++) {
-          const arr = index.get(`${b.startFrame + jj}:${b.midi}`)
+          const arr = srcByKey.get(`${b.startFrame - d + jj}:${b.midi}`)
           if (!arr) continue
           for (const j of arr) {
             const a = src[j]
             const actualDelay = b.startFrame - a.startFrame
             if (actualDelay < 1 || actualDelay > maxDelayFrames) continue
-            if (
-              Math.abs(a.endFrame - a.startFrame - (b.endFrame - b.startFrame)) >
-              durationTolerance
-            ) {
-              continue
-            }
+            const diffDur =
+              b.endFrame - b.startFrame - (a.endFrame - a.startFrame)
+            if (diffDur > durationTolerance || -diffDur > durationShorterTolerance) continue
             // 同じ音符に複数候補があるときは、代表遅延 d に最も近いものを選ぶ
             const diff = Math.abs(actualDelay - d)
             if (diff < bestDiff) {
@@ -956,9 +1002,6 @@ export function detectDelayNotes(notes, options = {}) {
       // 条件を満たすランだけで評価する。添字のずれ（j - i）はランの中で一定
       // （曲の途中に別の旋律が挟まって 2ch の音符数がずれても、その後のディレイ区間はランごとに拾える）。
       // ずれが一定でない対応（和声の偶然の一致や、同じ音程の反復）はランにならない
-      const runs = []
-      let validCount = 0
-      let score = 0
       let i = 0
       while (i < dst.length) {
         if (matchJ[i] < 0) {
@@ -967,48 +1010,44 @@ export function detectDelayNotes(notes, options = {}) {
         }
         let j = i + 1
         while (j < dst.length && matchJ[j] >= 0 && matchJ[j] === matchJ[i] + (j - i)) j++
-        if (j - i >= minRun) {
-          const run = dst.slice(i, j)
-          const distinct = new Set(run.map((n) => n.midi)).size
-          // ラン全体で 1 音以上、元の音符と重なって鳴っていること（完全な交互奏法を除外する）
+        const len = j - i
+        if (len >= minRun) {
+          const distinct = new Set()
           let hasOverlap = false
+          let deviation = 0
+          const delays = []
           for (let k = i; k < j; k++) {
             const a = src[matchJ[k]]
             const b = dst[k]
+            distinct.add(b.midi)
+            delays.push(matchDelay[k])
+            deviation += Math.abs(matchDelay[k] - d)
             if (Math.min(a.endFrame, b.endFrame) - b.startFrame >= minOverlapFrames) {
               hasOverlap = true
-              break
             }
           }
-          if (distinct >= minDistinctPitches && hasOverlap) {
-            const delays = []
-            for (let k = i; k < j; k++) {
-              delays.push(matchDelay[k])
-              score += Math.abs(matchDelay[k] - d)
+          if (distinct.size >= minDistinctPitches && hasOverlap) {
+            // 同じ dst 音符列・同じ対応位置の候補は 1 つに絞る
+            const key = `${matchJ[i]}:${noteIndex.get(dst[i])}:${noteIndex.get(dst[j - 1])}`
+            const prev = bestRuns.get(key)
+            if (!prev || deviation < prev.deviation || (deviation === prev.deviation && d < prev.d)) {
+              bestRuns.set(key, { srcStart: matchJ[i], dstI: i, dstJ: j, d, delays, deviation })
             }
-            runs.push({ run, delays })
-            validCount += run.length
           }
         }
         i = j
       }
-      // 有効なランの音符数が最大の遅延を採用。同数なら代表遅延 d と実際の遅延のずれが小さい方、
-      // それも同じなら小さい d を優先する
-      if (
-        validCount > 0 &&
-        (!best || validCount > best.validCount || (validCount === best.validCount && score < best.score))
-      ) {
-        best = { d, runs, validCount, score }
-      }
     }
-    if (!best) continue
 
-    for (const { run, delays } of best.runs) {
+    for (const r of bestRuns.values()) {
+      const run = dst.slice(r.dstI, r.dstJ)
+      const srcRun = []
+      for (let k = 0; k < run.length; k++) srcRun.push(src[r.srcStart + k])
       // セグメントの遅延は、ランの音符で最も多かった実際の遅延（同数なら先に現れた方）
       const counts = new Map()
-      let delayFrames = best.d
+      let delayFrames = r.d
       let maxCount = 0
-      for (const v of delays) {
+      for (const v of r.delays) {
         const c = (counts.get(v) ?? 0) + 1
         counts.set(v, c)
         if (c > maxCount) {
@@ -1016,24 +1055,68 @@ export function detectDelayNotes(notes, options = {}) {
           delayFrames = v
         }
       }
-      const fromFrame = run[0].startFrame
-      const toFrame = run[run.length - 1].endFrame
-      segments.push({
-        source: srcId,
-        target: dstId,
+      const meanVel = (arr) => arr.reduce((s, n) => s + (Number(n.velocity) || 0), 0) / arr.length
+      candidates.push({
+        srcId,
+        dstId,
+        run,
+        srcRun,
         delayFrames,
-        delaySeconds: playHz ? Math.round((delayFrames / playHz) * 10000) / 10000 : null,
-        fromFrame,
-        toFrame,
-        fromSeconds: playHz ? Math.round((fromFrame / playHz) * 1000) / 1000 : null,
-        toSeconds: playHz ? Math.round((toFrame / playHz) * 1000) / 1000 : null,
+        fromFrame: run[0].startFrame,
+        toFrame: run[run.length - 1].endFrame,
         notes: run.length,
         distinctPitches: new Set(run.map((n) => n.midi)).size,
+        velAdvantage: meanVel(srcRun) - meanVel(run),
+        srcFirst: firstFrameByCh.get(srcId) ?? Infinity,
+        dstFirst: firstFrameByCh.get(dstId) ?? Infinity,
       })
-      for (const n of run) removed.add(n)
     }
   }
-  segments.sort((a, b) => a.fromFrame - b.fromFrame)
+
+  // 候補の優先順位:
+  //   1. 元の側が遅延側より大きい音量（遅延側がエコーで小さい） … 差が小さいときは同点扱い
+  //   2. 先に鳴り始めたチャンネルが元の側（同じ旋律を先に弾いている側が元）
+  //   3. 遅延が短い
+  //   4. ランの音符数が多い
+  //   5. 区間の開始が早い
+  const velClass = (c) => (c.velAdvantage > 0.03 ? 1 : c.velAdvantage < -0.03 ? -1 : 0)
+  candidates.sort((a, b) => {
+    const va = velClass(a)
+    const vb = velClass(b)
+    if (va !== vb) return vb - va
+    const am = a.srcFirst <= a.dstFirst ? 1 : 0
+    const bm = b.srcFirst <= b.dstFirst ? 1 : 0
+    if (am !== bm) return bm - am
+    if (a.delayFrames !== b.delayFrames) return a.delayFrames - b.delayFrames
+    if (a.notes !== b.notes) return b.notes - a.notes
+    return a.fromFrame - b.fromFrame
+  })
+
+  // 衝突する候補（すでに除去する音符・元の音符として確保した音符を共有するもの）は採用しない。
+  // これにより、同じ区間で両方向のランが立って両チャンネルの音符が消えるのを防ぐ。
+  const removed = new Set()
+  const protectedSources = new Set()
+  const segments = []
+  for (const c of candidates) {
+    if (c.run.some((n) => removed.has(n))) continue
+    if (c.srcRun.some((n) => removed.has(n))) continue
+    if (c.run.some((n) => protectedSources.has(n))) continue
+    for (const n of c.run) removed.add(n)
+    for (const n of c.srcRun) protectedSources.add(n)
+    segments.push({
+      source: c.srcId,
+      target: c.dstId,
+      delayFrames: c.delayFrames,
+      delaySeconds: playHz ? Math.round((c.delayFrames / playHz) * 10000) / 10000 : null,
+      fromFrame: c.fromFrame,
+      toFrame: c.toFrame,
+      fromSeconds: playHz ? Math.round((c.fromFrame / playHz) * 1000) / 1000 : null,
+      toSeconds: playHz ? Math.round((c.toFrame / playHz) * 1000) / 1000 : null,
+      notes: c.notes,
+      distinctPitches: c.distinctPitches,
+    })
+  }
+  segments.sort((a, b) => a.fromFrame - b.fromFrame || a.source.localeCompare(b.source))
   return { removed, segments }
 }
 
@@ -1052,6 +1135,140 @@ export function removeDelayNotes(notes, options = {}) {
     removedNotes: removed.size,
     detectedNotes: notes.length,
     segments,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 同一チャンネル内の減衰ディレイ（弾き直し）の除去
+// ---------------------------------------------------------------------------
+// 同じチャンネルで、ある音符の一定フレーム後に同じ音程がより小さい音量で弾き直されることがある。
+// 例: Dragon Quest IV 曲4（矩形波1・2）は 9 フレーム後に同じ音を約半分の音量で再アタックする。
+// Natsume 系（Dora Dora Dora の 18 フレーム、Shatterhand、Toukon Club など）や
+// Moon Crystal / Magic of Scheherazade の 1ch 内エコーもこの形で現れる。
+//
+// 2ch ディレイ（別チャンネルに遅れて重なる）と違い、同じチャンネルでは 1 音ずつしか鳴らないため、
+// 遅れて鳴る側は「元の音符より音量が小さい同音の再発音」として現れる。
+// 単なる同音連打・強弱の刻み（音量が同じか上がる、遅延が短すぎる）や、
+// 1 フレームの短いスパイクを誤検出しないよう、次の条件で判定する:
+//   - 同じチャンネル内で、d（minDelayFrames〜maxDelayFrames）フレーム前に同じ音程の音符がある
+//   - 遅れて鳴る側は元より minVelocityDrop 以上小さく、かつ元の maxVelocityRatio 倍以下
+//   - 元・遅れて鳴る側とも minNoteFrames 以上鳴っている
+//   - 同じ遅延 d のペアがチャンネル内で minRepeat 回以上ある（偶然の一致を除外）
+// 採用された遅れて鳴る側の音符を除去する。元の音符と遅れて鳴る側が連続している（無音を挟まない）場合は、
+// 元の音符の終了を遅れて鳴る側の終了まで伸ばす（原曲で 1 音が減衰しながら続いているため）。
+export const DECAY_ECHO_DEFAULTS = {
+  /** 同じ音程の元音符を探す最大遅延（フレーム。60Hz で 0.75 秒） */
+  maxDelayFrames: 45,
+  /** これより短い遅延は意図した連打・装飾音とみなして対象外（フレーム） */
+  minDelayFrames: 3,
+  /** 遅れて鳴る側をディレイとみなす音量差の下限（velocity 0..1） */
+  minVelocityDrop: 0.07,
+  /** 遅れて鳴る側の音量が元のこの割合以下であること */
+  maxVelocityRatio: 0.9,
+  /** 同じ遅延のペアがチャンネル内でこの回数以上あればディレイとみなす */
+  minRepeat: 2,
+  /** 元音符・遅れて鳴る側の最小の長さ（フレーム。1〜2f のスパイクを除く） */
+  minNoteFrames: 2,
+  /** 対象外にするチャンネル（低音・波形系） */
+  excludedChannels: ['triangle', 'wave'],
+}
+
+/**
+ * 同一チャンネル内の減衰ディレイ（弾き直し）音符を検出する（音符は変更しない）。
+ * @param {Array} notes
+ * @param {object} [options]
+ * @returns {{ removed: Set, entries: Array<{ ch: string, note: object, source: object, delayFrames: number, drop: number, repeat: number }> }}
+ */
+export function detectDecayEchoNotes(notes, options = {}) {
+  const o = { ...DECAY_ECHO_DEFAULTS, ...options }
+  const excluded = new Set(o.excludedChannels ?? [])
+  const byCh = new Map()
+  for (const n of notes) {
+    if (excluded.has(n.ch)) continue
+    let list = byCh.get(n.ch)
+    if (!list) byCh.set(n.ch, (list = []))
+    list.push(n)
+  }
+  const removed = new Set()
+  const entries = []
+  for (const [ch, list] of byCh) {
+    list.sort((a, b) => a.startFrame - b.startFrame)
+    const pairs = []
+    for (let i = 0; i < list.length; i++) {
+      const e = list[i]
+      const eLen = e.endFrame - e.startFrame
+      if (eLen < o.minNoteFrames) continue
+      for (let j = i - 1; j >= 0; j--) {
+        const s = list[j]
+        const d = e.startFrame - s.startFrame
+        if (d > o.maxDelayFrames) break
+        if (d < o.minDelayFrames) continue
+        if (s.midi !== e.midi) continue
+        if (s.endFrame - s.startFrame < o.minNoteFrames) continue
+        const drop = s.velocity - e.velocity
+        if (drop < o.minVelocityDrop) continue
+        if (e.velocity > s.velocity * o.maxVelocityRatio + 1e-9) continue
+        pairs.push({ ch, note: e, source: s, delayFrames: d, drop })
+      }
+    }
+    // 遅延 d ごとの支持数。支持数の多い d から採用し、同じ音符を二重に数えない
+    const byD = new Map()
+    for (const p of pairs) {
+      let arr = byD.get(p.delayFrames)
+      if (!arr) byD.set(p.delayFrames, (arr = []))
+      arr.push(p)
+    }
+    const echoSet = new Set()
+    for (const [d, arr] of [...byD.entries()].sort((a, b) => b[1].length - a[1].length || a[0] - b[0])) {
+      if (arr.length < o.minRepeat) continue
+      for (const p of arr) {
+        if (echoSet.has(p.note)) continue
+        echoSet.add(p.note)
+        removed.add(p.note)
+        entries.push({ ch, note: p.note, source: p.source, delayFrames: d, drop: p.drop, repeat: arr.length })
+      }
+    }
+  }
+  entries.sort((a, b) => a.note.startFrame - b.note.startFrame)
+  return { removed, entries }
+}
+
+/**
+ * 同一チャンネル内の減衰ディレイ音符を除去した新しい音符列を返す（入力の notes は変更しない）。
+ * 元の音符と遅れて鳴る側が連続している場合は、元の音符の終了を遅れて鳴る側の終了まで伸ばす。
+ * @param {Array} notes
+ * @param {Parameters<typeof detectDecayEchoNotes>[1]} [options]
+ */
+export function removeDecayEchoNotes(notes, options = {}) {
+  const { removed, entries } = detectDecayEchoNotes(notes, options)
+  if (!removed.size) {
+    return { notes: notes.slice(), removedNotes: 0, mergedNotes: 0, detectedNotes: notes.length, entries: [] }
+  }
+  const out = []
+  const lastByCh = new Map()
+  let mergedNotes = 0
+  for (const n of notes) {
+    if (!removed.has(n)) {
+      out.push(n)
+      lastByCh.set(n.ch, n)
+      continue
+    }
+    // 直前の同音音符が無音を挟まずに続いているなら、その音符をこの音符の終了まで伸ばす
+    const prev = lastByCh.get(n.ch)
+    if (prev && prev.midi === n.midi && n.startFrame - prev.endFrame <= 1 && n.endFrame > prev.endFrame) {
+      const extended = { ...prev, endFrame: n.endFrame }
+      const idx = out.lastIndexOf(prev)
+      if (idx >= 0) out[idx] = extended
+      lastByCh.set(n.ch, extended)
+      mergedNotes++
+    }
+  }
+  return {
+    notes: out,
+    removedNotes: removed.size,
+    mergedNotes,
+    detectedNotes: notes.length,
+    entries,
   }
 }
 
@@ -1217,8 +1434,9 @@ export function mergeMicroNotes(notes, options = {}) {
  * 対象は矩形波1・2・三角波に加え、NSF ヘッダの expansion に応じて
  * VRC6 / FDS / N163 / MMC5 のチャンネル（channelsFor を参照）。
  * 音符はチップの実際の状態（NsfPlayer で 1 フレームずつ進めたフレーム末の状態）から検出する。
- * 矩形波 2ch で同じ旋律を遅らせて重ねるディレイ（エコー）は、遅れて鳴っている側の音符を
- * 自動で除去する（options.removeDelay: false で無効）。
+ * 2ch で同じ旋律を遅らせて重ねるディレイ（エコー）は、遅れて鳴っている側の音符を
+ * 自動で除去する（options.removeDelay: false で無効）。拡張音源を含む全トーン系チャンネルの
+ * ペア（拡張同士・拡張と PSG の間）が対象（options.removeDelayExpansion: false で従来の矩形波系ペアだけ）。
  * 矩形波1・2・三角波の下降スイープ（タム・バスドラ等のドラム／効果音。1〜2 フレーム刻みで 1〜2 半音ずつ下降する 3〜16 音の連続）は
  * options.removeTomSweeps（既定 true）で除去する。
  * 微小な同音ノート（再トリガー書き込みなしの音量再立ち上げで分割されたもの）は
@@ -1231,7 +1449,7 @@ export function mergeMicroNotes(notes, options = {}) {
  * 抽出を打ち切る（単発曲の末尾を seconds より手前で見つける。ループ曲や無音にならない曲では効果がない）。
  *
  * @param {Uint8Array} file NSF ファイルのバイト列
- * @param {{ song?: number, seconds?: number, removeDelay?: boolean, delayOptions?: object, removeTomSweeps?: boolean, mergeMicroNotes?: boolean, mergeMicroMaxFrames?: number, splitReattacks?: boolean, splitRise?: boolean, riseSplitMode?: 'A' | 'B' | 'C', stopOnSilenceFrames?: number }} [options] song は 1 始まり
+ * @param {{ song?: number, seconds?: number, removeDelay?: boolean, removeDelayExpansion?: boolean, delayOptions?: object, removeTomSweeps?: boolean, mergeMicroNotes?: boolean, mergeMicroMaxFrames?: number, splitReattacks?: boolean, splitRise?: boolean, riseSplitMode?: 'A' | 'B' | 'C', stopOnSilenceFrames?: number }} [options] song は 1 始まり
  *   （旧 options.writes は後方互換のため受け付けるが、チップ状態が必要なため使わない）
  * @returns {{
  *   info: import('@xromdev/nsf').NsfInfo,
@@ -1309,7 +1527,7 @@ export function extractNsfNotes(file, options = {}) {
 
 /**
  * 検出済みの音符列へ共通の後処理を適用する（NSF / GBS 共用）。
- * 下降スイープ除去 → 微小音符の融合 → ディレイ除去 → ベース判定 → テンポ推定 → 統計作成。
+ * 下降スイープ除去 → 微小音符の融合 → ディレイ除去（拡張音源も対象可）→ ベース判定 → テンポ推定 → 統計作成。
  */
 export function finalizeDetectedNotes(detectedNotes, playHz, channels, params = {}) {
   const { dropped, frames, totalWrites, splitReattacks, splitRise, riseSplitMode, tuning } = params
@@ -1351,8 +1569,11 @@ export function finalizeDetectedNotes(detectedNotes, playHz, channels, params = 
     }
   }
 
-  // 矩形波 2ch のディレイ（エコー）音符を除去する
+  // 2ch ディレイ（エコー）音符を除去する。
+  // options.removeDelayExpansion が true（既定）なら、拡張音源を含む全トーン系チャンネルのペア
+  // （拡張同士・拡張と PSG の間）も対象にする。false なら従来の矩形波系の同一ペア（DELAY_PAIRS）だけ。
   const delayEnabled = options.removeDelay !== false
+  const delayExpansionEnabled = options.removeDelayExpansion !== false
   const delay = {
     enabled: delayEnabled,
     detectedNotes: notes.length,
@@ -1360,14 +1581,38 @@ export function finalizeDetectedNotes(detectedNotes, playHz, channels, params = 
     segments: [],
   }
   if (delayEnabled) {
-    const delayResult = removeDelayNotes(notes, {
-      playHz,
-      ...(options.delayOptions ?? {}),
-    })
+    const delayOptions = { playHz, ...(options.delayOptions ?? {}) }
+    if (!delayOptions.pairs) {
+      delayOptions.pairs = delayExpansionEnabled
+        ? delayPairsForChannels(channels)
+        : DELAY_PAIRS
+    }
+    const delayResult = removeDelayNotes(notes, delayOptions)
     if (delayResult.removedNotes > 0) {
       notes = delayResult.notes
       delay.removedNotes = delayResult.removedNotes
       delay.segments = delayResult.segments
+    }
+  }
+
+  // 同一チャンネル内の減衰ディレイ（同じ音をより小さい音量で弾き直す音符）を除去する。
+  // 2ch ディレイの除去後に実行し、2ch ディレイで消えた音符は元音符として使わない。
+  const decayEchoEnabled = options.removeDecayEcho !== false
+  const decayEcho = {
+    enabled: decayEchoEnabled,
+    detectedNotes: notes.length,
+    removedNotes: 0,
+    mergedNotes: 0,
+    entries: [],
+  }
+  if (decayEchoEnabled) {
+    const decayEchoOptions = { ...(options.decayEchoOptions ?? {}) }
+    const decayEchoResult = removeDecayEchoNotes(notes, decayEchoOptions)
+    if (decayEchoResult.removedNotes > 0) {
+      notes = decayEchoResult.notes
+      decayEcho.removedNotes = decayEchoResult.removedNotes
+      decayEcho.mergedNotes = decayEchoResult.mergedNotes
+      decayEcho.entries = decayEchoResult.entries
     }
   }
 
@@ -1388,11 +1633,11 @@ export function finalizeDetectedNotes(detectedNotes, playHz, channels, params = 
     notes,
     playHz,
     dropped,
-    { totalWrites, frames, delay, microMerge, tomSweeps, splitReattacks, splitRise, riseSplitMode, tuning },
+    { totalWrites, frames, delay, decayEcho, microMerge, tomSweeps, splitReattacks, splitRise, riseSplitMode, tuning },
     channels,
   )
 
-  return { notes, stats, bass, tempo, delay, microMerge, tomSweeps }
+  return { notes, stats, bass, tempo, delay, decayEcho, microMerge, tomSweeps }
 }
 
 // ---------------------------------------------------------------------------

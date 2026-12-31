@@ -61,6 +61,178 @@ body {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+  margin-left: auto;
+}
+
+/* ---------- デスクトップ版（フレームレスウィンドウ） ----------
+   透過な GUI ウィンドウを背面の OpenPiano ウィンドウ（別ウィンドウ）の上に重ねる。
+   トップバーがタイトルバー代わり: 余白はウィンドウのドラッグ領域、右端に操作ボタンを置く。 */
+.window-controls {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  margin-left: 2px;
+}
+
+body.desktop-app .window-controls {
+  display: flex;
+}
+
+body.desktop-app .topbar {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+body.desktop-app .topbar button,
+body.desktop-app .topbar a,
+body.desktop-app .topbar input,
+body.desktop-app .topbar select,
+body.desktop-app .topbar label,
+body.desktop-app .topbar .openpiano-extra {
+  -webkit-app-region: no-drag;
+}
+
+.window-control {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.window-control:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+}
+
+.window-control.close:hover {
+  background: #c0392b;
+  color: #fff;
+}
+
+/* 端ドラッグによる自前リサイズ（透過ウィンドウでは OS のリサイズ枠が効かないため）。
+   最大化中は表示しない。通常要素より上に置くが、dialog（top layer）よりは下になる。 */
+.window-resize-zones {
+  display: none;
+  position: fixed;
+  left: 0;
+  top: 0;
+  /* 100vw / 100vh はスクロールバーを含むウィンドウ端まで。fixed の right:0 / bottom:0 だと
+     縦スクロールバーが出ているときにゾーンがスクロールバー幅だけ内側にずれる */
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  z-index: 4000;
+  pointer-events: none;
+}
+
+body.desktop-app:not(.window-maximized) .window-resize-zones {
+  display: block;
+}
+
+.resize-zone {
+  position: absolute;
+  pointer-events: auto;
+  /* トップバーのドラッグ領域と重なっても、端のリサイズを優先する */
+  -webkit-app-region: no-drag;
+}
+
+.resize-zone[data-dir='n'] {
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 5px;
+  cursor: ns-resize;
+}
+
+.resize-zone[data-dir='s'] {
+  bottom: 0;
+  left: 10px;
+  right: 10px;
+  height: 5px;
+  cursor: ns-resize;
+}
+
+.resize-zone[data-dir='w'] {
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 5px;
+  cursor: ew-resize;
+}
+
+.resize-zone[data-dir='e'] {
+  right: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 5px;
+  cursor: ew-resize;
+}
+
+.resize-zone[data-dir='nw'] {
+  left: 0;
+  top: 0;
+  width: 10px;
+  height: 10px;
+  cursor: nwse-resize;
+}
+
+.resize-zone[data-dir='ne'] {
+  right: 0;
+  top: 0;
+  width: 10px;
+  height: 10px;
+  cursor: nesw-resize;
+}
+
+.resize-zone[data-dir='sw'] {
+  left: 0;
+  bottom: 0;
+  width: 10px;
+  height: 10px;
+  cursor: nesw-resize;
+}
+
+.resize-zone[data-dir='se'] {
+  right: 0;
+  bottom: 0;
+  width: 10px;
+  height: 10px;
+  cursor: nwse-resize;
+}
+
+body.window-resizing {
+  user-select: none;
+}
+
+body.window-resizing.resize-n,
+body.window-resizing.resize-s {
+  cursor: ns-resize;
+}
+
+body.window-resizing.resize-e,
+body.window-resizing.resize-w {
+  cursor: ew-resize;
+}
+
+body.window-resizing.resize-ne,
+body.window-resizing.resize-sw {
+  cursor: nesw-resize;
+}
+
+body.window-resizing.resize-nw,
+body.window-resizing.resize-se {
+  cursor: nwse-resize;
+}
+
+body.window-resizing * {
+  cursor: inherit !important;
 }
 
 .brand {
@@ -982,6 +1154,11 @@ body.gui-transparent .top-actions > *:not(#gui-transparent-toggle) {
 }
 
 /* ピアノ表現がオンのときはベース／その他の音量スライダーを無効（グレーアウト）する */
+.options label.check.disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .options .vol.disabled {
   opacity: 0.4;
   cursor: not-allowed;
@@ -2681,7 +2858,21 @@ html {
 
 /* メイン画面の背後に OpenPiano を敷くとき: body の背景を透明にし、上半分だけ使う
    メイン画面の下限（--openpiano-main-bottom）は境界ハンドルのドラッグで変更できる */
-body.openpiano-open {
+html.openpiano-open,
+html.openpiano-open body {
+  background: transparent;
+}
+
+/* OpenPiano 表示中はトップバーに不透明な背景を付ける。
+   公開サイト（openpiano.net）を背面にしたとき、向こうのヘッダーやロゴがトップバーの文字と
+   重なって読みにくくなるのを防ぐ。GUI 透過モードのときは従来どおり透けるようにする。 */
+body.openpiano-open .topbar {
+  background:
+    radial-gradient(1100px 260px at 12% -120%, var(--bg-glow), transparent 70%),
+    var(--bg);
+}
+
+body.gui-transparent.openpiano-open .topbar {
   background: transparent;
 }
 

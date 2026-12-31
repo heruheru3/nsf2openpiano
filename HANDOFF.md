@@ -4,7 +4,151 @@
 NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波と、GBS（ゲームボーイサウンド）の矩形波1・矩形波2・ウェーブを抽出し、MCP で接続した OpenPiano に送って再生する中間アプリを動かす。ループ曲は自動検出して流しっぱなし再生できるようにする。ファイル形式（NSF / GBS、今後増える予定）をタブで切り替えられる一覧→曲選択→再生の GUI アプリを提供する。矩形波2chで同じ旋律を遅らせて重ねるディレイ（エコー）は遅れて鳴る側の音符を自動除去して演奏しやすくする。
 
 ## 【完了したこと】
-- **今回の変更: ホバープレビューの ON/OFF スイッチをトップバー（GUI透過の隣）に追加**
+
+- **今回の変更: 同一チャンネル内の減衰ディレイ（弾き直し）の除去とスイッチ**
+  - ユーザー要望「同一チャンネル内で減衰するディレイを弾き直している音符（DQ4 曲4、Natsume 系など）を抑制する方法を考案・実装。本当に鳴らしたい反復・同音連打と区別し、ON/OFF スイッチを GUI/CLI/API に用意する」
+  - 実データ分析: DQ4 曲4 の pulse1 は 9f 後に同じ音を約半分の音量で再アタック（B5 は L14→L7→L5→L3 の多段。pulse2 にも 9f あり）。Dora Dora Dora は pulse1/2 とも 18f 遅れの同音エコー。Asmik-kun Land は 28f 遅れ。Shatterhand / Shadow of the Ninja の 1f の L2 スパイクは微小音符で対象外。Power Blade JP 曲12 の同音量連打は残し、45f 後の減衰音だけ除去
+  - `nfs2midi/src/extract.mjs`:
+    - `DECAY_ECHO_DEFAULTS` と `detectDecayEchoNotes(notes, options)` / `removeDecayEchoNotes(notes, options)` を追加（入力の notes は変更しない）
+    - 判定条件: 三角波・GBS wave を除く同一 ch 内で、`minDelayFrames: 3`〜`maxDelayFrames: 45` 前に同じ音程の元音符 s があり、`s.velocity - e.velocity >= 0.07`（`minVelocityDrop`）かつ `e.velocity <= s.velocity * 0.9`（`maxVelocityRatio`）。元・遅れて鳴る側とも 2f 以上（`minNoteFrames`、1f スパイク除外）。同じ遅延 d のペアが ch 内で 2 回以上（`minRepeat`）。遅延 d ごとに支持数の多い順に採用し同じ音符は二重計上しない（`excludedChannels: ['triangle', 'wave']`）
+    - 元音符と繋がっている（`n.startFrame - prev.endFrame <= 1`）場合は元音符の `endFrame` を遅れて鳴る側の終了まで伸ばして 1 音に連結（`mergedNotes`）。無音を挟む場合は元音符を延ばさない
+    - `finalizeDetectedNotes`: 2ch ディレイ除去の後・ベース判定の前に適用（`options.removeDecayEcho !== false` で有効、`decayEchoOptions` で上書き可）。戻り値に `decayEcho { enabled, detectedNotes, removedNotes, mergedNotes, entries } ` を追加
+  - 設定・API（`nfs2midi/gui-server.mjs`）: 新設定 `removeDecayEcho`（既定 true、formats.nsf / formats.gbs）を `removeDelayExpansion` と同様に追加（`parseFormatSettings`・`defaultFormatSettings`・`formatSettings` 初期化・`exportRemoveDecayEcho`・load/capture・CLI `--no-remove-decay-echo`・`handleNoteEdit` の boolKeys と型エラー・起動ログ・ヘルプ）。`measureShortTrack`・`buildScore` の detectLoop/extract 全呼び出しへ受け渡し。`/api/state` の `playback.decayEcho`（`enabled/removedNotes/mergedNotes/detectedNotes/channels/delays`）と `/api/play` の戻り値 `decayEcho` を追加。`removeDelay` とは独立（マスター OFF でも `removeDecayEcho` は動く）
+  - `nfs2midi/src/loop-detect.mjs`・`nfs2midi/src/gbs-extract.mjs`: `removeDecayEcho` を受け渡し
+  - CLI（`nfs2midi/nsf2openpiano.mjs`）: `--no-remove-decay-echo` を追加。表示「減衰ディレイ除去: 有効 — 同一チャンネル内の弱い弾き直し N 音を除去（M 音は元の音符へ連結。矩形波1（遅延 9f、22 音） / ...）」「無効」「対象なし」。`--json` にも `decayEcho`
+  - GUI（`public/index.html`・`public/app.js`）: 「音符整理」にチェック「**減衰ディレイの弾き直しを除去**」（`#remove-decay-echo-check`、既定 ON、data-help="remove-decay-echo"）を追加。状態カードに「減衰ディレイ除去」（`#st-decay-echo`、`decayEchoSummary` で「34 音を除去、29 音は元の音へ連結 — Δ」表示、OFF は「オフ」）。ヘルプ `help-tpl-remove-decay-echo`（SVG 図・文言）を追加。`ui.removeDecayEcho`・`applyState`・`setNoteEdit`・メッセージ「減衰ディレイの弾き直し除去を有効/無効に設定しました。」・change イベント登録を追加
+  - `nfs2midi/README.md`: GUI チェック・オプション表（`--no-remove-decay-echo`・2 か所）・「同一チャンネル内の減衰ディレイ（弾き直し）の除去」節・ヘルプ項目数の更新
+  - 検証:
+    - 合成テスト 20 項目 OK（同音減衰 2 回で除去＋連結、同音量連打は残す、1f スパイクは残す、d=2 は残し d=3 は除去、三角波・wave は対象外で vrc6_saw は対象、単発は残す、無音を挟むと連結しない、別 ch は無関係、オプション上書き、46f は対象外、音量比 0.9 超は残す、連鎖除去）
+    - nsffile_sample 326 ファイル song1 10 秒の回帰（on/off 比較）: 影響 35 ファイル・615 音除去・274 音連結・エラー 0。上位: Moon Crystal 98（pulse1 9f）、Miracle Ropit's 60（12/15f・全音連結）、Magic of Scheherazade 53（pulse2 8f）、Doraemon 37、Castlevania 3 33、Kart Fighter 29、Seiken Psycho Calibur 29、Ganbare Pennant Race 25、Toukon Club 24、RPG Jinsei Game 23、L'Empereur 21、Conflict 19、Blue Marlin 18、Dodge Danpei 15、Shadow Brain 15（12/24/36 のフィードバック）、Shatterhand 15、Mitsume ga Tooru 13、Majin Wataru Gaiden 10
+    - プロトタイプで問題だった Gorby・Tobidase Daisakusen FDS・Pooyan は src 最小 2f と minDelay 3f で消えた。Kart Fighter は d=2 の連打が消えた後も 2f 音符の d=6/10 等が 29 音残る（同音連打との区別が難しい残課題）。Ganbare Pennant Race は d が 19〜40 に分散するが各 d が 2 回以上（曲を通したエコーの可能性）。Miracle Ropit's は 3f 音符の同音トレモロが 12f 後に減衰反復するパターン
+    - 実 NSF CLI dry-run: DQ4 曲4 12 秒 119 音（既定）／153 音（`--no-remove-decay-echo`）で 34 音除去・29 音連結、表示「矩形波1（遅延 9f、22 音） / 矩形波2（遅延 34f、2 音） / 矩形波2（遅延 9f、7 音） / 矩形波2（遅延 18f、3 音）」。Dora Dora Dora 6 秒 58 音除去（pulse1/2 各 29・18f）。Shatterhand 10 秒 15 音除去（11f 9 音ほか）。Power Blade JP 曲12 10 秒 11 音除去のみで同音量連打は残る。DQ4 `--loop --probe 30`（ループ未検出→通常抽出経路）でも減衰ディレイ除去 60 音を確認
+    - GUI/API（テストサーバー 5199・`NSF2OP_DATA_DIR` は settings.json/favorites.json のコピー・本番設定は不変）: `/api/state` 既定 removeDecayEcho:true、`POST /api/note-edit {removeDecayEcho:false}` → ok・state false・保存ファイルも false、文字列値はエラー「removeDecayEcho は true または false で指定してください。」、`/api/delay` も ok、true へ復元。`POST /api/play` DQ4 曲4 → decayEcho {removedNotes:34, mergedNotes:29, detectedNotes:153, channels:{pulse1:22,pulse2:12}, delays:[...]}、state の playback.decayEcho と一致
+    - GUI（Electron 非表示＋CDP・テストサーバー 5199・テスト用ユーザーデータ）: チェック存在・checked/有効・ラベル「減衰ディレイの弾き直しを除去」・状態カードに DQ4 曲4 の結果（34 音除去…）表示、ヘルプ吹き出し（タイトル・説明・SVG・figcaption・note、Esc で閉じる）、クリック OFF → サーバー false・チェック OFF・メッセージ「減衰ディレイの弾き直し除去を無効に設定しました。 再生中の曲に適用しました。」・状態カード「オフ」・playback.decayEcho.removedNotes 0、再 ON → 復元・状態カード再表示。コンソールエラーなし
+    - 後片付け: テストサーバー 5199・Electron・一時データディレクトリ・一時スクリプト（旧 `*.tmp.mjs` と `src/__debug-extract.tmp.mjs` を含む）を削除済み。本番 settings.json に removeDecayEcho は未追加（未変更）。未コミット
+
+- **今回の変更: 拡張音源の 2ch ディレイ除去（全トーン系チャンネルのペア・複数遅延・部分区間）と「拡張音源のディレイも除去」スイッチ**
+  - ユーザー要望「NSFで、拡張音源時の、2chディレイをキャンセルする方法を考えて。通常音源の場合はch1,2だけ見ればよかったが、拡張音源での2つのチャンネルのディレイや、拡張音源がメイン、psgがディレイなどのパターンもあります。また、曲全てではなく、一部だけ2chディレイを多用している曲もあります。これらの対応を考え、キャンセルするスイッチを作りましょう」
+  - `nfs2midi/src/extract.mjs`:
+    - `DELAY_DEFAULTS` に `durationShorterTolerance: 6` を追加（遅延側がゲート/エンベロープで元より短く切られる場合の許容。長い側は従来どおり `durationTolerance: 3`。例: Mappy Kids は 12f→8f で旧条件では途中しか拾えなかった）
+    - `delayPairsForChannels(channels)` を追加: 三角波・GBS の wave を除くトーン系チャンネルの全ペア（pulse1/2、vrc6_pulse1/2/saw、mmc5_pulse1/2、fds、n163_1〜8）。拡張同士・拡張と PSG の両方向を含む
+    - `detectDelayNotes(notes, options)` を刷新:
+      - 各ペアの両方向を全遅延 d=1..maxDelayFrames について探索し、候補ランをすべて収集（従来は 1 ペアにつき最良の d だけ採用 → 同じペアに遅延の異なる区間が複数ある曲を取りこぼしていた。例: Wai Wai World 曲1 は 8f 区間と 1f 区間の両方を除去できるようになった）
+      - 同じ dst 音符列・対応位置の候補は代表遅延 d と実遅延のずれが最小のものだけ残す
+      - 衝突解決つきのグリーディ選択: 候補の優先順は「元が遅延側より大きい音量（±0.03 を超える差）→ 先に鳴り始めたチャンネルが元 → 遅延が短い → ラン音符数が多い → 開始が早い」。すでに除去する音符・元の音符として確保した音符を共有する候補は不採用（両方向のランで両チャンネルが消えるのを防止）。King of Kings の 2 本のエコーch（3,4→7 / 5,6→8）のように同じ元音符を共有する複数エコーは両方採用される
+      - src の索引を (startFrame:midi) で事前構築して d ごとの再構築を廃止（20 秒抽出で 80〜150ms 程度）
+    - `finalizeDetectedNotes`: `options.removeDelayExpansion !== false` のとき `delayPairsForChannels(channels)`、false のとき従来の `DELAY_PAIRS` を使用（`removeDelay:false` は全体 OFF）。`options.delayOptions.pairs` 指定は従来どおり優先。GBS は wave 除外で pulse1↔pulse2 のみ＝従来と同等
+    - 戻り値 `delay` の形・`DELAY_PAIRS`・`DELAY_DEFAULTS` の既存キーは維持（`delayOptions` で上書き可）
+  - 設定・API（`nfs2midi/gui-server.mjs`）: 新設定 `removeDelayExpansion`（既定 true）を formats.nsf / formats.gbs に追加。`parseFormatSettings`・`defaultFormatSettings`・`formatSettings` 初期化・`exportRemoveDelayExpansion`・`load/captureFormatSettings`・CLI オーバーライド `--no-remove-delay-expansion`・`handleNoteEdit` の boolKeys（`/api/delay`・`/api/note-edit` で `{ removeDelayExpansion: false }` を受付）・`buildScore`/`measureShortTrack` の detectLoop/extract への受け渡し（全 4 箇所の buildScore 呼び出しと measureShortTrack 呼び出し）・起動ログ表示・ヘルプを追加。`removeDelay` がマスター（false で拡張も含め全除去を停止）
+  - `nfs2midi/src/loop-detect.mjs`・`nfs2midi/src/gbs-extract.mjs`: `removeDelayExpansion` を受け渡し
+  - CLI（`nfs2midi/nsf2openpiano.mjs`）: `--no-remove-delay-expansion` を追加（検出・ループ・通常抽出の全呼び出しに受け渡し）。表示を「ディレイ除去: 有効 — ...」「有効（拡張音源は対象外）」等に更新
+  - GUI（`public/index.html`・`public/app.js`・`public/style.css`）:
+    - 既存チェックのラベルを「矩形波2chのディレイを除去」→「**2chディレイを除去**」に変更し、直後に新チェック「**拡張音源のディレイも除去**」（`#remove-delay-expansion-check`、既定 ON、data-help="remove-delay-expansion"）を追加
+    - マスター OFF のとき拡張スイッチを disabled＋ラベル `.disabled`（薄表示）。`applyDelayControls` / `setNoteEdit` / `applyState` / イベント登録を追加。`ui.removeDelayExpansion: true`。メッセージ「拡張音源のディレイ除去を有効/無効に設定しました。」
+    - `CHANNEL_LABELS` に n163_1〜8（「N163-1」〜）を追加（状態カードのディレイ除去表示用）
+    - ヘルプ: `help-tpl-remove-delay` を更新し、`help-tpl-remove-delay-expansion`（VRC6 ノコギリ波・FDS・N163・異種音源間・区間ごとの検出・三角波対象外の説明と図）を追加
+  - `nfs2midi/README.md`: GUI チェック・オプション表（`--no-remove-delay-expansion`）・「ディレイ（エコー）音符の除去」節を全ペア・複数遅延・衝突解決・許容差に合わせて更新
+  - 検証:
+    - 合成テスト 15 項目 OK（同一ペアの複数遅延 4f/10f を両方除去、周期的旋律で両方向ランが立つ場合に先に鳴り始めた元側だけ残す、遅延側 12f→8f の短縮許容、拡張↔PSG の 17f 遅延、ペア生成で三角波・wave 除外、GBS は pulse1↔pulse2 のみ）
+    - 実 NSF（20 秒・song 1、Z:\\Music\\nsf_all）: Madara(VRC6) 旧 0 音除去 → 新 37 音除去（vrc6_pulse1→pulse1 17f、2 区間）、King of Kings(N163) 0→96 音（n163_7→3,4 / n163_8→5,6 の 24f）、Erika(N163) 0→43 音（6→5 / 8→7 の 2f）、Mappy Kids(N163) 0→39 音（5→6 の 3f、短縮許容で全 39 音）、Sangokushi(N163) 0→31 音（pulse2→n163_6 の 1f）、Castlevania 3(VRC6) 旧 7→新 7（vrc6_pulse2→vrc6_pulse1 2f）、Esper Dream 2(VRC6) 73→73、Metroid(FDS) 9→9、Zelda 0→0、Tantei Jinguuji(FDS) 64→64。各 20 秒抽出のディレイ処理込み時間 28〜150ms
+    - nsffile_sample 326 ファイル song 1 15 秒の回帰: 新 818 音除去（大半 pulse1↔pulse2）。Wai Wai World 曲1 は 8f 区間 49 音（4 区間）＋1f 区間 14 音（2 区間）の両方を除去。短縮許容拡大（6）による差は +16 音/8 ファイルで、Dragon Ball Z II 曲1 の 11f 遅延（本来のエコー）等を追加検出
+    - CLI dry-run: MADARA 既定=136 音・「VRC6 矩形波1 → 矩形波1（遅延 17f、24 音・2 区間）」、`--no-remove-delay-expansion`=160 音・「ディレイ音符なし（矩形波系のみ）」、`--no-remove-delay`=160 音。MADARA `--loop` = 周期 53.331s・1314 音・63 音除去（4 区間）でループ検出経路も確認
+    - GUI/API（テスト用サーバー 5199・`NSF2OP_DATA_DIR` に settings.json のコピーを使い本番設定は不変・テスト後停止/削除）: `/api/state` 既定 removeDelayExpansion:true、`POST /api/note-edit { removeDelayExpansion:false }` → ok・保存、文字列値はエラー、`POST /api/delay` も ok、復元 OK
+    - GUI（Electron 非表示＋CDP・テストサーバー 5199）: チェックボックス 2 つが縦に並び（上=2chディレイを除去、下=拡張音源のディレイも除去）、両方 ON/有効。ヘルプ吹き出し（拡張音源のディレイも除去・VRC6/N163 文言あり）。拡張 OFF クリック→UI/サーバーとも false・メッセージ表示。マスター OFF→拡張チェック disabled＋ラベル .disabled。両方 ON に戻して復元。コンソールエラーなし
+  - 注意: `gui-server.mjs` を変更したため、**起動中の GUI サーバー／Electron アプリは再起動が必要**（テスト用 5199 は停止済み。本番 5180 は旧コードのまま。ユーザー設定 settings.json は未変更で、次回起動時に removeDelayExpansion の既定 true が適用され、GUI で切り替えると保存される）。未コミット
+- **今回の変更: シャッフル再生で曲が切り替わったとき、再生中の曲へファイル一覧・お気に入り一覧を自動でジャンプ**
+  - ユーザー要望「シャッフル演奏して曲が切り替わったした際は、再生中の曲をファイル一覧、お気に入り一覧に自動でジャンプするように変更して」
+  - `public/app.js`:
+    - `revealItemInList(list, item)`: スクロール一覧（`#file-list` / `#favorite-list`）の要素が縦に見えていなければ中央付近へ即時スクロールするヘルパー（見えていれば動かさない。非表示の一覧は clientHeight 0 で何もしない）
+    - `revealPlayingTrackInLists()`: 選択中（＝再生中）の曲について、ファイル一覧の該当ファイル項目 `.list-item`（`title` がパス）と、お気に入り一覧の該当曲チップ `.fav-song-item`（`dataset.path`/`dataset.song`）をそれぞれ `revealItemInList` で表示位置へスクロール。検索でファイル一覧から外れている場合・お気に入りでない曲の場合はその一覧は動かさない
+    - `updateFavoritePlayingHighlight()`: お気に入り一覧の曲チップのうち選択中（`ui.selectedPath` + `ui.selectedSong`）のものだけに `.active` を付与（既存の `.song-item.active` の金色スタイルがそのまま効く）。`renderFavorites()` 末尾・`setSelectedSong()`・`selectNsf()`（選択リセット時）から呼ぶ
+    - `syncSelectionToPlayback(pb)`: 直前の `ui.lastPlaybackKey` から実際に切り替わった（`switched`）ときで、シャッフル再生中（`ui.autoAdvance && ui.shufflePlay`、または `pb.autoAdvance.shuffle` / `pb.queue.shuffle`）のときに `revealPlayingTrackInLists()` を呼ぶ。同ファイル内の曲切替は `setSelectedSong()` 後、別 NSF への切替は `await selectNsf()` + `setSelectedSong()` 後に呼ぶ（`selectNsf` 失敗時は呼ばない）。シャッフル OFF の通常の自動曲送り・前へ／次へではスクロールしない
+  - 変更ファイル: `nfs2midi/public/app.js` / `nfs2midi/README.md`（シャッフル再生の節に自動ジャンプの説明を追記）。CSS 変更なし（`.song-item.active` を流用）
+  - 検証（Electron 非表示ウィンドウ＋CDP で本番 http://127.0.0.1:5180/ の新規テストタブのみ操作。テスト用ユーザーデータは temp、後片付け済み。本番の再生状態・設定は変更なし）:
+    - 別ファイルへのシャッフル切替（お気に入り先頭 Dragon Quest#2 へ、一覧を最下部にスクロールした状態）: `#favorite-list` scrollTop 10198→0 でチップが可視・`.active` 1 件のみ、`#file-list` scrollTop 38254→10264 で該当ファイル項目が可視
+    - 同ファイル内の曲切替（Dragon Quest#2→#1）: お気に入り一覧 scrollTop 13092→0 で切替先チップが可視・`.active` 1 件のみ
+    - シャッフル OFF（`shufflePlay=false`、`pb.autoAdvance.shuffle=false`）: お気に入り一覧 scrollTop 13092 のまま変化なし
+    - 検索でファイル一覧が 0 件の状態: ファイル一覧は動かず、お気に入り一覧は切替先チップが見える位置へ移動（例外なし）
+    - 注意: テスト中、実ページの 1500ms ポーリング（`fetchState`→`applyState`）が実サーバーの再生状態でテスト用の偽の再生キーを上書きするため、同ファイル内の検証ではテストタブ内だけ `fetchState = async () => null` に差し替えて実施した（実運用では次ポーリングでサーバーの再生中曲に追従する）
+  - GUI は public 配信のみのためサーバー再起動は不要。ユーザーは GUI タブをリロードすれば反映される。未コミット
+- **今回の変更: OpenPiano 背景を iframe から「独立した 2 枚のウィンドウ（案2）」に変更（Electron デスクトップ版）**
+  - ユーザー要望「openpiano を背景に置くの、フレームじゃなくて、独立した 2 枚のブラウザとして開けば行けるでしょ。裏側に openpiano で iframe ではなく本当に開く。上レイヤーに GUI アプリを重ねる」→ 案2（透明な GUI ウィンドウを背面 OpenPiano ウィンドウに重ねる）で実装
+  - プロトタイプで確認したこと（`C:\Users\damis\AppData\Local\Temp\opencode\win2-*.mjs`）:
+    - 透明ウィンドウ＋背面ウィンドウの重ね合わせ・透過表示は Windows DWM で成立
+    - `setIgnoreMouseEvents(true, { forward: true })` の forward mousemove はこの環境（Electron 45.8.1）では ignore 中に届かず、GUI 領域へ戻れない → 不採用
+    - 代わりに **`BrowserWindow.setShape(rects)`**（OS のウィンドウ形状）で GUI の見えている矩形だけを残すと、切り抜いた透過部分は描画もクリックも背面へ通る。`setShape([])` で形状解除（全画面矩形に戻る）も確認
+    - `mainWindow.setParentWindow(pianoWindow)` で GUI を背面ウィンドウの子（owned）にすると GUI が常に上。背面クリックでフォーカスが移っても GUI は上のまま
+  - 実装（`electron/main.mjs`）:
+    - `createWindow()`: `frame: false, transparent: true, backgroundColor: '#00000000', hasShadow: false` のフレームレス透過ウィンドウに変更（ローディング画面は従来どおり不透明 CSS）
+    - 背面 OpenPiano ウィンドウ管理: `ensurePianoWindow()`（`frame:false, show:false, skipTaskbar:true, focusable:true, resizable/movable/minimizable/maximizable/fullscreenable:false, backgroundColor:'#000'、contextIsolation:true, nodeIntegration:false, sandbox:true`）・`openPianoWindow(url)`・`closePianoWindow()`・`reloadPianoWindow()`・`destroyPianoWindow()`・`syncPianoWindowBounds()`
+    - URL は `isAllowedBackdropUrl()` で GUI サーバー同一オリジンのみ許可。外部リンクは既定ブラウザへ
+    - 位置合わせは `mainWindow.getContentBounds()` → `pianoWindow.setContentBounds()`（`setBounds` だと背面の不可視枠で左右に約 8px はみ出す）。`move/resize/maximize/unmaximize/restore` で同期、`minimize` で背面 hide、`restore` で再表示
+    - **親子解除を先に行う**: `destroyPianoWindow()` で `mainWindowRef.setParentWindow(null)` → `pianoWindow.destroy()`（先に背面を destroy すると owned の GUI も Windows に道連れで閉じられる不具合を修正済み）
+    - `applyWindowShape(rects)`: `win.setShape(clean)`、`null`/`[]` で `win.setShape([])` 解除。矩形は最大 64 個
+    - IPC: `openpiano:open`（invoke・URL 検証・読み込み・showInactive・GUI focus）、`openpiano:close`、`openpiano:reload`、`openpiano:shape`（send）、`window:control`（minimize / toggle-maximize / close）、`window:maximized` 通知
+    - `before-quit` で `destroyPianoWindow()`
+  - 実装（`electron/preload.cjs`）: `isNativeWindow: true`、`openPianoBackdrop(url)`、`closePianoBackdrop()`、`reloadPianoBackdrop()`、`setWindowShape(rects)`、`windowControl(action)`、`onWindowMaximized(cb)` を追加
+  - 実装（`public/index.html` / `public/style.css`）:
+    - `.top-actions` の後（`</header>` の前）に `#window-controls`（`#window-minimize`・`#window-maximize`・`#window-close`、SVG アイコン）。`body.desktop-app` のときだけ表示
+    - `body.desktop-app .topbar { -webkit-app-region: drag; user-select: none }`、`button/a/input/select/label/.openpiano-extra` は `no-drag`。`.top-actions { margin-left: auto }`。ウィンドウコントロールはホバーで明るく、閉じるは赤
+    - `html.openpiano-open, html.openpiano-open body { background: transparent }`（旧 `body.openpiano-open` を置き換え）
+  - 実装（`public/app.js`）:
+    - `isNativeBackdrop()`（`nsf2opDesktop.isNativeWindow && openPianoBackdrop`）。`loadPianoDockFrame` はネイティブ時 `new URL(url, location.origin).href` に変換して `openPianoBackdrop` を呼ぶ（`ui.dockFrameUrl` は相対のまま保持し、既存の URL 比較と整合）
+    - `openPianoDock`/`closePianoDock`: ネイティブ時は iframe を表示せず背面ウィンドウを開閉。`html.openpiano-open` をトグル。close 時は `ui.dockFrameUrl = ''`（次回開くときに再作成するため）。`syncWindowShape(true)` を呼ぶ
+    - 再読込ボタンはネイティブ時 `reloadPianoBackdrop()`
+    - `windowShapeRects()`: `ui.dockOpen` でなければ null。`dialog[open]` があれば全画面 `{0,0,innerWidth,innerHeight}`、なければ `.topbar`・`.layout`・`#openpiano-boundary`・表示中の `#help-tooltip.visible` の矩形（端を floor/ceil してクリップ）
+    - `syncWindowShape(force)`: JSON 比較で変わったときだけ `setWindowShape(rects)`（null = 解除）。resize・境界ドラッグ（pointermove と finish）・open/close で即時、`bindNativeWindow()` で `dialog` の `open` 属性を MutationObserver 監視＋150ms の安全ネット
+    - `bindNativeWindow()`: `body.desktop-app` 付与、ウィンドウコントロールのクリック→`windowControl()`、`onWindowMaximized` で最大化ボタンの title を「最大化／元に戻す」に更新
+    - フォールバック: `openPianoBackdrop` が reject / `{ok:false}` のとき（古い main のまま GUI だけリロードした場合）`nativeBackdropUnavailable = true` にして `#openpiano-dock` を表示し iframe 方式へ再ロード
+  - 検証（実際の Electron アプリを `electron . --user-data-dir=temp --remote-debugging-port=9401`・NSF2OP_PORT=5199・テストデータディレクトリで起動し、CDP で操作＋PowerShell の実クリック／画面キャプチャで確認。テスト用アプリは終了済み）:
+    - 見た目: 上半分に 4 列パネル、下半分に背面 OpenPiano（鍵盤・手元・Cinematic バー）がぴったり重なって表示（`native-crop-2.png`・`native-crop-8b-transparent.png`）
+    - OpenPiano 接続: 背面ウィンドウが `/openpiano/?mcp=4188&cinema=1&camera=pov&cinemaAlign=bottom` を開き `mcp.connected=true, tabs=1`、ステータス「接続済み」
+    - GUI 領域の実際のクリック: GUI透過ボタンが反応（`ui.guiTransparent=true`、`document.hasFocus()=true`、GUI の pointerdown のみ）
+    - 透過部分の実際のクリック: GUI の pointerdown は増えず、OpenPiano 側の pointerdown が増加（target は `scene`）、フォーカスも OpenPiano へ（`gui focus=false / opi focus=true`）
+    - 設定ダイアログ（`dialog[open]`）: 全画面形状になり backdrop とダイアログが表示（`native-crop-3-dialog.png`）、閉じると形状復帰
+    - 境界ドラッグ（合成 PointerEvent）: mainBottom 623→692、形状の `.layout` 高さ 572→641・boundary 616→685 が追従、保存値も 692。リセットで 406 に戻る
+    - 最大化: inner 3072×1680、背面も 3072×1680 に同期、形状も 3072 幅に更新、最大化ボタン title「元に戻す」（`native-crop-6-maximized.png`）。元に戻すと元の位置・サイズへ（inner は 1440×812 → 1442×814 と 2px 変化）
+    - ウィンドウドラッグ（トップバーのブランド上）: GUI (926,490)→(1010,536)、背面 (919,490)→(1003,536) と追従（screenX の 7px 差は背面の不可視枠で内容領域は一致）
+    - 隠す→開く: 隠すと背面ページ消滅・形状解除（`shape:null`）・GUI は残る。開くと背面ページが再作成され接続済みに復帰（`close` 時の `ui.dockFrameUrl` クリア修正後）
+    - 閉じるボタン: アプリ終了、背面・gui-server（5199）・MCP（4188）の子プロセスも残らない
+    - **未検証**: 実機での最小化→復元の見た目（実装は `minimize` で背面 hide、`restore` で showInactive＋focus）。マルチモニタ・Windows のスナップ。macOS（`setShape` 非対応）
+  - **追加修正（ユーザー指摘「ウインドウサイズ変更はできなくなった？」）: 自前リサイズゾーン**
+    - 実測: 透過・フレームレスウィンドウでは OS 標準のリサイズ枠が効かず、OpenPiano 表示中（`setShape` 適用中）は右端・下端ともサイズ変更不可。形状解除時も右端が不安定だった
+    - `public/index.html`: `#window-resize-zones`（`.resize-zone[data-dir=n|s|e|w|ne|nw|se|sw]` の 8 個）を `</body>` 直前に追加
+    - `public/style.css`: `.window-resize-zones` は `body.desktop-app:not(.window-maximized)` のとき `display:block`、`position: fixed; left:0; top:0; width:100vw; height:100vh; overflow:hidden; z-index:4000; pointer-events:none`。各ゾーンは `position:absolute`・`pointer-events:auto`・`-webkit-app-region:no-drag`（トップバーの drag 領域と重なっても優先）、端 5px・角 10×10px、方向別カーソル。`body.window-resizing` で `user-select:none`・方向別カーソル
+    - `electron/main.mjs`: `startWindowResize / moveWindowResize / endWindowResize`（`WINDOW_MIN_WIDTH=960`・`WINDOW_MIN_HEIGHT=540`、最大化中は無視、掴んでいる辺を最小サイズで止める）。IPC `window:resize-start`（dir, screenX, screenY）・`window:resize-move`・`window:resize-end`
+    - `electron/preload.cjs`: `resizeWindowStart(dir, screenX, screenY)`・`resizeWindowMove`・`resizeWindowEnd`
+    - `public/app.js`: `bindWindowResizeZones()` が pointerdown で `resizeWindowStart`、pointer capture して pointermove で `resizeWindowMove(ev.screenX, ev.screenY)`、pointerup/cancel で `resizeWindowEnd`。`windowShapeRects()` に端 6px の帯（上・下・左・右）を追加（最大化中は含めない）。`onWindowMaximized` で `body.classList.toggle('window-maximized', maximized)`
+    - ハマり: 最初 ne 角が効かなかった。原因は (1) トップバーの `-webkit-app-region: drag` が `-webkit-app-region: no-drag` 未指定のゾーンより優先されていた → ゾーンに no-drag で解決、(2) 幅 960 付近で縦スクロールバー（10px）が出ると `position:fixed; right:0/bottom:0` のゾーンがスクロールバー幅だけ内側にずれ、ウィンドウ端の 2 DIP 内側では掴めなかった → 包含領域を `100vw × 100vh`・子を `position:absolute` にして解決
+    - 検証（テストアプリ再起動・CDP 操作＋PowerShell 実ドラッグ）:
+      - OpenPiano 表示中: 右端 +120 → 幅 1440→1560、背面も 1560 に追従。下端 +80 → 高さ 812→892、背面も 892。左端 +60 → x 816→875・w 1560→1502。nw 角 (-80,-50) → x 795・y 385・w 1040・h 944。上端 -40 → y 345・h 984。ne 角 (+40,-30) → y 303・h 1094 など
+      - 最小幅: 右端を大きく左へ → 幅 960 で停止（背面も 960）。縮小後（縦スクロールバー 10px 発生時、clientW 950）でも右端 2 DIP 内側から +80 → 幅 1040 に拡大できた
+      - 最大化: `body.window-maximized` 付与・ゾーン `display:none`・3072×1680。元に戻すと元のサイズ（+2px の既知の誤差あり）
+      - OpenPiano 非表示（形状解除）でもゾーンでリサイズ可能。ブランド上ドラッグでウィンドウ移動も引き続き可能
+      - 終了ボタンでアプリ終了、テストプロセス残なし
+  - **追加修正（ユーザー指摘「ポータブル版だと内蔵ビューア利用不可になる。ポータブル版は openpiano を持たず、http でつなげる想定。そのために openpiano.net を背面で繋げられるようにしたんだ」）: 配布版は背面ウィンドウで公開サイト（openpiano.net）を HTTP で開く**
+    - 原因: 配布版（電子ビルド）には OpenPiano Web ビルド（`openpiano/dist`、開発環境の `../openpiano/dist` は約 299MB・941 ファイル）が同梱されない。npm の `openpiano` パッケージも `dist/cli.js` のみ。`resolveOpenPianoWebDist()` が全候補で失敗し `embeddedViewer.available=false` → 「内蔵ビューア利用不可」。さらに `isAllowedBackdropUrl()` が GUI サーバー同一オリジン限定だったため `openpiano.net` を背面ウィンドウで開けなかった
+    - `public/app.js`:
+      - `openPianoBridgePort()`（`embeddedViewer.bridgePort` → `ui.mcpConfig.port` → 4177）を切り出し、`embeddedOpenPianoUrl()` から使用
+      - `externalOpenPianoUrl()`: 設定の `ui.openpianoUrl`（既定 `https://openpiano.net/?mcp=4177`、無ければ `PUBLIC_OPENPIANO_URL`）に `?mcp=<ブリッジポート>` を付けた HTTP(S) URL を返す（テストでは `?mcp=4188` に置換される）。`cinema=1` 等は付けない（公開サイトには無効）
+      - `desiredPianoDockUrl()`: ネイティブ＋`available===false` → `externalOpenPianoUrl()`、ネイティブ＋利用可 → `new URL(embeddedOpenPianoUrl(), location.origin).href`、ブラウザ版＋利用可 → 相対の `embeddedOpenPianoUrl()`、ブラウザ版＋利用不可 → `''`
+      - `loadPianoDockFrame()`: `desiredPianoDockUrl()` の URL をネイティブは `openPianoBackdrop(url)` に渡す（`available===false` でも開く）。URL 無し（ブラウザ版で dist なし）のときだけ「未読込〜利用不可」
+      - `applyState` の URL 変更検知を `ui.dockFrameUrl !== desiredPianoDockUrl()` に変更（公開サイト URL の絶対 URL と比較して 900ms ごとに再読込されるのを防ぐ）
+      - `updatePianoDockStatus`: 「内蔵ビューア利用不可」は `ev.available === false && !isNativeBackdrop()` のときだけ（デスクトップ版は公開サイトを背面で開くので接続状態を表示）
+      - トグルボタンの title を「画面下のレイヤーに OpenPiano を開く」に
+    - `electron/main.mjs`:
+      - `isAllowedBackdropUrl(url)`: http/https の URL を許可（同一オリジン限定を廃止）。背面ウィンドウで公開サイト／設定 URL を開ける
+      - `pianoBackdropOrigin` を追加し、`will-navigate` は GUI サーバー同一オリジン or 背面で開いたオリジン内の遷移を許可（公開サイト内の `/piece/...` 遷移はそのまま、外部サイトは既定ブラウザ）。`openPianoWindow` で URL の origin を記録、`closed` でクリア
+    - `public/style.css`: `body.openpiano-open .topbar` に不透明な背景（`radial-gradient(... var(--bg-glow) ...) , var(--bg)`）を追加。公開サイトのヘッダー・ロゴがトップバーの文字と重なるのを防ぐ。`body.gui-transparent.openpiano-open .topbar { background: transparent }` で GUI透過時は従来どおり透ける
+    - 検証（配布版相当の環境を再現: `nfs2midi` を `C:\Users\damis\AppData\Local\Temp\opencode\nsf2op-nodist-app` にコピー・`node_modules` はジャンクション・`settings.json` から `openpianoDir` を削除。親に `openpiano` が無い）:
+      - `/api/state` の `embeddedViewer.available=false` を確認（「OpenPiano 内蔵ビューア: 利用不可」ログ）
+      - 「OpenPiano を開く」→ 背面ウィンドウが `https://openpiano.net/?mcp=4188` を開き、`/piece/...` へ遷移。`mcp.connected=true, tabs=1`、GUI ステータス「接続済み」。ローカルネットワーク権限の追加処理なしで接続できた
+      - 画面キャプチャ（`pkg-crop-2.png`）で上半分 GUI・下半分に公開サイトのピアノの手元・曲名・トランスポートを確認。トップバーは不透明で公開サイトのヘッダーと重ならない
+      - 「OpenPiano を隠す」→ 背面ページ消滅・`shape:null`・ステータス「閉じています」・mcp connected=false。再度開く → 背面再作成・connected=true・「接続済み」
+      - テスト用 Electron アプリは終了済み（残プロセス 0）。テスト用一時コピー `nsf2op-nodist-app` は temp に残置
+    - 注意: 配布版（ポータブル exe・インストーラ）は **再ビルドが必要**（`build-win.bat`）。開発環境（`../openpiano/dist` あり）は従来どおり内蔵ビューア（ローカル `/openpiano/`）を使う
+  - 注意: main プロセスを変更しているため、**起動中の Electron デスクトップアプリは再起動が必要**（本番のテスト用アプリは停止済み。ユーザーの本番アプリ PID 20408 は旧 main のまま動いている。GUI だけリロードした場合は上のフォールバックで iframe 方式のまま動く）。ブラウザ版・gui-server 単体は従来どおり。未コミット
+- **前回の変更: ホバープレビューの ON/OFF スイッチをトップバー（GUI透過の隣）に追加**
   - ユーザー要望「マウスオーバーのピアノ・ロールプレビューは、スイッチを作ってON/OFF切り替え」「スイッチはGUI透過の隣」
   - `public/index.html`: `#gui-transparent-toggle` の直後に `#hover-preview-toggle`（class `btn ghost on`、aria-pressed="true"、目アイコン＋「プレビュー」）を追加。トップバーのボタン順は `midi-export → GUI透過 → プレビュー → 原曲 → OpenPiano → 設定 → L`
   - `public/app.js`:
@@ -799,6 +943,7 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波と�
   - 残る制約: 初回の OpenPiano タブクリック（自動再生制限）と公開サイト → localhost の LNA 許可はブラウザ版と同じ。コード署名なし（SmartScreen 警告）
 
 ## 【未完了のタスク（次に実行するステップ）】
+- **ユーザーに確認してもらう（減衰ディレイの弾き直し除去）**: 起動中の GUI サーバー（bat）・Electron は旧コードのため停止して再起動（`start-gui.bat` 等）→ GUI タブをリロード → 「音符整理」に「減衰ディレイの弾き直しを除去」チェック（既定 ON）が増える → DQ4 曲4・Dora Dora Dora などで再生し、OFF との違いと状態カード「減衰ディレイ除去」を確認（設定は GUI で切り替えたときに保存。本番 settings.json は未変更）
 - **ユーザーに確認してもらう（形式別設定）**: GUI タブをリロード → NSF タブと GBS タブで音量・キー・ピアノ表現・音符整理・自動曲送り・フェード等のスライダー/チェックが別々の値になり、変更が保存されることを確認。既存設定は両形式にコピーされた状態から開始（初回変更時に settings.json が `formats` 形式で書き出される）
 - **ユーザーに確認してもらう（再生開始の待ち時間）**: ブラウザの GUI タブをリロードして曲をクリックし、体感を確認。まだ長い場合は `%TEMP%\opencode\gui-server.log` の `[play] ... 変換 Xms / 送信 Yms` を見る（送信 ms が大きければ OpenPiano 側のロード時間。ループ回数削減や送信音符数の見直しを検討）
 - **ユーザーに確認してもらう（GBS 対応）**: `start-gui.bat` / `pnpm gui`（または Electron）を再起動して GUI をリロード → ファイルパネルの「NSF | GBS」タブを GBS に切り替え（一覧は Z:\Music\Gameboy、748 件）→ 曲を選んで再生・ループ・原曲ボタン・お気に入りを確認。GBS は未コミット（新規 `gbs-core/`, `src/gbs-core.mjs`, `src/gbs-extract.mjs`, `vendor/gbs-core/`）

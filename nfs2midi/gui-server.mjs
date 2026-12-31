@@ -47,6 +47,8 @@ const opts = parseCliArgs(process.argv.slice(2), [
   'help',
   'export-favorites-midi',
   'no-remove-delay',
+  'no-remove-delay-expansion',
+  'no-remove-decay-echo',
   'no-remove-tom-sweeps',
   'no-merge-micro-notes',
   'no-split-reattacks',
@@ -221,8 +223,12 @@ const DEFAULT_PIANO_EXPRESSION = true
 const DEFAULT_SUSTAIN_PEDAL = false
 /** サスティンペダルのスタイルの GUI 既定値（配布時の初期状態は dry） */
 const DEFAULT_PEDAL_STYLE = 'dry'
-/** 矩形波 2ch のディレイ（エコー）音符を自動除去するかどうかの既定値 */
+/** 2ch のディレイ（エコー）音符を自動除去するかどうかの既定値 */
 const DEFAULT_REMOVE_DELAY = true
+/** 拡張音源が関わる 2ch ディレイ（拡張同士・拡張と PSG の間）も自動除去するかどうかの既定値 */
+const DEFAULT_REMOVE_DELAY_EXPANSION = true
+/** 同一チャンネル内の減衰ディレイ（同じ音をより小さい音量で弾き直す音符）を自動除去するかどうかの既定値 */
+const DEFAULT_REMOVE_DECAY_ECHO = true
 /** 矩形波1・2・三角波の下降スイープ（タム・バスドラ等のドラム／効果音）を自動除去するかどうかの既定値 */
 const DEFAULT_REMOVE_TOM_SWEEPS = true
 /** 微小な同音ノート（再トリガー書き込みなしの音量再立ち上げで分割されたもの）を 1 音に融合するかどうかの既定値 */
@@ -338,6 +344,10 @@ function parseFormatSettings(raw) {
     out.timingHumanizeMs = clampTimingHumanizeMs(raw.timingHumanizeMs)
   }
   if (typeof raw.removeDelay === 'boolean') out.removeDelay = raw.removeDelay
+  if (typeof raw.removeDelayExpansion === 'boolean') {
+    out.removeDelayExpansion = raw.removeDelayExpansion
+  }
+  if (typeof raw.removeDecayEcho === 'boolean') out.removeDecayEcho = raw.removeDecayEcho
   if (typeof raw.removeTomSweeps === 'boolean') out.removeTomSweeps = raw.removeTomSweeps
   if (typeof raw.mergeMicroNotes === 'boolean') out.mergeMicroNotes = raw.mergeMicroNotes
   if (typeof raw.splitReattacks === 'boolean') out.splitReattacks = raw.splitReattacks
@@ -432,6 +442,8 @@ function defaultFormatSettings() {
     pedalStyle: DEFAULT_PEDAL_STYLE,
     timingHumanizeMs: DEFAULT_TIMING_HUMANIZE_MS,
     removeDelay: DEFAULT_REMOVE_DELAY,
+    removeDelayExpansion: DEFAULT_REMOVE_DELAY_EXPANSION,
+    removeDecayEcho: DEFAULT_REMOVE_DECAY_ECHO,
     removeTomSweeps: DEFAULT_REMOVE_TOM_SWEEPS,
     mergeMicroNotes: DEFAULT_MERGE_MICRO_NOTES,
     splitReattacks: DEFAULT_SPLIT_REATTACKS,
@@ -471,6 +483,8 @@ for (const f of FORMAT_DEFS) {
     pedalStyle: saved.pedalStyle ?? defaults.pedalStyle,
     timingHumanizeMs: saved.timingHumanizeMs ?? defaults.timingHumanizeMs,
     removeDelay: saved.removeDelay ?? defaults.removeDelay,
+    removeDelayExpansion: saved.removeDelayExpansion ?? defaults.removeDelayExpansion,
+    removeDecayEcho: saved.removeDecayEcho ?? defaults.removeDecayEcho,
     removeTomSweeps: saved.removeTomSweeps ?? defaults.removeTomSweeps,
     mergeMicroNotes: saved.mergeMicroNotes ?? defaults.mergeMicroNotes,
     splitReattacks: saved.splitReattacks ?? defaults.splitReattacks,
@@ -520,6 +534,8 @@ const cliFormatOverrides = {
   keyTranspose:
     opts.key != null && Number.isFinite(Number(opts.key)) ? clampKeyTranspose(opts.key) : null,
   removeDelay: opts['no-remove-delay'] === true ? false : null,
+  removeDelayExpansion: opts['no-remove-delay-expansion'] === true ? false : null,
+  removeDecayEcho: opts['no-remove-decay-echo'] === true ? false : null,
   removeTomSweeps: opts['no-remove-tom-sweeps'] === true ? false : null,
   mergeMicroNotes: opts['no-merge-micro-notes'] === true ? false : null,
   splitReattacks: opts['no-split-reattacks'] === true ? false : null,
@@ -551,6 +567,8 @@ let exportSustainPedal = formatSettings[DEFAULT_FORMAT].sustainPedal
 let exportPedalStyle = formatSettings[DEFAULT_FORMAT].pedalStyle
 let exportTimingHumanizeMs = formatSettings[DEFAULT_FORMAT].timingHumanizeMs
 let exportRemoveDelay = formatSettings[DEFAULT_FORMAT].removeDelay
+let exportRemoveDelayExpansion = formatSettings[DEFAULT_FORMAT].removeDelayExpansion
+let exportRemoveDecayEcho = formatSettings[DEFAULT_FORMAT].removeDecayEcho
 let exportRemoveTomSweeps = formatSettings[DEFAULT_FORMAT].removeTomSweeps
 let exportMergeMicroNotes = formatSettings[DEFAULT_FORMAT].mergeMicroNotes
 let exportSplitReattacks = formatSettings[DEFAULT_FORMAT].splitReattacks
@@ -584,6 +602,8 @@ function loadFormatSettings(formatId) {
   exportPedalStyle = fs.pedalStyle
   exportTimingHumanizeMs = fs.timingHumanizeMs
   exportRemoveDelay = fs.removeDelay
+  exportRemoveDelayExpansion = fs.removeDelayExpansion
+  exportRemoveDecayEcho = fs.removeDecayEcho
   exportRemoveTomSweeps = fs.removeTomSweeps
   exportMergeMicroNotes = fs.mergeMicroNotes
   exportSplitReattacks = fs.splitReattacks
@@ -617,6 +637,8 @@ function captureFormatSettings(formatId = activeFormat) {
   fs.pedalStyle = exportPedalStyle
   fs.timingHumanizeMs = exportTimingHumanizeMs
   fs.removeDelay = exportRemoveDelay
+  fs.removeDelayExpansion = exportRemoveDelayExpansion
+  fs.removeDecayEcho = exportRemoveDecayEcho
   fs.removeTomSweeps = exportRemoveTomSweeps
   fs.mergeMicroNotes = exportMergeMicroNotes
   fs.splitReattacks = exportSplitReattacks
@@ -1129,6 +1151,8 @@ function measureShortTrack(file, songNo, options) {
       song: songNo,
       seconds: SHORT_TRACK_CHECK_SECONDS,
       removeDelay: options.removeDelay,
+      removeDelayExpansion: options.removeDelayExpansion,
+      removeDecayEcho: options.removeDecayEcho,
       removeTomSweeps: options.removeTomSweeps,
       mergeMicroNotes: options.mergeMicroNotes,
       splitReattacks: options.splitReattacks,
@@ -1711,6 +1735,7 @@ async function collectState(formatId = DEFAULT_FORMAT) {
       tempo: playback.tempo,
       bass: playback.bass,
       delay: playback.delay,
+      decayEcho: playback.decayEcho,
       microMerge: playback.microMerge,
       tomSweeps: playback.tomSweeps,
       expression: playback.expression,
@@ -2016,13 +2041,21 @@ function handleAutoAdvance(body) {
 
 /**
  * 抽出時の音符整理（ディレイ除去・下降スイープ除去・微小音符の融合・同音再アタックの分割・音量上昇による同音分割）を変更して保存する。
- * removeDelay / removeTomSweeps / mergeMicroNotes / splitReattacks / riseSplit（真偽値）と riseSplitMode（'A' | 'B' | 'C'）の
- * うち指定されたもの（複数可）を更新する。
+ * removeDelay（2chディレイ除去のマスター）/ removeDelayExpansion（拡張音源も対象）/ removeDecayEcho（同一ch内の減衰ディレイ）/ removeTomSweeps / mergeMicroNotes /
+ * splitReattacks / riseSplit（真偽値）と riseSplitMode（'A' | 'B' | 'C'）のうち指定されたもの（複数可）を更新する。
  */
 function handleNoteEdit(body) {
   const formatId = normalizeFormat(body.format ?? activeFormat)
   loadFormatSettings(formatId)
-  const boolKeys = ['removeDelay', 'removeTomSweeps', 'mergeMicroNotes', 'splitReattacks', 'riseSplit']
+  const boolKeys = [
+    'removeDelay',
+    'removeDelayExpansion',
+    'removeDecayEcho',
+    'removeTomSweeps',
+    'mergeMicroNotes',
+    'splitReattacks',
+    'riseSplit',
+  ]
   let changed = false
   for (const key of boolKeys) {
     if (body[key] == null) continue
@@ -2046,10 +2079,14 @@ function handleNoteEdit(body) {
   if (!changed) {
     return {
       ok: false,
-      error: 'removeDelay / removeTomSweeps / mergeMicroNotes / splitReattacks / riseSplit / riseSplitMode のいずれかを指定してください。',
+      error: 'removeDelay / removeDelayExpansion / removeDecayEcho / removeTomSweeps / mergeMicroNotes / splitReattacks / riseSplit / riseSplitMode のいずれかを指定してください。',
     }
   }
   if (body.removeDelay != null) exportRemoveDelay = body.removeDelay
+  if (body.removeDelayExpansion != null) {
+    exportRemoveDelayExpansion = body.removeDelayExpansion
+  }
+  if (body.removeDecayEcho != null) exportRemoveDecayEcho = body.removeDecayEcho
   if (body.removeTomSweeps != null) exportRemoveTomSweeps = body.removeTomSweeps
   if (body.mergeMicroNotes != null) exportMergeMicroNotes = body.mergeMicroNotes
   if (body.splitReattacks != null) exportSplitReattacks = body.splitReattacks
@@ -2339,6 +2376,8 @@ function buildScore(
     sustainPedal,
     pedalStyle,
     removeDelay,
+    removeDelayExpansion,
+    removeDecayEcho,
     removeTomSweeps,
     mergeMicroNotes,
     splitReattacks,
@@ -2350,7 +2389,7 @@ function buildScore(
     exactLoopRepeats = false,
   },
 ) {
-  const result = { extracted: null, opNotes: null, pedals: [], loop: null, tempo: null, bass: null, delay: null }
+  const result = { extracted: null, opNotes: null, pedals: [], loop: null, tempo: null, bass: null, delay: null, decayEcho: null }
   const format = FORMATS[normalizeFormat(formatId)]
   // ループ回数・フェード・揺らぎは、出力先フォーマットの設定を直接参照する
   const scoreSettings = formatSettings[normalizeFormat(formatId)]
@@ -2383,6 +2422,8 @@ function buildScore(
       song: songNo,
       probeLengths: PROBE_LENGTHS,
       removeDelay,
+      removeDelayExpansion,
+      removeDecayEcho,
       removeTomSweeps,
       mergeMicroNotes,
       splitReattacks,
@@ -2415,6 +2456,8 @@ function buildScore(
           song: probe.song,
           seconds: endSeconds,
           removeDelay,
+          removeDelayExpansion,
+          removeDecayEcho,
           removeTomSweeps,
           mergeMicroNotes,
           splitReattacks,
@@ -2423,6 +2466,7 @@ function buildScore(
         })
       }
       result.delay = raw.delay
+      result.decayEcho = raw.decayEcho
       const firstFrame = raw.notes.length ? raw.notes[0].startFrame : 0
       const introSeconds = Math.max(0, (loopStartFrame - firstFrame) / probe.playHz)
       const periodSeconds = probe.periodFrames / probe.playHz
@@ -2508,6 +2552,8 @@ function buildScore(
     seconds: fallbackSeconds,
     stopOnSilenceFrames: fallbackStopFrames,
     removeDelay,
+    removeDelayExpansion,
+    removeDecayEcho,
     removeTomSweeps,
     mergeMicroNotes,
     splitReattacks,
@@ -2518,6 +2564,7 @@ function buildScore(
   result.tempo = extracted.tempo
   result.bass = extracted.bass
   result.delay = extracted.delay
+  result.decayEcho = extracted.decayEcho
   finalize(
     toOpenPianoNotes(extracted.notes, extracted.playHz, {
       masterVolume,
@@ -2577,6 +2624,8 @@ function handleMidiExport(body) {
       sustainPedal: exportSustainPedal,
       pedalStyle: exportPedalStyle,
       removeDelay: exportRemoveDelay,
+      removeDelayExpansion: exportRemoveDelayExpansion,
+      removeDecayEcho: exportRemoveDecayEcho,
       removeTomSweeps: exportRemoveTomSweeps,
       mergeMicroNotes: exportMergeMicroNotes,
       splitReattacks: exportSplitReattacks,
@@ -2704,6 +2753,8 @@ async function exportFavoriteNsfMidi() {
         sustainPedal: exportSustainPedal,
         pedalStyle: exportPedalStyle,
         removeDelay: exportRemoveDelay,
+        removeDelayExpansion: exportRemoveDelayExpansion,
+        removeDecayEcho: exportRemoveDecayEcho,
         removeTomSweeps: exportRemoveTomSweeps,
         mergeMicroNotes: exportMergeMicroNotes,
         splitReattacks: exportSplitReattacks,
@@ -2955,6 +3006,8 @@ async function handlePlay(body) {
       const measured = measureShortTrack(file, songNo, {
         format: formatId,
         removeDelay: exportRemoveDelay,
+        removeDelayExpansion: exportRemoveDelayExpansion,
+        removeDecayEcho: exportRemoveDecayEcho,
         removeTomSweeps: exportRemoveTomSweeps,
         mergeMicroNotes: exportMergeMicroNotes,
         splitReattacks: exportSplitReattacks,
@@ -3086,6 +3139,8 @@ async function handlePlay(body) {
       sustainPedal: exportSustainPedal,
       pedalStyle: exportPedalStyle,
       removeDelay: exportRemoveDelay,
+      removeDelayExpansion: exportRemoveDelayExpansion,
+      removeDecayEcho: exportRemoveDecayEcho,
       removeTomSweeps: exportRemoveTomSweeps,
       mergeMicroNotes: exportMergeMicroNotes,
       splitReattacks: exportSplitReattacks,
@@ -3218,6 +3273,30 @@ async function handlePlay(body) {
     )
     playback.microMerge = built.extracted?.microMerge ?? null
     playback.tomSweeps = built.extracted?.tomSweeps ?? null
+    playback.decayEcho = built.extracted?.decayEcho
+      ? {
+          enabled: built.extracted.decayEcho.enabled,
+          removedNotes: built.extracted.decayEcho.removedNotes ?? 0,
+          mergedNotes: built.extracted.decayEcho.mergedNotes ?? 0,
+          detectedNotes: built.extracted.decayEcho.detectedNotes ?? null,
+          channels: (() => {
+            const counts = {}
+            for (const e of built.extracted.decayEcho.entries ?? []) counts[e.ch] = (counts[e.ch] ?? 0) + 1
+            return counts
+          })(),
+          delays: (() => {
+            const counts = {}
+            for (const e of built.extracted.decayEcho.entries ?? []) {
+              const k = e.ch + ':' + e.delayFrames
+              counts[k] = (counts[k] ?? 0) + 1
+            }
+            return Object.entries(counts).map(([k, notes]) => {
+              const [ch, d] = k.split(':')
+              return { ch, delayFrames: Number(d), notes }
+            })
+          })(),
+        }
+      : null
     playback.delay = built.delay
       ? {
           enabled: built.delay.enabled,
@@ -3281,6 +3360,7 @@ async function handlePlay(body) {
       tempo: built.tempo,
       bass: playback.bass,
       delay: playback.delay,
+      decayEcho: playback.decayEcho,
       microMerge: playback.microMerge,
       tomSweeps: playback.tomSweeps,
       expression: playback.expression,
@@ -3804,7 +3884,7 @@ server.listen(GUI_PORT, GUI_HOST, () => {
       `  [${f.label}] マスター ${Math.round(fs.masterVolume * 100)}% / ベース ${Math.round(fs.bassVolume * 100)}% / その他 ${Math.round(fs.otherVolume * 100)}% / 長さ ${Math.round(fs.durationScale * 100)}% / しきい値 ${fs.lengthThreshold} 拍 / キー ${keyLabel} / 原曲 ${Math.round(fs.originalVolume * 100)}%`,
     )
     console.log(
-      `         ピアノ表現 ${fs.pianoExpression ? `有効（強弱 ${fs.pianoDynamic} / コントラスト ${fs.pianoContrast > 0 ? '+' : ''}${fs.pianoContrast}% / ペダル ${fs.sustainPedal ? fs.pedalStyle : 'なし'} / 揺らぎ +0〜${fs.timingHumanizeMs}ms）` : '無効'} / ディレイ除去 ${fs.removeDelay ? '有効' : '無効'} / 下降スイープ除去 ${fs.removeTomSweeps ? '有効' : '無効'} / 同音再アタック分割 ${fs.splitReattacks ? '有効' : '無効'} / 音量上昇分割 ${fs.riseSplit ? `有効（方式 ${fs.riseSplitMode}）` : '無効'} / 微小音符融合 ${fs.mergeMicroNotes ? '有効' : '無効'}`,
+      `         ピアノ表現 ${fs.pianoExpression ? `有効（強弱 ${fs.pianoDynamic} / コントラスト ${fs.pianoContrast > 0 ? '+' : ''}${fs.pianoContrast}% / ペダル ${fs.sustainPedal ? fs.pedalStyle : 'なし'} / 揺らぎ +0〜${fs.timingHumanizeMs}ms）` : '無効'} / ディレイ除去 ${fs.removeDelay ? `有効（拡張音源${fs.removeDelayExpansion ? 'も対象' : 'は対象外'}）` : '無効'} / 減衰ディレイ除去 ${fs.removeDecayEcho ? '有効' : '無効'} / 下降スイープ除去 ${fs.removeTomSweeps ? '有効' : '無効'} / 同音再アタック分割 ${fs.splitReattacks ? '有効' : '無効'} / 音量上昇分割 ${fs.riseSplit ? `有効（方式 ${fs.riseSplitMode}）` : '無効'} / 微小音符融合 ${fs.mergeMicroNotes ? '有効' : '無効'}`,
     )
     console.log(
       `         自動曲送り ${fs.autoAdvance ? `有効（シャッフル ${fs.shufflePlay ? '有効' : '無効'} / 効果音除外 ${fs.skipShortTracks ? '有効' : '無効'} / ループ ${fs.loopRepeats} 周）` : '無効'} / フェードアウト ${fs.fadeOut ? `有効（${fs.fadeOutMs}ms）` : '無効'}`,
@@ -3867,7 +3947,9 @@ function printHelp() {
   --length-threshold V  レガートカット対象外のしきい値 0.5〜4 拍（4分音符 = 1。既定: 0.75 = 付点八分音符相当）
   --seconds S         ループ OFF 時に抽出する長さ（秒。既定: 30）
   --probe S           ループ検出に使うエミュレーション長（秒。既定: 120）
-  --no-remove-delay   矩形波2chのディレイ（同じ旋律を遅らせて重ねるエコー）音符を除去しない（既定: 除去する）
+  --no-remove-delay   2chのディレイ（同じ旋律を遅らせて重ねるエコー）音符を除去しない（既定: 除去する）
+  --no-remove-delay-expansion  拡張音源が関わる2chディレイ（拡張同士・拡張とPSGの間）の除去を行わない（矩形波系のペアだけ除去する。既定: 除去する）
+  --no-remove-decay-echo  同一チャンネル内の減衰ディレイ（少し後に同じ音をより小さい音量で弾き直す音符。例: DQ4 曲4）を除去しない（既定: 除去する）
   --no-remove-tom-sweeps  矩形波1・2・三角波の下降スイープ（タム・バスドラ等のドラム／効果音。1〜2 フレーム刻みで下降する短い連続音）を音符から除去しない（既定: 除去する）
   --no-merge-micro-notes  微小な同音ノート（前後どちらか 5 フレーム以下で、再トリガー書き込みなしの音量再立ち上げにより分割された同音継続）を 1 音に融合しない（既定: 融合する）
   --no-split-reattacks  同音の再アタック（再トリガー書き込み・周波数下位レジスタの書き直し・音量上昇。例: ゼルダの同音連打）で音符を分割しない（既定: 分割する）

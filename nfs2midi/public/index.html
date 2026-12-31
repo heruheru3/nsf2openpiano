@@ -124,6 +124,18 @@
           <span class="licenses-l-icon" aria-hidden="true">L</span>
         </button>
       </div>
+      <!-- デスクトップ版（フレームレスウィンドウ）のウィンドウ操作。ブラウザ版では表示しない -->
+      <div id="window-controls" class="window-controls" aria-label="ウィンドウ操作">
+        <button id="window-minimize" class="window-control" type="button" title="最小化" aria-label="最小化">
+          <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M2 6h8" stroke="currentColor" stroke-width="1.2" /></svg>
+        </button>
+        <button id="window-maximize" class="window-control" type="button" title="最大化" aria-label="最大化">
+          <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><rect x="2" y="2" width="8" height="8" /></svg>
+        </button>
+        <button id="window-close" class="window-control close" type="button" title="閉じる" aria-label="閉じる">
+          <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.2" /></svg>
+        </button>
+      </div>
     </header>
 
     <audio id="original-audio" preload="none"></audio>
@@ -376,7 +388,17 @@
             </label>
             <label class="check has-help" data-help="remove-delay">
               <input id="remove-delay-check" type="checkbox" checked />
-              矩形波2chのディレイを除去
+              2chディレイを除去
+              <span class="help-dot" aria-hidden="true">?</span>
+            </label>
+            <label class="check has-help" data-help="remove-delay-expansion">
+              <input id="remove-delay-expansion-check" type="checkbox" checked />
+              拡張音源のディレイも除去
+              <span class="help-dot" aria-hidden="true">?</span>
+            </label>
+            <label class="check has-help" data-help="remove-decay-echo">
+              <input id="remove-decay-echo-check" type="checkbox" checked />
+              減衰ディレイの弾き直しを除去
               <span class="help-dot" aria-hidden="true">?</span>
             </label>
             <label class="check has-help" data-help="split-reattacks">
@@ -511,6 +533,8 @@
             <dd id="st-bass">—</dd>
             <dt>ディレイ除去</dt>
             <dd id="st-delay">—</dd>
+            <dt>減衰ディレイ除去</dt>
+            <dd id="st-decay-echo">—</dd>
             <dt>スイープ除去</dt>
             <dd id="st-sweep">—</dd>
             <dt>微小音符の融合</dt>
@@ -864,10 +888,10 @@
     </template>
 
     <template id="help-tpl-remove-delay">
-      <div class="help-title">矩形波2chのディレイを除去</div>
+      <div class="help-title">2chディレイを除去</div>
       <p class="help-desc">
-        矩形波1・2 の片方が、同じ旋律を数フレーム遅らせて重ねて鳴らす「ディレイ（エコー）」を自動で見つけて取り除きます。
-        ON なら旋律が 1 本になり、OFF なら両方残します。
+        2 つの矩形波チャンネルの片方が、同じ旋律を数フレーム遅らせて重ねて鳴らす「ディレイ（エコー）」を自動で見つけて取り除きます。
+        矩形波1・2 のほか、VRC6 矩形波1・2、MMC5 矩形波1・2 の同一ペアが対象です。ON なら旋律が 1 本になり、OFF なら両方残します。
       </p>
       <figure class="help-figure">
         <svg viewBox="0 0 280 108" role="img" aria-label="ディレイ除去のイメージ">
@@ -903,7 +927,84 @@
         </svg>
         <figcaption>同じ音程・同じ長さの旋律が 4 音以上続き、重なりがあるときだけ除去します。</figcaption>
       </figure>
-      <p class="help-note">OFF のときはディレイを除去せず、矩形波1・2 の両方をそのまま演奏します。</p>
+      <p class="help-note">OFF のときはディレイを除去せず、両方のチャンネルをそのまま演奏します。曲の一部だけディレイの区間があっても、その区間だけを除去します。</p>
+    </template>
+
+    <template id="help-tpl-remove-delay-expansion">
+      <div class="help-title">拡張音源のディレイも除去</div>
+      <p class="help-desc">
+        VRC6 ノコギリ波・FDS・N163 などの拡張音源が関わる 2ch ディレイも自動で見つけて取り除きます。
+        拡張音源同士のペア（VRC6・MMC5・N163 のチャンネル間）だけでなく、拡張音源がメインで PSG がディレイ、PSG がメインで拡張音源がディレイ、という異種音源の間のペアも対象です。
+        曲全体ではなく一部の区間だけディレイの曲でも、一致する区間ごとに除去します（遅延の長さが区間で違ってもそれぞれ検出します）。
+      </p>
+      <figure class="help-figure">
+        <svg viewBox="0 0 280 108" role="img" aria-label="拡張音源のディレイ除去のイメージ">
+          <text x="6" y="12" font-size="10" fill="#a89c88">拡張音源メイン（VRC6 / N163 / FDS 等）</text>
+          <g fill="#e6c07a">
+            <rect x="52" y="22" width="24" height="10" rx="2" />
+            <rect x="86" y="22" width="24" height="10" rx="2" />
+            <rect x="120" y="22" width="24" height="10" rx="2" />
+            <rect x="154" y="22" width="24" height="10" rx="2" />
+            <rect x="188" y="22" width="24" height="10" rx="2" />
+            <rect x="222" y="22" width="24" height="10" rx="2" />
+          </g>
+          <text x="6" y="52" font-size="9" fill="#a89c88">PSG 矩形波（ディレイ）</text>
+          <g fill="#7fb6d9" opacity="0.8">
+            <rect x="68" y="41" width="24" height="10" rx="2" />
+            <rect x="102" y="41" width="24" height="10" rx="2" />
+            <rect x="136" y="41" width="24" height="10" rx="2" />
+            <rect x="170" y="41" width="24" height="10" rx="2" />
+            <rect x="204" y="41" width="24" height="10" rx="2" />
+            <rect x="238" y="41" width="24" height="10" rx="2" />
+          </g>
+          <text x="6" y="64" font-size="9" fill="#a89c88">N163 同士・拡張音源と PSG の間も検出</text>
+          <line x1="8" y1="72" x2="272" y2="72" stroke="#453b2d" stroke-dasharray="3 3" />
+          <text x="6" y="86" font-size="10" fill="#ffd991">ON: 遅れて鳴る側だけ除去 → 旋律は 1 本に</text>
+          <g fill="#e6c07a">
+            <rect x="52" y="91" width="24" height="10" rx="2" />
+            <rect x="86" y="91" width="24" height="10" rx="2" />
+            <rect x="120" y="91" width="24" height="10" rx="2" />
+            <rect x="154" y="91" width="24" height="10" rx="2" />
+            <rect x="188" y="91" width="24" height="10" rx="2" />
+            <rect x="222" y="91" width="24" height="10" rx="2" />
+          </g>
+        </svg>
+        <figcaption>元の旋律が遅延側より大きい音量・先に鳴り始めたチャンネル・短い遅延のものを元として残します。</figcaption>
+      </figure>
+      <p class="help-note">OFF のときは拡張音源が関わるディレイを除去せず、矩形波系の同一ペア（上の「2chディレイを除去」）だけを除去します。三角波は対象外です。</p>
+    </template>
+
+    <template id="help-tpl-remove-decay-echo">
+      <div class="help-title">減衰ディレイの弾き直しを除去</div>
+      <p class="help-desc">
+        同じチャンネル内で、少し遅れて同じ音がより小さい音量で再発音される「減衰ディレイの弾き直し」を自動で見つけて取り除きます。
+        例: ドラゴンクエストIV 曲4 の矩形波1・2 は、9 フレーム後に同じ音を約半分の音量で再アタックします。Natsume 系の曲では 11〜31 フレーム遅れのものも見つかります。
+        元の音と遅れて鳴る側が無音を挟まずに続いている場合は、元の音の終了を遅れて鳴る側の終了まで伸ばして 1 音にします。
+      </p>
+      <figure class="help-figure">
+        <svg viewBox="0 0 280 108" role="img" aria-label="減衰ディレイの弾き直し除去のイメージ">
+          <text x="6" y="12" font-size="10" fill="#a89c88">同じチャンネル（矩形波1 等）に鳴る元の音</text>
+          <g fill="#e6c07a">
+            <rect x="40" y="22" width="34" height="10" rx="2" />
+            <rect x="78" y="22" width="34" height="10" rx="2" />
+            <rect x="116" y="22" width="34" height="10" rx="2" />
+          </g>
+          <text x="6" y="46" font-size="9" fill="#a89c88">減衰する弾き直し（より小さい音量の同音）</text>
+          <g fill="#7fb6d9" opacity="0.7">
+            <rect x="74" y="48" width="20" height="7" rx="2" />
+            <rect x="112" y="48" width="20" height="7" rx="2" />
+            <rect x="150" y="48" width="20" height="7" rx="2" />
+          </g>
+          <line x1="8" y1="64" x2="272" y2="64" stroke="#453b2d" stroke-dasharray="3 3" />
+          <text x="6" y="78" font-size="10" fill="#ffd991">ON: 弱い弾き直しだけ除去 → 元の音を連結</text>
+          <g fill="#e6c07a">
+            <rect x="40" y="84" width="62" height="10" rx="2" />
+            <rect x="106" y="84" width="62" height="10" rx="2" />
+          </g>
+        </svg>
+        <figcaption>音量が同じか上がる同音連打、2 フレーム未満（1 フレーム）の短い装飾音、三角波・波形系は対象外です。同じ遅延のペアが曲中で繰り返される場合だけ除去します。</figcaption>
+      </figure>
+      <p class="help-note">OFF のときは同一チャンネル内の減衰ディレイを除去せず、弾き直しもそのまま演奏します。2chディレイの除去とは独立して切り替えられます。</p>
     </template>
 
     <template id="help-tpl-split-reattacks">
@@ -1079,6 +1180,19 @@
       </figure>
       <p class="help-note">再トリガー書き込みありの同音連打（ゼルダ等）や、前後とも長い同音の連続は融合しません。</p>
     </template>
+
+    <!-- デスクトップ版（フレームレス・透過ウィンドウ）の端でウィンドウサイズを変更するリサイズゾーン。
+         透過ウィンドウでは OS のリサイズ枠が効かないため、8 方向の端 5px を自前で掴む。 -->
+    <div id="window-resize-zones" class="window-resize-zones" aria-hidden="true">
+      <div class="resize-zone" data-dir="n"></div>
+      <div class="resize-zone" data-dir="s"></div>
+      <div class="resize-zone" data-dir="e"></div>
+      <div class="resize-zone" data-dir="w"></div>
+      <div class="resize-zone" data-dir="ne"></div>
+      <div class="resize-zone" data-dir="se"></div>
+      <div class="resize-zone" data-dir="sw"></div>
+      <div class="resize-zone" data-dir="nw"></div>
+    </div>
 
     <script type="module" src="/vendor/html-midi-player.js"></script>
     <script src="/app.js"></script>
