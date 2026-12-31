@@ -1,9 +1,10 @@
-# nfs2openpiano — NSF → OpenPiano 中間アプリ
+# nfs2openpiano — NSF / GBS → OpenPiano
 
-NES の音楽フォーマット **NSF** から、**矩形波1・矩形波2・三角波** の 3 チャンネルの音符を抽出し、
-MCP で接続した **OpenPiano** に送ってピアノで演奏させる中間アプリです。
+NES とゲームボーイの音楽フォーマット **NSF**（`.nsf`）／**GBS**（`.gbs`）から音符を抽出し、
+MCP で接続した **OpenPiano** に送ってピアノで演奏させるアプリです。
 
-- ノイズ（$400C-$400F）と DPCM（$4010-$4013）は使いません。
+- 内蔵 APU の 3 チャンネル（矩形波1・矩形波2・三角波）に加え、NSF の拡張音源（VRC6 / FDS / N163 / MMC5）と GBS の 3 チャンネル（矩形波1・矩形波2・ウェーブ）に対応します。
+- ノイズ（`$400C-$400F`）と DPCM（`$4010-$4013`）は使いません。
 - 抽出した音符は OpenPiano の `play_music` ツールに `notes` タイムライン（JSON）として渡します。
 - MCP サーバーは既定で **stdio** モード（`npx -y openpiano` を子プロセス起動。**OpenPiano リポジトリの clone は不要**）です。
   設定で起動方法を「OpenPiano リポジトリ（`packages/mcp/src/cli.ts`）」に切り替えることもできます。
@@ -11,30 +12,94 @@ MCP で接続した **OpenPiano** に送ってピアノで演奏させる中間�
 - **Electron スタンドアロン版**（`nsf2openpiano.exe`）では、同梱の `openpiano` パッケージを MCP サーバーとして起動するため、
   **Node.js も npx も不要**です（下記「スタンドアロン版（Electron デスクトップアプリ）」）。
 
-## 対応フォーマット（NSF / GBS）
+## 主な機能
 
-左の「1 ファイル」パネルの **NSF / GBS タブ**で切り替えます（将来フォーマットを増やすときは `gui-server.mjs` の `FORMAT_DEFS` に 1 項目足します）。
+- **3 つの使い方**: ブラウザ GUI（ローカルサーバー）／ Electron デスクトップアプリ／コマンドライン CLI
+- **NSF / GBS 対応と形式別設定**: NSF タブと GBS タブを切り替え。音量・抽出オプションなどは形式ごとに `nfs2midi/settings.json`（`formats.nsf` / `formats.gbs`）へ保存
+- **ループ自動検出**: イントロ + ループ本体を連結してシームレスに再生。流しっぱなし再生・自動曲送り・シャッフル再生に対応
+- **音符整理（抽出後の後処理）**: 2ch ディレイ除去（拡張音源含む）、同一チャンネル内の減衰ディレイ除去、下降スイープ除去、微小音符の融合、同音再アタック／音量段階上昇の分割
+- **ピアノ表現**: piano-velocity による自動強弱・サスティンペダル、強弱コントラスト、アタック揺らぎ
+- **GUI**: ファイル一覧・検索・お気に入り、曲の自動送り・シャッフル、縦型／横型ピアノロール、ホバープレビュー、MIDI エクスポート、原曲（NSF / GBS）プレビュー、OpenPiano の背面表示
+- **Electron デスクトップ版**: 透明フレームレス GUI + 背面 OpenPiano ウィンドウ、自前リサイズ、スプラッシュ、配布用ビルド
+
+## 目次
+
+1. [対応フォーマット（NSF / GBS）](#formats)
+2. [動作環境](#requirements)
+3. [セットアップ](#setup)
+4. [スタンドアロン版（Electron デスクトップアプリ）](#electron)
+5. [GUI アプリ（ブラウザ版）](#gui)
+6. [コマンドライン版（CLI）](#cli)
+7. [抽出の仕組み](#extraction)
+8. [ループ検出と流しっぱなし再生（--loop）](#loop)
+9. [ピアノ表現（自動ベロシティ・サスティンペダル）](#expression)
+10. [MIDI エクスポート](#midi-export)
+11. [GUI の表示・補助機能](#gui-extras)
+12. [ファイル構成](#structure)
+13. [制限・注意点](#limitations)
+14. [ライセンス](#license)
+
+## <a id="formats"></a>対応フォーマット（NSF / GBS）
+
+左の「1 ファイル」パネルの **NSF / GBS タブ**で切り替えます（将来フォーマットを増やすときは `nfs2midi/gui-server.mjs` の `FORMAT_DEFS` に 1 項目足します）。
 
 | フォーマット | 拡張子 | 音源 | 抽出チャンネル | 既定ディレクトリ |
 |---|---|---|---|---|
-| NSF | `.nsf` | NES APU（＋拡張音源） | 矩形波1・矩形波2・三角波（＋VRC6/MMC5/FDS/N163） | `--dir`（既定 `nsffile_sample`） |
+| NSF | `.nsf` | NES APU（＋拡張音源） | 矩形波1・矩形波2・三角波（＋VRC6/MMC5/FDS/N163） | `--dir`（既定 `nfs2midi/nsffile_sample`） |
 | GBS | `.gbs` | ゲームボーイ APU | 矩形波1・矩形波2・ウェーブ（ノイズは不使用） | `--gbs-dir`（既定 `Z:\Music\Gameboy`。存在しなければ `gbsfile_sample`） |
 
-- GBS は gbsplay（libgbs）を WebAssembly にビルドしたコア（`gbs-core/` → `vendor/gbs-core/gbs-core.wasm`）で 1 フレーム（70224 サイクル = 59.7275Hz）ずつエミュレーションし、フレーム末の APU 状態（発音・実効レベル・周波数・波形倍率補正）と NRx4 トリガー書き込みから音符を抽出します。ノートオン／オフ判定・後処理（ディレイ除去・微小音符融合・ベース判定・テンポ推定・ピアノ表現・ループ連結・MIDI 書き出し・お気に入り・原曲プレビュー）は NSF と共通ルートです。
+- GBS は gbsplay（libgbs）を WebAssembly にビルドしたコア（`nfs2midi/gbs-core/` → `nfs2midi/vendor/gbs-core/gbs-core.wasm`）で 1 フレーム（70224 サイクル = 59.7275Hz）ずつエミュレーションし、フレーム末の APU 状態（発音・実効レベル・周波数・波形倍率補正）と NRx4 トリガー書き込みから音符を抽出します。ノートオン／オフ判定・後処理（ディレイ除去・微小音符融合・ベース判定・テンポ推定・ピアノ表現・ループ連結・MIDI 書き出し・お気に入り・原曲プレビュー）は NSF と共通ルートです。
 - GBS のループ検出は、NSF と同じフレームグループ比較で見つからない場合にイベント列比較（`detectLoopFromEventSequence`）も使います（開始フレームが ±1 フレーム揺れる曲向け）。
 - GBS のベース／左手はベース判定に従い、ベースがなければウェーブを左手・矩形波を右手にします。
 - 性能: GBS の音符抽出は波形生成を省いたヘッドレス APU + `-O3`/`-flto` の WASM で実行し、ループ検出は 120 秒 → 240 秒を増分エミュレーション（先頭を二重に回さない）し、検出後はプローブの音符を再利用します。曲クリック時は再生リクエストをピアノロール変換より優先します。再生成功時は GUI サーバーのログに `[play] 曲名: 変換 Xms / 送信 Yms / 音符 N` を出力します。
 - 既知の制限: GBS の原曲プレビュー（`/api/audio`）はキーの上下（`--key`）に未対応（原調で再生）。GBS コアの再ビルド: `node gbs-core/build.mjs`（clang の wasm32 ターゲット + wasm-ld が必要）。
-- 再生・音の設定（音量・音の長さ・しきい値・ピアノ表現・ディレイ除去・音符整理・自動曲送り・ループ回数・フェードアウト・キー・原曲音量）は**フォーマット別**に `settings.json` の `formats.<id>`（`nsf` / `gbs`）へ保存します（再生・MIDI 書き出しは曲のフォーマットの設定を使用）。OpenPiano URL / MCP 接続設定だけ全フォーマット共通です。旧フラット形式の `settings.json` は NSF として読み込み、初回だけ GBS にも同じ値をコピーして引き継ぎます。
-- お気に入りはフォーマット別です（`favorites.json` の各項目に `format`。旧データは NSF 扱い）。既存のお気に入りは NSF タブにそのまま残ります。
+- 再生・音の設定（音量・音の長さ・しきい値・ピアノ表現・ディレイ除去・音符整理・自動曲送り・ループ回数・フェードアウト・キー・原曲音量）は**フォーマット別**に `nfs2midi/settings.json` の `formats.<id>`（`nsf` / `gbs`）へ保存します（再生・MIDI 書き出しは曲のフォーマットの設定を使用）。OpenPiano URL / MCP 接続設定だけ全フォーマット共通です。旧フラット形式の `nfs2midi/settings.json` は NSF として読み込み、初回だけ GBS にも同じ値をコピーして引き継ぎます。
+- お気に入りはフォーマット別です（`nfs2midi/favorites.json` の各項目に `format`。旧データは NSF 扱い）。既存のお気に入りは NSF タブにそのまま残ります。
 
-## スタンドアロン版（Electron デスクトップアプリ）
+## <a id="requirements"></a>動作環境
+
+- **Node.js 22.12+ / npx**（ブラウザ GUI・CLI を動かす場合。`npx -y openpiano` の初回ダウンロードにネットワーク接続が必要。2 回目以降は npm のキャッシュを使用）
+- **pnpm**（任意。`pnpm install`・`pnpm gui`・`pnpm play` を使う場合）
+- **OpenPiano リポジトリ**（`../openpiano`）は **必須ではありません**。必要なのは次の場合だけです:
+  - stdio の起動方法を `repo` にする場合（`--openpiano <パス>` または設定画面で「OpenPiano リポジトリ」を選択）
+  - ローカルの OpenPiano Web アプリ（`http://127.0.0.1:5173/`、OpenPiano 側で `pnpm dev`）を開く場合
+  - 内蔵ビューア（`/openpiano/`）を使う場合（OpenPiano 側で `openpiano/dist` をビルドしておく）
+- ブラウザで OpenPiano（公開サイト `https://openpiano.net/?mcp=4177`、またはローカルの `http://127.0.0.1:5173/`）を開いておくこと
+  - ブリッジ `ws://127.0.0.1:4177/ws` に自動接続します（公開サイトは `?mcp=4177` のようにポート番号を指定。`?mcp=1` は現行の公開サイトではポート 1 扱いで接続できない）
+  - dev サーバーが無い場合は、`pnpm build` 済みなら `pnpm mcp:http` が配信する `http://127.0.0.1:4177/` を開けます
+  - 公開サイトを使う場合は、画面右上の「⚙ 設定」で「OpenPiano と接続 URL」を `https://openpiano.net/?mcp=4177` に変更すると「OpenPiano と接続」から直接開けます
+  - 公開サイトからローカルへの接続時に Chrome が「ローカル ネットワーク上のデバイス」へのアクセス許可を求めたら許可してください
+  - ローカルの OpenPiano タブと公開サイトのタブを両方開いていると、ブリッジは focused / visible なタブを選ぶため、公開サイトだけで鳴らしたい場合はローカルのタブを閉じてください
+
+## <a id="setup"></a>セットアップ
+
+```powershell
+git clone https://github.com/heruheru3/nsf2openpiano.git
+cd nfs2openpiano/nfs2midi
+pnpm install
+```
+
+以降のコマンド例は、特に断りがない限り `nfs2midi/` ディレクトリで実行します
+（リポジトリ直下からは `cd nfs2midi`）。このドキュメント内のファイルパスは、リンク以外はリポジトリ直下からの相対パスです。
+
+### クイックスタート
+
+| 使い方 | 起動コマンド（`nfs2midi/` で実行） | 補足 |
+|---|---|---|
+| ブラウザ GUI | `pnpm gui` または `start-gui.bat` | `http://127.0.0.1:5180/` を開く（詳しくは [GUI アプリ](#gui)） |
+| Electron デスクトップ版 | `pnpm start` または `start-electron.bat` | 配布用は `build-win.bat`（詳しくは [スタンドアロン版](#electron)） |
+| CLI | `node nsf2openpiano.mjs --song 1 --seconds 30` | `--dry-run` で抽出だけ確認（詳しくは [コマンドライン版](#cli)） |
+
+- サンプルの NSF は `nfs2midi/nsffile_sample/` に置いてあります（Git 管理外）。
+- Electron 版を配る場合は `build-win.bat`（または `pnpm run pack`）を実行してください。
+
+## <a id="electron"></a>スタンドアロン版（Electron デスクトップアプリ）
 
 `nfs2midi` の GUI だけを Electron デスクトップアプリにしたスタンドアロン版があります。
 OpenPiano の演奏画面は、開発環境では画面下の背面レイヤーの内蔵ビューア（シネマティック表示）、配布版（ポータブル・インストーラ）では背面ウィンドウで開く公開サイト（`https://openpiano.net/?mcp=<MCPポート>`）で表示します。従来どおり別タブの公開サイト（`https://openpiano.net/?mcp=4177`）でも開けます。
 
 ```powershell
-cd E:\jupy_work\qwen_sample_game\nsf2openpiano\nfs2midi
+cd nfs2openpiano/nfs2midi
 pnpm install          # 初回のみ（electron / electron-builder / openpiano を取得）
 pnpm start            # 開発モード: Electron ウィンドウで GUI を起動
 start-electron.bat    # ビルドせずに Electron 版を起動（--debug で DevTools、--check で構文確認のみ）
@@ -46,8 +111,8 @@ build-win.bat         # 配布用ビルド（ダブルクリック可）: dist-e
 - **2 ウィンドウ方式（案2: 透明 GUI ウィンドウ + 背面 OpenPiano ウィンドウ）**:
   - GUI ウィンドウは **フレームレス・透過**（`transparent: true` / `frame: false`）の BrowserWindow です。OS の枠がないので、トップバーがタイトルバー代わり（余白はドラッグ領域）になり、右端に **最小化（−）・最大化（□）・閉じる（×）** の自前コントロールを置きます（`#window-controls`。ブラウザ版では非表示）。
   - **「🎬 OpenPiano を開く」** を押すと、GUI の中に iframe を埋め込むのではなく、**背面の別ウィンドウ**（`frame: false`・`skipTaskbar: true`・タスクバーに出さない）で OpenPiano（`/openpiano/?mcp=...&cinema=1&camera=pov&cinemaAlign=bottom`）を開きます。背面ウィンドウは GUI ウィンドウと同じ内容領域の位置・大きさに同期します（移動・リサイズ・最大化に追従）。
-  - **GUI は常に前面に維持しつつ、タスクバーにも表示**: GUI を背面ウィンドウの子（owned window）にすると Windows のタスクバーから GUI のボタンが消えてしまうため、親子関係は使わず別々のウィンドウにしています。背面ウィンドウが `showInactive()` されたときと、背面ウィンドウがアクティブになったとき（透過部分のクリックで操作したとき）に `mainWindow.moveTop()` を呼んで GUI を前面に戻します。タスクバーには GUI のアイコン（`build/icon.ico`）が表示され、`app.setAppUserModelId('com.nsf2openpiano.desktop')` を設定します。
-  - **背面に開く URL（内蔵ビューア / 公開サイト）**: 開発環境で `openpiano/dist`（OpenPiano Web ビルド）がある場合は、`gui-server.mjs` が配信する `/openpiano/?mcp=<port>&cinema=1&camera=pov&cinemaAlign=bottom` を背面ウィンドウで開きます。**配布版（ポータブル・インストーラ）は openpiano の Web ビルドを持たない**ため、背面ウィンドウには設定の「OpenPiano と接続する URL」（既定は公開サイト `https://openpiano.net/`）に `?mcp=<MCPブリッジのポート>` を付けた URL を開き、**HTTP(S) で公開サイトに接続**します（MCP ブリッジは同梱の openpiano で起動）。内蔵 dist の有無は `/api/state` の `embeddedViewer.available` で判断し、デスクトップ版では dist が無くても「内蔵ビューア利用不可」にせず公開サイトを開きます（ブラウザ版は従来どおり iframe で、dist が無ければ「内蔵ビューア利用不可」）。公開サイトを背面に開く場合も、背面ウィンドウからは GUI サーバー同一オリジンと背面で開いたサイトの同一オリジン内の遷移だけを許可し、外部サイトへの遷移は既定のブラウザで開きます。
+  - **GUI は常に前面に維持しつつ、タスクバーにも表示**: GUI を背面ウィンドウの子（owned window）にすると Windows のタスクバーから GUI のボタンが消えてしまうため、親子関係は使わず別々のウィンドウにしています。背面ウィンドウが `showInactive()` されたときと、背面ウィンドウがアクティブになったとき（透過部分のクリックで操作したとき）に `mainWindow.moveTop()` を呼んで GUI を前面に戻します。タスクバーには GUI のアイコン（`nfs2midi/build/icon.ico`）が表示され、`app.setAppUserModelId('com.nsf2openpiano.desktop')` を設定します。
+  - **背面に開く URL（内蔵ビューア / 公開サイト）**: 開発環境で `openpiano/dist`（OpenPiano Web ビルド）がある場合は、`nfs2midi/gui-server.mjs` が配信する `/openpiano/?mcp=<port>&cinema=1&camera=pov&cinemaAlign=bottom` を背面ウィンドウで開きます。**配布版（ポータブル・インストーラ）は openpiano の Web ビルドを持たない**ため、背面ウィンドウには設定の「OpenPiano と接続する URL」（既定は公開サイト `https://openpiano.net/`）に `?mcp=<MCPブリッジのポート>` を付けた URL を開き、**HTTP(S) で公開サイトに接続**します（MCP ブリッジは同梱の openpiano で起動）。内蔵 dist の有無は `/api/state` の `embeddedViewer.available` で判断し、デスクトップ版では dist が無くても「内蔵ビューア利用不可」にせず公開サイトを開きます（ブラウザ版は従来どおり iframe で、dist が無ければ「内蔵ビューア利用不可」）。公開サイトを背面に開く場合も、背面ウィンドウからは GUI サーバー同一オリジンと背面で開いたサイトの同一オリジン内の遷移だけを許可し、外部サイトへの遷移は既定のブラウザで開きます。
   - **公開サイトの初期カメラ（First person）**: `?camera=pov` などのクエリは OpenPiano の独自パッチなので、公開サイト `openpiano.net` では効きません（未指定と同じ `auto` になります）。そのためデスクトップ版で外部の OpenPiano を背面に開いたときは、読み込み完了後にカメラ切替 UI の **First person**（`#cameras [data-key="pov"]`）を自動で押して初期カメラを合わせます（`applyExternalOpenPianoCamera`。`aria-checked="true"` になるまでリトライ。OpenPiano 側は再生中 `isRendering` の間カメラ切替を無視するため）。ローカルの内蔵ビューア（パッチ入り）は `?camera=pov` で最初から First person です。
   - OpenPiano 表示中はトップバーに不透明な背景を付けます（公開サイトのヘッダーやロゴがトップバーの文字と重なるのを防ぐため。GUI透過モードのときは透ける）。
   - GUI の上半分（トップバー＋4列パネル＋境界ハンドル）は不透明なまま表示され、**それより下の透過部分から背面の OpenPiano がそのまま見えます**。透過部分は **Windows のウィンドウ形状（`BrowserWindow.setShape`）で切り抜いて**いるので（`.topbar`・`.layout`・`#openpiano-boundary`・表示中のヘルプ。ダイアログ表示中は backdrop を含む全画面）、切り抜いた領域は描画されず、**クリックも背面の OpenPiano へそのまま通ります**。GUI 側のボタンやパネル上では通常どおり GUI がクリックを受けます。
@@ -55,7 +120,7 @@ build-win.bat         # 配布用ビルド（ダブルクリック可）: dist-e
   - ウィンドウを移動すると背面 OpenPiano も追従します（トップバーのブランド部分などがドラッグ領域）。最小化すると背面も隠れ、元に戻すと再表示します。「🎬 OpenPiano を隠す」で背面ウィンドウを閉じると形状を解除（`setShape([])`）して通常の GUI ウィンドウに戻ります。GUI を閉じると背面ウィンドウとサーバー・MCP も終了します。
   - GUI透過（不透明度 90%）は透過ウィンドウ上の半透明として機能し、パネル越しに背面の OpenPiano が透けて見えます。
   - ブラウザ版（`http://127.0.0.1:5180/` をブラウザで開く場合）は従来どおり iframe 方式です。デスクトップ版で main が 2 ウィンドウ方式に未対応のまま GUI だけリロードした場合は、自動で iframe 方式にフォールバックします。
-  - 主な実装: `electron/main.mjs`（透明ウィンドウ・背面ウィンドウ・`setShape`・親子関係・IPC）、`electron/preload.cjs`（`isNativeWindow` / `openPianoBackdrop` などの API）、`public/app.js`（`isNativeBackdrop`・`windowShapeRects`・`syncWindowShape`・`bindNativeWindow`）、`public/style.css`（`body.desktop-app` のドラッグ領域・ウィンドウコントロール）、`public/index.html`（`#window-controls`）。
+  - 主な実装: `nfs2midi/electron/main.mjs`（透明ウィンドウ・背面ウィンドウ・`setShape`・親子関係・IPC）、`nfs2midi/electron/preload.cjs`（`isNativeWindow` / `openPianoBackdrop` などの API）、`nfs2midi/public/app.js`（`isNativeBackdrop`・`windowShapeRects`・`syncWindowShape`・`bindNativeWindow`）、`nfs2midi/public/style.css`（`body.desktop-app` のドラッグ領域・ウィンドウコントロール）、`nfs2midi/public/index.html`（`#window-controls`）。
 - 配布用のビルドは **`build-win.bat`**（ダブルクリック）で行います。中身は `pnpm run build:win`（electron-builder）で、
   出力は `dist-electron\` の `nsf2openpiano Setup <版>.exe`（NSIS インストーラ）と `nsf2openpiano-<版>-portable.exe`。
   7z の圧縮レベルは bat が既定で `1`（高速・約 131MB）に設定します（`ELECTRON_BUILDER_COMPRESSION_LEVEL`、0〜9）。
@@ -66,7 +131,7 @@ build-win.bat         # 配布用ビルド（ダブルクリック可）: dist-e
   アプリ本体（`resources/app`）は約 16MB で、配布物の大部分は Electron ランタイム（Chromium）です。
 - 起動すると Electron ウィンドウで GUI が開き、GUI サーバーと同梱 `openpiano` の MCP ブリッジ（既定ポート 4177）を自動で起動します。
   Node.js / npx は不要です（Electron 内蔵の Node 24 を使用）。
-- **起動中の表示**: portable exe は展開に時間がかかるため、展開中はスプラッシュ画像（`build/splash.bmp`、「起動しています…」）を表示します。
+- **起動中の表示**: portable exe は展開に時間がかかるため、展開中はスプラッシュ画像（`nfs2midi/build/splash.bmp`、「起動しています…」）を表示します。
   Electron 起動後も GUI サーバーと MCP ブリッジの準備ができるまで、ウィンドウにローディング画面（アイコン＋スピナー＋「起動しています…（GUI サーバーと MCP ブリッジを準備中）」）を出し、
   準備ができてから GUI 本体に切り替わります。
 - 起動引数（`electron . --dir PATH` または exe に `--dir PATH`）で NSF ディレクトリを指定できます。
@@ -76,7 +141,7 @@ build-win.bat         # 配布用ビルド（ダブルクリック可）: dist-e
   特定のドライブ・フォルダの決め打ちはしません。
 - **OpenPiano は自動では開きません（手動接続）**。画面右上の **「🎬 OpenPiano を開く」** ボタンを押すと、画面全体（全画面）の背面レイヤー（GUI の背景）に OpenPiano 内蔵ビューア（シネマティック表示）が固定され、ローカル MCP ブリッジに自動で接続します。メイン画面は上部に重なり、その下にピアノ画面が見えます。トップバーに表示される **「↗ 別タブ」** を押すと、設定の「OpenPiano と接続する URL」を既定のブラウザで開きます。
 - 設定・お気に入りはユーザーデータディレクトリ（`%APPDATA%\nsf2openpiano\`）に保存します。
-  開発モード（`pnpm start`）で旧来の `nfs2midi\settings.json` / `favorites.json` がある場合は、初回起動時にコピーして引き継ぎます
+  開発モード（`pnpm start`）で旧来の `nfs2midi\nfs2midi/settings.json` / `nfs2midi/favorites.json` がある場合は、初回起動時にコピーして引き継ぎます
   （引き継いだ設定の MCP 起動方法が未設定または `npx` の場合は `embedded`（同梱）に変更）。
   配布版（インストーラ / portable）には個人設定を含めないため、旧設定を引き継ぐ場合は `%APPDATA%\nsf2openpiano\` へコピーしてください。
 - 設定ダイアログの「起動方法（stdio）」に **同梱の OpenPiano（`embedded`）** が加わり、デスクトップ版の既定になっています。
@@ -85,21 +150,21 @@ build-win.bat         # 配布用ビルド（ダブルクリック可）: dist-e
 - 残る制約（ブラウザ版と同じ）: OpenPiano タブの初回クリック（自動再生制限）と、公開サイト → ローカルブリッジの
   「ローカル ネットワーク上のデバイス」許可は必要です。コード署名なしのため、初回起動時に Windows の SmartScreen 警告が出ることがあります（「詳細情報」→「実行」）。
 
-## GUI アプリ（NSF 一覧 → 選択 → 再生）
+## <a id="gui"></a>GUI アプリ（ブラウザ版）
 
 ブラウザで開くローカル GUI アプリも用意しています（Node サーバー + Web UI）。
 
 ```powershell
-cd E:\jupy_work\qwen_sample_game\nsf2openpiano\nfs2midi
+cd nfs2openpiano/nfs2midi
 pnpm gui
 ```
 
-または、付属の起動スクリプトを使えます（`gui-server.mjs` への引数はそのまま渡されます）。
+または、付属の起動スクリプトを使えます（`nfs2midi/gui-server.mjs` への引数はそのまま渡されます）。
 
 - **Windows**: `start-gui.bat` を実行（ダブルクリックでも可）
-  - 引数なしの場合、NSF ディレクトリは 環境変数 `NSF_DIR` → `Z:\Music\nsf_all`（存在すれば）→ 既定（`nsffile_sample`）の順で決まります
+  - 引数なしの場合、NSF ディレクトリは 環境変数 `NSF_DIR` → `Z:\Music\nsf_all`（存在すれば）→ 既定（`nfs2midi/nsffile_sample`）の順で決まります
   - 例: `start-gui.bat --dir C:\path\to\nsf --port 5180`、`set NSF_DIR=D:\nsf && start-gui.bat`
-  - 起動後、**MCP ブリッジの起動を待ってから、設定の「OpenPiano と接続 URL」を既定のブラウザで自動で開きます**（`gui-server.mjs` に `--open-browser` を渡しています。URL が `https://openpiano.net/?mcp=4177` なら公開サイトが開き、npx の初回ダウンロード中でもブリッジ起動後に開くのでタブがすぐ接続します）。内蔵ビューアを使う場合は、自動で開いた別タブの OpenPiano を閉じてから右上の「🎬 OpenPiano を開く」を押してください
+  - 起動後、**MCP ブリッジの起動を待ってから、設定の「OpenPiano と接続 URL」を既定のブラウザで自動で開きます**（`nfs2midi/gui-server.mjs` に `--open-browser` を渡しています。URL が `https://openpiano.net/?mcp=4177` なら公開サイトが開き、npx の初回ダウンロード中でもブリッジ起動後に開くのでタブがすぐ接続します）。内蔵ビューアを使う場合は、自動で開いた別タブの OpenPiano を閉じてから右上の「🎬 OpenPiano を開く」を押してください
 - **sh**: `./start-gui.sh`（`NSF_DIR=/path/to/nsf ./start-gui.sh` で NSF ディレクトリを指定。例: `./start-gui.sh --dir /path/to/nsf --port 5180`）
   - Node.js と npx（npx 起動時）が必要です。起動後に OpenPiano の URL を `xdg-open`（macOS は `open`）で開きます
 
@@ -111,13 +176,13 @@ pnpm gui
   - レイヤー構成: OpenPiano の iframe を **全画面（100vw × 100vh）の背面（GUI の背景）に固定**（`position: fixed; inset: 0; z-index: 0`）します。ウィンドウに固定されるので下部にもくっついたままで、メイン画面（トップバー＋4列パネル、`z-index: 1`）がその上に乗ります。メイン画面の高さは `calc(var(--openpiano-main-bottom) - var(--openpiano-topbar-h))`（トップバーの実測高さは JS が CSS 変数 `--openpiano-topbar-h` に設定）。`body.openpiano-open` で `body` の背景を透明にします。OpenPiano のページは全画面サイズのままレイアウトされ、Cinematic の 21:9 フレームは **幅いっぱいのまま下寄せ**（`cinemaAlign=bottom`）なので、上の黒帯だけが残り、メイン画面の下限から下に OpenPiano の下半分（ピアノの鍵盤・手元）が画面最下端まで見えます。上側（OpenPiano のページ上部）はメイン画面の背後に隠れて表示されません。狭い画面（幅 1079px 以下）ではレイアウトの下に 55vh の余白を設け、スクロールするとピアノが見えます。
   - **メイン画面の高さは可変**: メイン画面と OpenPiano の境界に **境界ハンドル**（画面幅いっぱいの薄い線＋中央のつまみ、`#openpiano-boundary`）があり、上下にドラッグするとメイン画面の下限位置（`--openpiano-main-bottom`）を変更できます。下へドラッグするとメイン画面が大きくなり OpenPiano が縮み、上へドラッグするとメイン画面が小さくなり OpenPiano が広がります。範囲は「トップバー + 220px」〜「画面下端 - 120px」。位置は localStorage（`nsf2openpiano.mainPaneBottom`）に保存され、**ダブルクリックで 50% に戻ります**。ドラッグ中も横型ピアノロールの寸法は自動で再計算されます。
   - 内蔵ビューアは同一オリジンの iframe（`/openpiano/?mcp=<ブリッジポート>&cinema=1&camera=pov&cinemaAlign=bottom`）で、MCP ブリッジに自動で接続し、最初から 21:9 のシネマティックフレーム（Cinematic）・**First person（`pov`）カメラ**・**下寄せ（`cinemaAlign=bottom`）**で表示します。21:9 フレームは横幅いっぱいのまま画面下端にそろい、トランスポート（音量・カメラ・Cinematic など）も画面下端に配置されます。開閉状態は localStorage（`nsf2openpiano.dock`）に記憶します。メイン画面の下に見えている OpenPiano 側のトランスポートもそのまま操作できます（カメラは OpenPiano 内のメニューで変更可能。リロードすると `camera=pov` に戻ります）。
-  - 表示先は `gui-server.mjs` が配信する `/openpiano/` 配下の **`openpiano/dist`**（OpenPiano リポジトリの web ビルド。`openpiano` で `pnpm --filter @openpiano/web exec vite build --base=/openpiano/` を実行して生成）です。公開サイト `https://openpiano.net` は `X-Frame-Options: DENY` / CSP `frame-ancestors 'none'` を返すため iframe には直接埋め込めません。
+  - 表示先は `nfs2midi/gui-server.mjs` が配信する `/openpiano/` 配下の **`openpiano/dist`**（OpenPiano リポジトリの web ビルド。`openpiano` で `pnpm --filter @openpiano/web exec vite build --base=/openpiano/` を実行して生成）です。公開サイト `https://openpiano.net` は `X-Frame-Options: DENY` / CSP `frame-ancestors 'none'` を返すため iframe には直接埋め込めません。
   - OpenPiano 表示中はトップバーの「🎬 OpenPiano を隠す」ボタンの右に、接続状態（`接続済み` など）、**「↗ 別タブ」**（設定の「OpenPiano と接続する URL」を開く）、**「⟳ 再読込」**（内蔵ビューアの再読み込み）が表示されます。「🎬 OpenPiano を隠す」を押すと背面レイヤーを隠し、メイン画面を全画面に戻します（隠しても iframe は維持されるので、次に開くとすぐ復帰します）。
   - 上半分に縮んだメイン画面では、各パネルの中身がパネル内スクロールになります。横型ピアノロールも上半分の高さに合わせて `refreshSmallRollConfig()` で再計算されます（縦型は毎フレーム実寸を読むので自動追従）。
   - `openpiano/dist/index.html` が無い環境では、ブラウザ版は接続状態に「内蔵ビューア利用不可」と表示します（Electron デスクトップ版は背面ウィンドウで公開サイトを開きます）。`NSF2OP_OPENPIANO_DIST` でビルド済みディレクトリを指定できます。
   - **別タブとの併用に注意**: 公開サイトの OpenPiano タブと内蔵ビューアが同時に MCP ブリッジへ接続すると、トップバーの接続状態が「接続済み（タブ 2）— 別タブを閉じて」になり、再生の送信先が別タブになることがあります。内蔵ビューアを使うときは別タブの OpenPiano を閉じてください。
   - OpenPiano のソースには、初期シネマティック用の `?cinema=1` クエリ、シネマティックフレームを横幅いっぱいのまま下寄せにする `?cinemaAlign=bottom`（横長画面のみ。`#player.cinema.cinema-bottom` で `--cinema-y` を `100dvh - 100vw * 9 / 21` にし、`#scene` を `align-self: end`、`.transport` は `transform: none`）、初期カメラを指定する `?camera=<view>`（`pov` = First person / `auto` / `treble` / `bass` / `touch` / `level` / `intimate`。未指定・不明な値は従来どおり `auto`、モーション軽減時は `treble`）、`/openpiano/` サブパス配信でも曲のディープリンク（`/openpiano/piece/...`）・パーマリンクが動くようにするベースパス対応を入れてあります（`apps/web/src/main.ts`・`apps/web/src/ui/chrome.ts`・`apps/web/src/style.css`）。
-- 画面右上の **「⚙ 設定」** ボタンで設定ダイアログを開き、次の MCP 接続系の設定を変更できます（`settings.json` に保存）。
+- 画面右上の **「⚙ 設定」** ボタンで設定ダイアログを開き、次の MCP 接続系の設定を変更できます（`nfs2midi/settings.json` に保存）。
   - **OpenPiano と接続 URL**: トップバーの「↗ 別タブ」で開く URL。プリセットボタンでローカル（`http://127.0.0.1:5173/`）と公開サイト（`https://openpiano.net/?mcp=4177`）を切り替え可能。
     公開サイトは `?mcp=<ポート>`（既定 4177）を付けるとローカルの MCP ブリッジ（`ws://127.0.0.1:4177/ws`）に接続するので、ローカルの OpenPiano Web アプリを立てずに演奏できます（MCP サーバー/ブリッジ自体はローカルに必要）。
     公開サイトの現行版は `?mcp=` の後ろを接続先ポートとして扱うため、`?mcp=1` はポート 1 扱い（`ws://127.0.0.1:1/ws`）になり接続できません。`?mcp=4177` を指定してください。
@@ -132,11 +197,11 @@ pnpm gui
   - 「保存して適用」で保存し、MCP 設定が変わったときは自動で再接続します。「既定に戻す」で既定値に戻します。ダイアログ内に現在の接続状態（接続済み・タブ数など）を表示します。
   - URL を変えた後は、新しい URL で OpenPiano のタブを開き直してください。
 - 画面右上の **`midi💾`** ボタン（MIDI 出力）は既定で**非表示**です。画面右上の **「⚙ 設定」→「MIDI 出力」** の
-  **「`midi💾` ボタンを表示する」** チェックをオンにすると表示されます（チェックは即時保存され、`settings.json` の `midiOut` に保存されます）。下記「MIDI エクスポート」。
+  **「`midi💾` ボタンを表示する」** チェックをオンにすると表示されます（チェックは即時保存され、`nfs2midi/settings.json` の `midiOut` に保存されます）。下記「MIDI エクスポート」。
 - 画面右上の **「⚙ 設定」の右にある小さな `L` ボタン**で、**ライセンス・クレジット**をオーバーレイ表示できます（「✕ 閉じる」・背景クリック・Esc で閉じます）。
-  - `GET /api/licenses` が `THIRD-PARTY-NOTICES.md` を JSON（`{ ok, markdown }`）で返し、GUI が簡易 Markdown 変換して `<dialog id="licenses-popup">` に表示します（初回取得後はキャッシュ）。
-  - `THIRD-PARTY-NOTICES.md` には、同梱ライブラリ（@xromdev/nsf ほか、openpiano 1.1.1（CLI / MCP サーバー）、html-midi-player、@magenta/music、tone、gbsplay 等）に加え、**OpenPiano 内蔵ビューア（web ビルド）と同梱アセット**の表記を収録しています：OpenPiano（MIT）、Accurate-Salamander Grand Piano V6.3 音源（CC BY 3.0）、内蔵クラシック MIDI 332 曲（CC BY-SA 3.0 DE）、3D ハンドベースメッシュ（CC0 1.0）、フォント DM Sans / Newsreader（OFL-1.1）、web ビルドの JS 依存（three = MIT、lucide = ISC、mediabunny = MPL-2.0、@vercel/analytics = MIT）の全文。
-  - 配布版（Electron）では `THIRD-PARTY-NOTICES.md` は `extraResources` で `resources/` に同梱され、サーバーがそれを読みます（開発時は `nfs2midi/THIRD-PARTY-NOTICES.md`）。
+  - `GET /api/licenses` が `nfs2midi/THIRD-PARTY-NOTICES.md` を JSON（`{ ok, markdown }`）で返し、GUI が簡易 Markdown 変換して `<dialog id="licenses-popup">` に表示します（初回取得後はキャッシュ）。
+  - `nfs2midi/THIRD-PARTY-NOTICES.md` には、同梱ライブラリ（@xromdev/nsf ほか、openpiano 1.1.1（CLI / MCP サーバー）、html-midi-player、@magenta/music、tone、gbsplay 等）に加え、**OpenPiano 内蔵ビューア（web ビルド）と同梱アセット**の表記を収録しています：OpenPiano（MIT）、Accurate-Salamander Grand Piano V6.3 音源（CC BY 3.0）、内蔵クラシック MIDI 332 曲（CC BY-SA 3.0 DE）、3D ハンドベースメッシュ（CC0 1.0）、フォント DM Sans / Newsreader（OFL-1.1）、web ビルドの JS 依存（three = MIT、lucide = ISC、mediabunny = MPL-2.0、@vercel/analytics = MIT）の全文。
+  - 配布版（Electron）では `nfs2midi/THIRD-PARTY-NOTICES.md` は `extraResources` で `resources/` に同梱され、サーバーがそれを読みます（開発時は `nfs2midi/THIRD-PARTY-NOTICES.md`）。
 - **トップバー**は **「♪ NSF / GBS → OpenPiano」のタイトルのみ**で、サブタイトル（「ゲーム音楽（NSF・GBS）をピアノで演奏」）は表示しません。ロゴ（36px）・タイトル（22px）・余白を詰めて、トップバーの高さを約 53px（1440×900 時・旧 81px）に抑え、その分をパネルの高さに使います（OpenPiano 表示時の `--openpiano-topbar-h` も実測で自動追従）。
 - 使い方: **1. NSF ファイルを選択 → 2. 曲を選択 → 3. ▶ 再生**
   - 曲を**シングルクリックで選択＋再生**できます（「▶ 再生」ボタンでも可）。
@@ -175,7 +240,7 @@ pnpm gui
   - 上部の「ディレクトリ」欄の **「読込」ボタン**を押すと、Windows のフォルダ選択ダイアログ（エクスプローラー風）が開き、
     選んだディレクトリを NSF を探すディレクトリとして読み込みます（キャンセル時は変更しません。
     サーバー側 `POST /api/dir/pick` が PowerShell の `FolderBrowserDialog` を開きます）。
-    パスを直接入力して `Enter` でも変更できます（既定: `nsffile_sample/`。相対パスは `nfs2midi/` 基準、絶対パスも可）。
+    パスを直接入力して `Enter` でも変更できます（既定: `nfs2midi/nsffile_sample/`。相対パスは `nfs2midi/` 基準、絶対パスも可）。
   - 「ループ再生（自動検出）」が ON なら、ループを検出して「イントロ + ループ本体 × 10 周」を
     送信前に連結して再生します（周回のつなぎ目はシークなしでそのまま）。連結後の曲末まで弾いて停止すると、
     自動で先頭から再生し直して繰り返します（OFF なら「長さ」秒を 1 回再生）。
@@ -196,7 +261,7 @@ pnpm gui
     `configure_player({ volume })` で出力音量を現在値から 0 まで段階的に下げ（既定 800ms、4 段階・二乗カーブ）、
     新しい曲を送る／一時停止した後に元の音量へ戻します。一時停止（トグル）では行いません。
     再生パネルの「曲の切り替え・停止時にフェードアウト」チェックと「フェードアウト ms」（0〜2000）で変更できます
-    （`POST /api/fade`、`settings.json` の `fadeOut` / `fadeOutMs`。変更は次の切り替え・停止から反映）。
+    （`POST /api/fade`、`nfs2midi/settings.json` の `fadeOut` / `fadeOutMs`。変更は次の切り替え・停止から反映）。
   - 再生パネルの**シークバー**（0:00〜曲長）をドラッグすると、任意の位置へシークできます
     （`/api/control` の `seek` アクション。ループ曲は連結後の全長がシーク範囲になります。
     「一時停止」中はその位置で停止したまま、「停止」後は先頭に戻り、「▶ 再生」でループ監視も再開します）。
@@ -210,7 +275,7 @@ pnpm gui
   - **「ピアノ表現を自動調整」** チェック（**既定 ON**）と
     **強弱（ppp〜fff、既定 mf）**・**ペダル**（**既定 OFF・チェックなし**）・**スタイル（dry / classical / romantic / wet、GUI 既定 dry）**・
     **アタック揺らぎ（ヒューマナイズ、0〜100ms、既定 10ms）** で、
-    取り込んだ [piano-velocity](vendor/piano-velocity) による自動ベロシティを有効にします（ペダルはチェックを入れたときだけ付けます）。
+    取り込んだ [piano-velocity](nfs2midi/vendor/piano-velocity) による自動ベロシティを有効にします（ペダルはチェックを入れたときだけ付けます）。
     - ベロシティはフレーズの山・拍・音高・音価・跳躍・反復などから 1〜127 で決め直し、
       0〜1 に変換して**マスター音量**（0〜1）を掛けて送信します（ベース声部は `role: "bass"` として渡し、
       それ以外は同時発音の最高音を旋律として推定）。
@@ -231,32 +296,32 @@ pnpm gui
     - **強弱コントラスト**: スライダー（-30%〜+30%・5%刻み、**既定 0%**）で、選んだ「強弱」プリセット（`dynamic`）の center を基準に velocity の変化幅を `(1 + pianoContrast/100)` 倍します。
       マイナスで変化幅が小さく（平坦に）、プラスで大きく（メリハリを強く）なります。0 は piano-velocity の出力そのまま。
       例: `mf`（center 76）で velocity 100 の音は +30% で 107、-30% で 93（1..127 にクランプ）。
-      ピアノ表現がオンのときだけ有効で、変更時は再生中の曲へ即時再適用されます。設定は `settings.json` の `pianoContrast` に保存されます。
+      ピアノ表現がオンのときだけ有効で、変更時は再生中の曲へ即時再適用されます。設定は `nfs2midi/settings.json` の `pianoContrast` に保存されます。
     - **アタック揺らぎ（ヒューマナイズ）**: スライダー（0〜100ms、**既定 10ms**）で、ベース以外の音符のアタック時刻を
       現在位置から後ろ（+方向）のみ、0〜この範囲で決定的に（固定シード）ずらします。ベース（`bass` 判定されたチャンネルの音符）は動かしません。
       同時和音の各音のアタックが微妙にずれるため、人間らしい揺らぎが出るとともに、OpenPiano の
       「同時押しで手が届かない」判定（30ms 以内の同時グループ）も緩和されます。0 で無効。ピアノ表現がオンのときだけ有効で、
-      変更時は再生中の曲へ即時再適用されます。設定は `settings.json` の `timingHumanizeMs` に保存されます。
+      変更時は再生中の曲へ即時再適用されます。設定は `nfs2midi/settings.json` の `timingHumanizeMs` に保存されます。
   - **「2chディレイを除去」** チェック（**既定 ON**）で、
     2 つの矩形波チャンネルの片方が同じ旋律を数フレーム遅らせて重ねて鳴らすディレイ（エコー）の音符を自動で除去します
     （下記「ディレイ（エコー）音符の除去」）。矩形波1・2 のほか、VRC6 矩形波1・2、MMC5 矩形波1・2 の同一ペアが対象です。
-    設定は `settings.json` の `removeDelay` に保存されます。OFF にすると下の拡張音源のスイッチも無効になります。
+    設定は `nfs2midi/settings.json` の `removeDelay` に保存されます。OFF にすると下の拡張音源のスイッチも無効になります。
   - **「拡張音源のディレイも除去」** チェック（**既定 ON**）で、
     拡張音源が関わる 2ch ディレイも対象にします（拡張音源同士のペア、拡張音源がメインで PSG がディレイ／PSG がメインで拡張音源がディレイの異種間ペア）。
     VRC6 ノコギリ波・FDS・N163 を含むトーン系チャンネルの全組み合わせ（三角波は対象外）から、一致する区間ごとに除去します。
-    OFF なら従来どおり矩形波系の同一ペアだけを除去します。設定は `settings.json` の `removeDelayExpansion` に保存されます。
+    OFF なら従来どおり矩形波系の同一ペアだけを除去します。設定は `nfs2midi/settings.json` の `removeDelayExpansion` に保存されます。
   - **「減衰ディレイの弾き直しを除去」** チェック（**既定 ON**）で、
     同じチャンネル内で少し遅れて同じ音がより小さい音量で再発音される「減衰ディレイの弾き直し」を除去します
     （下記「同一チャンネル内の減衰ディレイ（弾き直し）の除去」）。例: ドラゴンクエストIV 曲4 の矩形波1・2 は
-    9 フレーム後に同じ音を約半分の音量で再アタックします。設定は `settings.json` の `removeDecayEcho` に保存されます。
+    9 フレーム後に同じ音を約半分の音量で再アタックします。設定は `nfs2midi/settings.json` の `removeDecayEcho` に保存されます。
     2ch ディレイの除去とは独立して切り替えられます。
   - **「矩形波・三角波の下降スイープを除去」** チェック（**既定 ON**）で、タム・バスドラなどのドラム／効果音として
     1〜2 フレーム刻みで下降する矩形波1・2・三角波の短い連続音を音符から取り除きます
-    （下記「矩形波・三角波の下降スイープ（タム・バスドラ等）の除去」）。設定は `settings.json` の `removeTomSweeps` に保存されます。
+    （下記「矩形波・三角波の下降スイープ（タム・バスドラ等）の除去」）。設定は `nfs2midi/settings.json` の `removeTomSweeps` に保存されます。
   - **「同音の再アタックを分割」** チェック（**既定 ON**）で、
     同じ高さの再トリガー書き込み・周波数下位レジスタの書き直し・単発の音量ジャンプ（例: The Legend of Zelda の同音連打）を
     別々の音符として分割するか選べます。OFF にすると同音の再アタックは 1 音としてつながります
-    （音程が変わるときや無音からの発音では分割します）。設定は `settings.json` の `splitReattacks` に保存されます。
+    （音程が変わるときや無音からの発音では分割します）。設定は `nfs2midi/settings.json` の `splitReattacks` に保存されます。
   - **「音量の段階上昇による同音分割」** チェック（**既定 ON**）と **方式（A / B / C、既定 C）** で、
     複数フレームかけて音量が上がるのを同音の再アタックとみなして分割するか（rise 分割）を選べます。
     上の「同音の再アタックを分割」とは**独立した設定**です（包含しません）。
@@ -266,10 +331,10 @@ pnpm gui
     - 例: Majin Eiyuuden Wataru Gaiden 曲2 の `3→5→7→9`（3 フレーム）は A/B/C すべてで分割、
       Final Fantasy 1 の `4→5→…→11`（+1 が 6 フレーム）は A で分割されず、
       曲 2 などの `1,2,1,2`（4 フレーム）は C でのみ分割されません。チェックを外すと rise 分割を一切行いません。
-    - 設定は `settings.json` の `riseSplit`（真偽値）・`riseSplitMode`（`"A"` / `"B"` / `"C"`）に保存されます。
+    - 設定は `nfs2midi/settings.json` の `riseSplit`（真偽値）・`riseSplitMode`（`"A"` / `"B"` / `"C"`）に保存されます。
   - **「微小な同音ノートを1音に融合」** チェック（**既定 ON**）で、
     再トリガー書き込みなしの音量再立ち上げで分割された微小な同音ノート（前後どちらか 5 フレーム以下）を
-    直前の同音ノートに融合します（下記「微小な同音ノートの融合」）。設定は `settings.json` の `mergeMicroNotes` に保存されます。
+    直前の同音ノートに融合します（下記「微小な同音ノートの融合」）。設定は `nfs2midi/settings.json` の `mergeMicroNotes` に保存されます。
   - 上の 9 項目（「ピアノ表現を自動調整」「2chディレイを除去」「拡張音源のディレイも除去」「減衰ディレイの弾き直しを除去」「矩形波・三角波の下降スイープを除去」
     「同音の再アタックを分割」「音量の段階上昇による同音分割」と「方式」「微小な同音ノートを1音に融合」）には
     **「?」マーク付きの図解ヘルプ**があります。
@@ -310,7 +375,7 @@ pnpm gui
       （再生メッセージ・状態カードには「N 周 + X 秒後にフェードアウト」と表示されます）。
       ループが見つからない単発曲は、30 秒などでぶつ切りにせず、**曲の終わり（全チャンネルが無音になってから 8 秒）まで**
       再生してから次の曲へ進みます（抽出の上限は 10 分。曲の終わり + 8 秒で打ち切るので速い）
-    - 設定は `settings.json`（`autoAdvance` / `shufflePlay` / `skipShortTracks` / `loopRepeats`）に保存されます
+    - 設定は `nfs2midi/settings.json`（`autoAdvance` / `shufflePlay` / `skipShortTracks` / `loopRepeats`）に保存されます
       （`POST /api/auto-advance`）。変更は次の再生から反映されます。
     - 停止ボタンで自動曲送りも止まります（曲末の自動送りと停止が同時に起きても、停止後に次の曲は鳴りません）。
       停止後も再生キューは残るので、前へ／次へで隣の曲を選べます（自動曲送りは OFF 扱いで 1 曲再生）
@@ -325,7 +390,7 @@ pnpm gui
   - 「キー（半音）」スライダー（-12〜+12、**既定 0 = 原調**）で、OpenPiano に送る音符の音高を一律に上下（トランスポーズ）できます。
     強弱・ペダルは元のキーで計算してから送信直前にピッチだけをシフトするため、キーを変えても強弱・ペダルの結果は変わりません。
     シフト後に OpenPiano の有効範囲（A0〜C8 = MIDI 21〜108）を外れる音は送信されません。
-    設定は `settings.json` の `keyTranspose` に保存され、変更時は再生中の曲へ即時再適用されます。
+    設定は `nfs2midi/settings.json` の `keyTranspose` に保存され、変更時は再生中の曲へ即時再適用されます。
   - マスター音量・ベース音量・その他の音量・音の長さ倍率・しきい値のスライダーは、`change`（ドラッグ終了）時に**即時適用**します。
     再生中（または一時停止中）の曲と同じ曲がロードされている場合、`POST /api/reapply` が同じ曲を新しい設定で
     送り直し、元の位置へシークして再生状態を保ちます（再送の間、約 1 秒ほど音が止まります）。
@@ -340,11 +405,11 @@ pnpm gui
 
 | オプション | 説明 |
 |---|---|
-| `--dir PATH` | NSF を探すディレクトリ（既定: `nsffile_sample`） |
+| `--dir PATH` | NSF を探すディレクトリ（既定: `nfs2midi/nsffile_sample`） |
 | `--port N` | GUI サーバーのポート（既定: 5180） |
 | `--openpiano DIR` | OpenPiano リポジトリのパス（stdio の repo 起動用。指定した場合は起動方法を repo にする。既定: `../openpiano`） |
 | `--mcp-launch M` | stdio の起動方法: `npx`（`npx -y openpiano`・clone 不要・既定）または `repo`（OpenPiano リポジトリの `packages/mcp/src/cli.ts`） |
-| `--openpiano-url U` | トップバーの「↗ 別タブ」で開く OpenPiano の URL（起動時は `settings.json` より優先。既定: `http://127.0.0.1:5173/`） |
+| `--openpiano-url U` | トップバーの「↗ 別タブ」で開く OpenPiano の URL（起動時は `nfs2midi/settings.json` より優先。既定: `http://127.0.0.1:5173/`） |
 | `--open-browser` | 起動後（MCP ブリッジの起動待ちの後）に OpenPiano の URL を既定のブラウザで開く（`start-gui.bat` / `start-gui.sh` はこれを付けて起動） |
 | `--seconds S` | ループ OFF 時に抽出する長さ（既定: 30） |
 | `--probe S` | ループ検出に使うエミュレーション長（秒。未指定時は 120 秒 → 見つからなければ 240 秒） |
@@ -365,37 +430,18 @@ pnpm gui
 | `--duration-scale V` | 音の長さ倍率 0.1〜2（duration に掛ける倍率。既定: 0.65 = 65%） |
 | `--length-threshold V` | レガートカット対象外のしきい値 0.5〜4 拍（4分音符 = 1。既定: 0.75 = 付点八分音符相当） |
 | `--timing-humanize MS` | アタック揺らぎ（ヒューマナイズ、ms 0〜100。既定: 10。ベース以外の音符を後ろに 0〜+MS 揺らす） |
-| `--key N` | キーの上下（半音、-12〜12 の整数。既定: 0 = 原調。`settings.json` があればそちらを優先） |
+| `--key N` | キーの上下（半音、-12〜12 の整数。既定: 0 = 原調。`nfs2midi/settings.json` があればそちらを優先） |
 
 ```powershell
 # 例: ディレクトリとポートを指定して起動
 node gui-server.mjs --dir nsffile_sample --port 5180
 ```
 
-## 前提
+## <a id="cli"></a>コマンドライン版（CLI）
 
-- Node.js 22.12+ / npx（`npx -y openpiano` の初回ダウンロードにネットワーク接続が必要。2 回目以降は npm のキャッシュを使用）
-- OpenPiano リポジトリ（`../openpiano`）は **必須ではありません**。必要なのは次の場合だけです:
-  - stdio の起動方法を `repo` にする場合（`--openpiano <パス>` または設定画面で「OpenPiano リポジトリ」を選択）
-  - ローカルの OpenPiano Web アプリ（`http://127.0.0.1:5173/`、OpenPiano 側で `pnpm dev`）を開く場合
-  - 公開サイト `https://openpiano.net/?mcp=4177` を使う場合は、nfs2midi 単体（＋ npx の openpiano パッケージ）で動作します
-- ブラウザで OpenPiano（公開サイト `https://openpiano.net/?mcp=4177`、またはローカルの `http://127.0.0.1:5173/`）を開いておくこと
-  - ブリッジ `ws://127.0.0.1:4177/ws` に自動接続します（公開サイトは `?mcp=4177` のようにポート番号を指定。`?mcp=1` は現行の公開サイトではポート 1 扱いで接続できない）
-  - dev サーバーが無い場合は、`pnpm build` 済みなら `pnpm mcp:http` が配信する `http://127.0.0.1:4177/` を開けます
-  - 公開サイトを使う場合は、画面右上の「⚙ 設定」で「OpenPiano と接続 URL」を `https://openpiano.net/?mcp=4177` に変更すると「OpenPiano と接続」から直接開けます
-  - 公開サイトからローカルへの接続時に Chrome が「ローカル ネットワーク上のデバイス」へのアクセス許可を求めたら許可してください
-  - ローカルの OpenPiano タブと公開サイトのタブを両方開いていると、ブリッジは focused / visible なタブを選ぶため、公開サイトだけで鳴らしたい場合はローカルのタブを閉じてください
+### 使い方
 
-## セットアップ
-
-```powershell
-cd E:\jupy_work\qwen_sample_game\nsf2openpiano\nfs2midi
-pnpm install
-```
-
-## 使い方
-
-`nsffile_sample/` に置いてある NSF を自動で使います（引数省略時は最初の `.nsf`）。
+`nfs2midi/nsffile_sample/` に置いてある NSF を自動で使います（引数省略時は最初の `.nsf`）。
 
 ```powershell
 # 曲1（ドラゴンクエスト オープニング）を 30 秒分抽出して OpenPiano で再生
@@ -419,7 +465,7 @@ node nsf2openpiano.mjs "nsffile_sample/Dragon Warrior [Dragon Quest] (1986-05-27
 node nsf2openpiano.mjs --song 1 --seconds 30 --http http://127.0.0.1:4177/mcp
 ```
 
-### オプション
+### CLI のオプション
 
 | オプション | 説明 |
 |---|---|
@@ -460,67 +506,13 @@ node nsf2openpiano.mjs --song 1 --seconds 30 --http http://127.0.0.1:4177/mcp
 | `--http URL` | 既存の OpenPiano MCP HTTP サーバーに接続（例: `http://127.0.0.1:4177/mcp`） |
 | `--wait S` | ブラウザタブの接続を待つ秒数。既定 8 |
 
-## ループ検出と流しっぱなし再生（`--loop`）
-
-NSF の曲は通常ループしますが、OpenPiano 自体にはループ再生機能がありません（曲末に達すると停止します）。
-`--loop` を付けると、中間アプリが NSF のループ周期を自動検出し、**送信前に「イントロ + ループ本体 × 3 周」を
-連結した譜面**を作って `play_music` で送ります（周回数は `--loop-repeats N` で変更できます）。OpenPiano はシークなしでそのまま連結後の譜面を弾くので、
-ループのつなぎ目（周回の境界）は切れません。連結後の曲末まで弾いて停止したら、
-`control_playback(restart)` で先頭から再生し直して繰り返します（リピートは設定した周回数ごと）。
-
-### ループ検出の仕組み（`src/loop-detect.mjs`）
-
-NSFPlay のループ検出（書き込みストリームを一定時間比較し、過去に同じパターンが現れるかを見る。
-代替アルゴリズムはチャンネル別・マスク付き）の考え方を、抽出した音符のイベント列向けに調整しています。
-
-1. `--probe` 秒をエミュレーションし、音符を抽出する（8000Hz 観測・音声は作らない）。
-   未指定時は **120 秒 → 見つからなければ 240 秒**の順に試す（短い周期は 120 秒で速く、周期 100 秒超の長いループは 240 秒で拾い、
-   240 秒までに曲が終わって無音になる曲は 120 秒の時点で拾う）
-2. 音符のオンセット（フレームごとに鳴り始めた「チャンネル + 音程」の組）を 1 グループとする列を作る
-3. 曲の末尾 30 秒（NSFPlay の `DETECT_TIME` 既定に相当。曲がプローブ長より前に終わって無音になる場合は
-   最後の音符の位置を末尾とする）の検証区間の N グループが、
-   M グループ前と 98% 以上一致する**最小の M** をループ 1 周期（イベント数）とする
-   - 音量エンベロープを毎フレーム書き換えるドライバや、フレーム境界の丸め揺らぎ、周期が数フレーム揺れる曲でも
-     音符イベント列なら安定して一致する
-   - ドライバによってまれに音符が欠けるため、数% のミスは許容する（既定 0.98）
-4. 1 グループずつ過去に遡り、周期性が成り立つ限界をループ開始（イントロ終端）とする
-5. ループ長は複数周の平均から求める（周期のフレーム揺れ対策）
-6. 検出した「イントロ + ループ本体」を、送信前に 10 周分連結する（`buildLoopedNotes`）
-   - 周回・イントロ境界で、同じチャンネルの前の音符が次の音符と重なる場合は、次の音符の開始時刻で終端をクリップ
-   - OpenPiano の上限 20,000 音を超える場合は、収まるように周回数を自動で減らす（最低 1 周）
-7. 常駐ウォッチャーが 50ms ごとに `get_player_state` を取得し、連結後の曲末（duration 付近）で停止したのを
-   検知したら `control_playback({ action: 'restart' })` で先頭から再生し直す
-8. 別の曲がロードされたら終了する。Ctrl+C でも終了する
-
-ループが検出できなかった場合（曲末で終わる曲・短すぎる曲など）は、指定秒数の譜面を送り、
-曲末で停止したのを検知して先頭から再生し直します。
-
-### 動作確認結果（`--probe 120` でも検出できた曲。既定は 120→240 秒の段階試行）
-
-| NSF | 曲 | 周期 | イントロ | 一致率 | 連結後の音数（10 周） |
-|---|---|---|---|---|---|
-| Dragon Warrior [Dragon Quest] | song 1 | 31.999s | 9.63s | 100.0% | 1,843 音 |
-| Dragon Warrior III | song 13 | 67.714s | 5.20s | 98.1% | 4,587 音 |
-| Dragon Warrior IV | song 13 | 53.898s | 3.07s | 100.0% | 9,874 音 |
-| Castlevania 3 JP（VRC6） | song 1 | 49.853s | 0.82s | 100.0% | 16,480 音（上限内） |
-
-### ループのつなぎ目について（制限）
-
-- ループ本体 10 周分は 1 つの連続した譜面として送るので、**周回のつなぎ目はシークなしで切れません**。
-- 10 周分を最後まで弾き切ったあと（曲末で停止したあと）に先頭から再生し直すため、
-  **10 周に 1 回だけ**、停止〜再スタートの間に短い間が入ります（OpenPiano に曲末ループ機能がないため）。
-- OpenPiano の音符上限（20,000 音）に収まるよう、音数の多い曲は 10 周より少ない周回数になります
-  （連結後の音数は再生メッセージに表示されます）。
-- 周期がプローブ長より長い曲（目安: プローブ秒 − 30 秒を超える周期。既定の最大 240 秒なら約 210 秒）は検出できません。
-  `--probe` を増やしてください。
-
-## 抽出の仕組み
+## <a id="extraction"></a>抽出の仕組み
 
 1. [`@xromdev/nsf`](https://www.npmjs.com/package/@xromdev/nsf) の `NsfPlayer` で NSF の音楽ドライバを 6502 上で実行し、
    APU と拡張音源（`@xromdev/apu`）を 1 フレームずつ進めます（音声は作らないので 8000Hz で観測）。
 2. フレーム末の **チップの実際の状態**（スイープ適用後の period、ハードウェア／定音量の実効レベル、
    長さカウンタ・リニアカウンタ・スイープミュートによる発音可否など）を記録し、前フレームと比較して音符を作ります
-   （`src/extract.mjs`）。書き込み列を解釈する方式ではないため、DQ2〜4 のような特殊なドライバ
+   （`nfs2midi/src/extract.mjs`）。書き込み列を解釈する方式ではないため、DQ2〜4 のような特殊なドライバ
    （毎フレーム `$4000` を書き換える、同じフレーム内で `$4003` の後に `$4000` を書く、
    `$4003` を書かず音量で再アタックする、スイープを使う など）でも正しく抽出できます。
 
@@ -571,7 +563,7 @@ NSF ヘッダの `expansion` に応じて、以下のチャンネルを自動で
 ### マスターピッチの推定と音名の補正
 
 曲の発音中フレームの音程（半音）の小数部を全チャンネル分集め、A4=440Hz からのずれ（チューニングオフセット）を
-円周平均で推定します（`src/extract.mjs` の `estimateTuning`）。ずれが 25 セント（0.25 半音）以上あり、
+円周平均で推定します（`nfs2midi/src/extract.mjs` の `estimateTuning`）。ずれが 25 セント（0.25 半音）以上あり、
 推定が信頼できる（円周平均の集中度 0.5 以上・サンプル 60 以上）曲は、**マスターピッチがずれている曲**とみなします。
 
 - 例: **Ys II** は A4 ≈ 448Hz（+31 セント）。音程テーブルが高めのため、ノートオン時の 1 点だけで音名を丸めると、
@@ -622,7 +614,7 @@ NSF ヘッダの `expansion` に応じて、以下のチャンネルを自動で
 2 つのチャンネルのうち片方が、もう片方と同じ旋律を数フレーム遅らせて重ねて鳴らすディレイ（エコー）の曲があります
 （例: The Legend of Zelda 曲1、SD Gundam - Gachapon Senshi 3 曲20、Final Fantasy III 曲1、Wai Wai World 曲1 など）。
 そのまま抽出すると同じ旋律が 2 重にずれて鳴り、OpenPiano では弾きにくく濁るため、
-**遅れて鳴っている側（ディレイ側）の音符を自動で除去**します（`src/extract.mjs` の `detectDelayNotes` /
+**遅れて鳴っている側（ディレイ側）の音符を自動で除去**します（`nfs2midi/src/extract.mjs` の `detectDelayNotes` /
 `removeDelayNotes`、抽出直後・ベース判定・テンポ推定の前に適用）。
 
 - 対象（`removeDelayExpansion` が ON のとき）: 三角波・GBS の wave を除くトーン系チャンネルの**全ペア**
@@ -671,7 +663,7 @@ NSF ヘッダの `expansion` に応じて、以下のチャンネルを自動で
 （例: ドラゴンクエストIV 曲4 の矩形波1・2 は 9 フレーム後に同じ音を約半分の音量で再アタック、
 Dora Dora Dora の矩形波1・2 は 18 フレーム遅れ、Moon Crystal は 9 フレーム、Asmik-kun Land は 28→14 フレーム）。
 
-**遅れて鳴る側の音符を自動で除去**します（`src/extract.mjs` の `detectDecayEchoNotes` /
+**遅れて鳴る側の音符を自動で除去**します（`nfs2midi/src/extract.mjs` の `detectDecayEchoNotes` /
 `removeDecayEchoNotes`、2ch ディレイ除去の後・ベース判定の前に適用）。
 
 - 判定条件（`DECAY_ECHO_DEFAULTS`）:
@@ -697,7 +689,7 @@ Dora Dora Dora の矩形波1・2 は 18 フレーム遅れ、Moon Crystal は 9 
 Nintendo World Cup 曲1、Ike Ike! Nekketsu Hockey-bu 曲4、World Champ 曲1 の三角波のバスドラ 6 音下降など）。
 そのまま抽出すると下降の各段が 1 音ずつの音符になり、メロディでもベースでもない細かい音列が大量に混ざるため、
 **音符列から自動で除去**します
-（`src/extract.mjs` の `removeTomSweepNotes`、抽出直後・微小音符の融合・ディレイ除去・ベース判定の前に適用）。
+（`nfs2midi/src/extract.mjs` の `removeTomSweepNotes`、抽出直後・微小音符の融合・ディレイ除去・ベース判定の前に適用）。
 
 - 仕組み: FF3 は `$4005=0x85` のハードウェアスイープで APU に周期を増加させ（1 フレームごとに下降）、
   River City Ransom などは `$4002`/`$4006` を 1〜2 フレームごとに書き換えるソフトウェアスイープで下降させます。
@@ -730,7 +722,7 @@ Nintendo World Cup 曲1、Ike Ike! Nekketsu Hockey-bu 曲4、World Champ 曲1 �
 一部のドライバ（例: Yoshi's Cookie 曲1）は、1 つの音符を「短い頭（3〜5 フレーム）＋本体」に分け、
 頭の終わりで再トリガー書き込み（`$4003`/`$4007` 等）をせずに `$4000`/`$400C` の音量だけを上げ直して
 本体を鳴らします。`detectNotesFromApu` はこれを「音量だけの再アタック（`startReason: 'levelJump'`）」として
-2 音に分割するため、`src/extract.mjs` の `mergeMicroNotes` で 1 音に融合します
+2 音に分割するため、`nfs2midi/src/extract.mjs` の `mergeMicroNotes` で 1 音に融合します
 （抽出直後・ディレイ除去・ベース判定・テンポ推定の前に適用）。
 
 - 対象: 同じチャンネル・同じ音高・隙間 0 フレーム（`prev.endFrame === cur.startFrame`）で、
@@ -772,12 +764,66 @@ Nintendo World Cup 曲1、Ike Ike! Nekketsu Hockey-bu 曲4、World Champ 曲1 �
   `POST /api/note-edit { riseSplit: false }` とします。方式は GUI の方式セレクト、CLI の `--rise-split-mode A|B|C`、
   `POST /api/note-edit { riseSplitMode: 'A' }` で変更します
 
-### ピアノ表現（自動ベロシティ・サスティンペダル）
+## <a id="loop"></a>ループ検出と流しっぱなし再生（`--loop`）
 
-自作モジュール **piano-velocity**（`vendor/piano-velocity/`、依存なし）をそのまま呼び出して使います
-（元は `tool_sample/piano-velocity/` にあったものを vendor として取り込み）。
+NSF の曲は通常ループしますが、OpenPiano 自体にはループ再生機能がありません（曲末に達すると停止します）。
+`--loop` を付けると、中間アプリが NSF のループ周期を自動検出し、**送信前に「イントロ + ループ本体 × 3 周」を
+連結した譜面**を作って `play_music` で送ります（周回数は `--loop-repeats N` で変更できます）。OpenPiano はシークなしでそのまま連結後の譜面を弾くので、
+ループのつなぎ目（周回の境界）は切れません。連結後の曲末まで弾いて停止したら、
+`control_playback(restart)` で先頭から再生し直して繰り返します（リピートは設定した周回数ごと）。
 
-- 入口: `src/piano-expression.mjs` の `applyPianoExpression(opNotes, sourceNotes, options)`
+### ループ検出の仕組み（`nfs2midi/src/loop-detect.mjs`）
+
+NSFPlay のループ検出（書き込みストリームを一定時間比較し、過去に同じパターンが現れるかを見る。
+代替アルゴリズムはチャンネル別・マスク付き）の考え方を、抽出した音符のイベント列向けに調整しています。
+
+1. `--probe` 秒をエミュレーションし、音符を抽出する（8000Hz 観測・音声は作らない）。
+   未指定時は **120 秒 → 見つからなければ 240 秒**の順に試す（短い周期は 120 秒で速く、周期 100 秒超の長いループは 240 秒で拾い、
+   240 秒までに曲が終わって無音になる曲は 120 秒の時点で拾う）
+2. 音符のオンセット（フレームごとに鳴り始めた「チャンネル + 音程」の組）を 1 グループとする列を作る
+3. 曲の末尾 30 秒（NSFPlay の `DETECT_TIME` 既定に相当。曲がプローブ長より前に終わって無音になる場合は
+   最後の音符の位置を末尾とする）の検証区間の N グループが、
+   M グループ前と 98% 以上一致する**最小の M** をループ 1 周期（イベント数）とする
+   - 音量エンベロープを毎フレーム書き換えるドライバや、フレーム境界の丸め揺らぎ、周期が数フレーム揺れる曲でも
+     音符イベント列なら安定して一致する
+   - ドライバによってまれに音符が欠けるため、数% のミスは許容する（既定 0.98）
+4. 1 グループずつ過去に遡り、周期性が成り立つ限界をループ開始（イントロ終端）とする
+5. ループ長は複数周の平均から求める（周期のフレーム揺れ対策）
+6. 検出した「イントロ + ループ本体」を、送信前に 10 周分連結する（`buildLoopedNotes`）
+   - 周回・イントロ境界で、同じチャンネルの前の音符が次の音符と重なる場合は、次の音符の開始時刻で終端をクリップ
+   - OpenPiano の上限 20,000 音を超える場合は、収まるように周回数を自動で減らす（最低 1 周）
+7. 常駐ウォッチャーが 50ms ごとに `get_player_state` を取得し、連結後の曲末（duration 付近）で停止したのを
+   検知したら `control_playback({ action: 'restart' })` で先頭から再生し直す
+8. 別の曲がロードされたら終了する。Ctrl+C でも終了する
+
+ループが検出できなかった場合（曲末で終わる曲・短すぎる曲など）は、指定秒数の譜面を送り、
+曲末で停止したのを検知して先頭から再生し直します。
+
+### 動作確認結果（`--probe 120` でも検出できた曲。既定は 120→240 秒の段階試行）
+
+| NSF | 曲 | 周期 | イントロ | 一致率 | 連結後の音数（10 周） |
+|---|---|---|---|---|---|
+| Dragon Warrior [Dragon Quest] | song 1 | 31.999s | 9.63s | 100.0% | 1,843 音 |
+| Dragon Warrior III | song 13 | 67.714s | 5.20s | 98.1% | 4,587 音 |
+| Dragon Warrior IV | song 13 | 53.898s | 3.07s | 100.0% | 9,874 音 |
+| Castlevania 3 JP（VRC6） | song 1 | 49.853s | 0.82s | 100.0% | 16,480 音（上限内） |
+
+### ループのつなぎ目について（制限）
+
+- ループ本体 10 周分は 1 つの連続した譜面として送るので、**周回のつなぎ目はシークなしで切れません**。
+- 10 周分を最後まで弾き切ったあと（曲末で停止したあと）に先頭から再生し直すため、
+  **10 周に 1 回だけ**、停止〜再スタートの間に短い間が入ります（OpenPiano に曲末ループ機能がないため）。
+- OpenPiano の音符上限（20,000 音）に収まるよう、音数の多い曲は 10 周より少ない周回数になります
+  （連結後の音数は再生メッセージに表示されます）。
+- 周期がプローブ長より長い曲（目安: プローブ秒 − 30 秒を超える周期。既定の最大 240 秒なら約 210 秒）は検出できません。
+  `--probe` を増やしてください。
+
+## <a id="expression"></a>ピアノ表現（自動ベロシティ・サスティンペダル）
+
+自作モジュール **piano-velocity**（`nfs2midi/vendor/piano-velocity/`、依存なし）をそのまま呼び出して使います
+（元は `nfs2midi/tool_sample/piano-velocity/` にあったものを vendor として取り込み）。
+
+- 入口: `nfs2midi/src/piano-expression.mjs` の `applyPianoExpression(opNotes, sourceNotes, options)`
 - **ベロシティ**: `assignPianoVelocities()` に拍単位（`time / beatSeconds`、`duration / beatSeconds`）で渡して
   1〜127 のベロシティを得る。`role: 'bass'` はベース判定されたチャンネルの音符に付ける。
   強弱プリセットは `dynamic`（既定 `mf`）、`seed` 固定・`humanize: 2`。拍子は 4/4 固定。
@@ -799,13 +845,13 @@ Nintendo World Cup 曲1、Ike Ike! Nekketsu Hockey-bu 曲4、World Champ 曲1 �
 - OpenPiano の `play_music` に `pedals` を渡すと、MIDI の CC64 としてペダルが付く。
 - 無効時（`pianoExpression: false` / `enabled: false`）は従来の velocity のまま、ペダルなし。
 
-### MIDI エクスポート
+## <a id="midi-export"></a>MIDI エクスポート
 
-画面右上の **`midi💾`** ボタンは既定で**非表示**です。**「⚙ 設定」→「MIDI 出力」** のチェックをオンにすると表示されます（`POST /api/midi-out` `{ midiOut: boolean }` で保存。`settings.json` の `midiOut`）。表示されているときは、選択中の曲を標準 MIDI ファイル（SMF Format 1、`.mid`）として保存できます。
+画面右上の **`midi💾`** ボタンは既定で**非表示**です。**「⚙ 設定」→「MIDI 出力」** のチェックをオンにすると表示されます（`POST /api/midi-out` `{ midiOut: boolean }` で保存。`nfs2midi/settings.json` の `midiOut`）。表示されているときは、選択中の曲を標準 MIDI ファイル（SMF Format 1、`.mid`）として保存できます。
 OpenPiano には接続せず、GUI サーバーが譜面を生成してバイナリを返します（`POST /api/midi`）。
 
 - 内容は「そのときの設定で OpenPiano に送る譜面」と同じです。適用される設定: **キー（半音）**・音の長さ（倍率）・カット対象外の長さ・
-  ピアノ表現（強弱・サスティンペダル）・ディレイ除去・**ループ再生チェックと長さ（秒）**（`settings.json` の現在値）。
+  ピアノ表現（強弱・サスティンペダル）・ディレイ除去（2ch・拡張音源・減衰ディレイ）・**ループ再生チェックと長さ（秒）**（`nfs2midi/settings.json` の現在値）。
 - ループ再生が ON でループを検出できた場合は、再生時と同じく「設定したループ回数（既定 3 周）+ フェード用の余分」を連結した譜面を書き出します（上限 20,000 音）。
   OFF またはループ未検出のときは「長さ」の秒数ぶんを書き出します。
 - 構成: Format 1。Track 0（コンダクター）= タイトル・テンポ（推定 BPM）・拍子 4/4。
@@ -819,9 +865,13 @@ OpenPiano には接続せず、GUI サーバーが譜面を生成してバイナ
 - API: `POST /api/midi` `{ path, song, loop, seconds }` → 成功時は `Content-Type: audio/midi` のバイナリ
   （`Content-Disposition: attachment`、`X-Midi-Filename` に UTF-8 URL エンコードしたファイル名）。
   失敗時は 400 + `{ ok: false, error }`。
-- **お気に入り（NSF）の一括 MIDI 書き出し**: `node gui-server.mjs --dir "Z:\Music\nsf_all" --export-favorites-midi` で、`favorites.json` の NSF お気に入りをすべて `midi_out/` に書き出して終了します（HTTP サーバーは起動しません）。設定は現在の NSF の設定（`settings.json` の `formats.nsf`）を使い、**アタック揺らぎ（timingHumanizeMs）は 0**・**フェードアウトなしでループ 2 周のみ**（`exactLoopRepeats`）を適用します。ループを検出できない曲は曲末（無音 + 8 秒）まで書き出します。ファイル名は `<タイトル> - Song N.mid`（同じ名前は上書き、バッチ内の重複は連番）。
+- **お気に入り（NSF）の一括 MIDI 書き出し**: `node gui-server.mjs --dir "Z:\Music\nsf_all" --export-favorites-midi` で、`nfs2midi/favorites.json` の NSF お気に入りをすべて `nfs2midi/midi_out/` に書き出して終了します（HTTP サーバーは起動しません）。設定は現在の NSF の設定（`nfs2midi/settings.json` の `formats.nsf`）を使い、**アタック揺らぎ（timingHumanizeMs）は 0**・**フェードアウトなしでループ 2 周のみ**（`exactLoopRepeats`）を適用します。ループを検出できない曲は曲末（無音 + 8 秒）まで書き出します。ファイル名は `<タイトル> - Song N.mid`（同じ名前は上書き、バッチ内の重複は連番）。
 - ピアノロールのプレビュー用に `GET /api/midi?path=...&song=...&seconds=12` も同じバイナリを返します
   （`loop` 未指定は OFF、`seconds` 未指定は 30）。
+
+## <a id="gui-extras"></a>GUI の表示・補助機能
+
+再生・プレビューまわりの補助機能をまとめています。
 
 ### GUI 透過（不透明度 90%）
 
@@ -839,11 +889,11 @@ OpenPiano には接続せず、GUI サーバーが譜面を生成してバイナ
 - OFF にすると、その時点で表示中のプレビューも閉じて選択中の曲の表示に戻り、OFF のあいだはホバーしてもプレビューを取得・表示しません。
 - 状態は localStorage（`nsf2openpiano.hoverPreview`、`'1'`/`'0'`）に保存され、次回起動時も復元されます。
 
-### 原曲（NSF の音）の再生
+### 原曲（NSF / GBS の音）の再生
 
 画面右上の **「原曲」** ボタン（「プレビュー」の右）で、選択中の曲を NES の音のまま再生できます。
 
-- 同梱の NSF エミュレータ（`@xromdev/nsf` の `renderNsf`）でサーバー側が波形を作り、WAV（16bit PCM モノラル・44100Hz）として返します
+- 同梱のエミュレータ（NSF: `@xromdev/nsf` の `renderNsf`、GBS: `gbs-core` の WebAssembly コア）でサーバー側が波形を作り、WAV（16bit PCM モノラル・44100Hz）として返します
   （`GET /api/audio?path=...&song=...&seconds=...`）。外部の NSF プレイヤーや追加のバイナリは不要です。
 - ボタンはトグルです。押すと原曲、もう一度押すとピアノに戻ります。
   切り替え時は再生を止めず、**ピアノをミュート**して原曲を同じ位置から鳴らします。
@@ -853,7 +903,7 @@ OpenPiano には接続せず、GUI サーバーが譜面を生成してバイナ
 - 再生位置は、ループ情報を使って譜面の位置を 1 周ぶんに畳んで合わせます
   （イントロ＋ループの途中から始めても原曲の対応する位置から鳴ります）。開始時だけ位置合わせし、再生中は両方を実時間で走らせます。
 - **キー（半音）は原曲にも反映**されます（音程レジスタの周期を補正するのでテンポは変わりません。ノイズ・DMC は対象外）。
-- **「原曲の音量」スライダー**（その他の設定）で原曲全体の音量を調整できます（ピアノ側の音量とは別。`settings.json` の `originalVolume`）。
+- **「原曲の音量」スライダー**（その他の設定）で原曲全体の音量を調整できます（ピアノ側の音量とは別。`nfs2midi/settings.json` の `originalVolume`）。
 - **「原曲のずれ」スライダー**（±2 秒・0.1 秒刻み）で原曲の再生位置を微調整できます
   （＋で原曲を進める、−で遅らせる）。値はブラウザの localStorage（`nsf2openpiano.originalOffset`）に保存されます。
 - レンダリング長は、ループ検出時は譜面と同じ長さぶん（最大 600 秒）、未検出時は 300 秒。ドライバが止まった後の無音は切り落としてから返します。
@@ -890,8 +940,8 @@ OpenPiano には接続せず、GUI サーバーが譜面を生成してバイナ
 
 - ライブラリ: [html-midi-player](https://github.com/cifkao/html-midi-player) の `<midi-visualizer type="piano-roll">`
   （Magenta.js ベース、BSD-2-Clause）。`@magenta/music` や Tone.js を含めて esbuild で 1 ファイルにバンドルした
-  `public/vendor/html-midi-player.js` を読み込みます（`pnpm run build:pianoroll` で再生成。
-  `package.json` の依存: `html-midi-player`、devDependency: `esbuild`）。
+  `nfs2midi/public/vendor/html-midi-player.js` を読み込みます（`pnpm run build:pianoroll` で再生成。
+  `nfs2midi/package.json` の依存: `html-midi-player`、devDependency: `esbuild`）。
 - 曲を選ぶと `GET /api/midi?path=...&song=...&loop=0&seconds=120` で現在の設定（キー・音の長さ・強弱・ペダル・ディレイ除去）を
   適用した先頭 120 秒の MIDI を取得して描画します。曲を切り替えると更新され、設定変更時にも再取得します。
   取得中に前の曲の描画が残らないよう、`clearPianoRollDisplay()` で SVG とペダル帯を消してから読み込み・描画します
@@ -938,40 +988,52 @@ OpenPiano には接続せず、GUI サーバーが譜面を生成してバイナ
   別の曲がロードされているときはメッセージを表示します）。位置は `クリック x 座標 ÷ (px/秒)` で秒に変換し、`/api/control` の `seek` を送ります。
 - 静的な譜面データの描画には html-midi-player を使い、再生位置の追従・ベロシティ色・ペダル帯・カーソル・クリックシークは自前で重ねています。
 
-## ファイル構成
+## <a id="structure"></a>ファイル構成
 
 ```
-nfs2midi/
-├── nsf2openpiano.mjs         NSF → OpenPiano メイン CLI（--loop で流しっぱなし）
-├── gui-server.mjs            GUI アプリのサーバー（API + MCP 常駐 + ループウォッチャー）
-├── electron/                 Electron デスクトップ版
-│   ├── main.mjs              メインプロセス（GUI サーバー起動・ウィンドウ・同梱 openpiano）
-│   └── preload.cjs           preload（ネイティブのフォルダ選択・NSF ディレクトリの記憶）
-├── build/                    Electron ビルド用リソース
-│   ├── icon.ico / icon.png   アプリアイコン（角丸・音符・鍵盤・パルス波）
-│   ├── splash.bmp            portable exe の展開中に表示するスプラッシュ画像
-│   ├── icon-preview.png      アイコンのサイズ別プレビュー
-│   └── make_icon.py          アイコン・スプラッシュ生成スクリプト（Python + Pillow）
-├── build-win.bat             配布用ビルド（electron-builder --win）を実行するバッチ
-├── THIRD-PARTY-NOTICES.md    同梱ライブラリ・OpenPiano 内蔵ビューアとアセットのライセンス表記（GUI の L ボタンから表示）
-├── public/                   GUI アプリの UI（index.html / style.css / app.js）
-│   └── vendor/               html-midi-player のバンドル（html-midi-player.js / html-midi-player.LICENSE）
-├── src/
-│   ├── extract.mjs           NSF のチップ状態（APU＋拡張音源）→ 音符抽出
-│   ├── loop-detect.mjs       NSF のループ周期・開始位置の検出
-│   ├── piano-expression.mjs  piano-velocity による自動強弱・サスティンペダル
-│   ├── midi-export.mjs       OpenPiano 譜面 → 標準 MIDI ファイル（SMF）変換
-│   ├── openpiano-mcp.mjs     OpenPiano MCP クライアント（stdio / HTTP）
-│   ├── extract-notes.mjs     抽出結果の表示・JSON 保存
-│   ├── dump-writes.mjs       APU 書き込みのダンプ（解析用）
-│   ├── inspect-nsf.mjs       NSF ヘッダ表示
-│   └── lib/args.mjs          CLI 引数パーサー・パス解決
-├── vendor/
-│   └── piano-velocity/       ピアノ表現モジュール（piano-velocity: velocity / pedal / midi）
-└── nsffile_sample/           NSF ファイル置き場（サンプル）
+nfs2openpiano/
+├── README.md                 このドキュメント
+├── HANDOFF.md                開発作業の引き継ぎメモ
+├── .gitignore
+└── nfs2midi/
+    ├── nsf2openpiano.mjs         NSF / GBS → OpenPiano メイン CLI（--loop で流しっぱなし）
+    ├── gui-server.mjs            GUI アプリのサーバー（API + MCP 常駐 + ループウォッチャー）
+    ├── package.json / pnpm-lock.yaml
+    ├── start-gui.bat / start-gui.sh    GUI サーバーの起動スクリプト
+    ├── start-electron.bat        Electron 版をビルドせずに起動
+    ├── build-win.bat             配布用ビルド（electron-builder --win）を実行するバッチ
+    ├── electron/                 Electron デスクトップ版
+    │   ├── main.mjs              メインプロセス（GUI サーバー起動・ウィンドウ・同梱 openpiano）
+    │   └── preload.cjs           preload（ネイティブのフォルダ選択・NSF ディレクトリの記憶）
+    ├── build/                    Electron ビルド用リソース
+    │   ├── icon.ico / icon.png   アプリアイコン（角丸・音符・鍵盤・パルス波）
+    │   ├── splash.bmp            portable exe の展開中に表示するスプラッシュ画像
+    │   ├── icon-preview.png      アイコンのサイズ別プレビュー
+    │   └── make_icon.py          アイコン・スプラッシュ生成スクリプト（Python + Pillow）
+    ├── THIRD-PARTY-NOTICES.md    同梱ライブラリ・OpenPiano 内蔵ビューアとアセットのライセンス表記（GUI の L ボタンから表示）
+    ├── public/                   GUI アプリの UI（index.html / style.css / app.js）
+    │   └── vendor/               html-midi-player のバンドル（html-midi-player.js / html-midi-player.LICENSE）
+    ├── src/
+    │   ├── extract.mjs           NSF のチップ状態（APU＋拡張音源）→ 音符抽出
+    │   ├── gbs-extract.mjs       GBS（ゲームボーイ APU）→ 音符抽出
+    │   ├── gbs-core.mjs          gbs-core（WebAssembly）の読み込み・呼び出し
+    │   ├── loop-detect.mjs       NSF / GBS のループ周期・開始位置の検出
+    │   ├── piano-expression.mjs  piano-velocity による自動強弱・サスティンペダル
+    │   ├── midi-export.mjs       OpenPiano 譜面 → 標準 MIDI ファイル（SMF）変換
+    │   ├── openpiano-mcp.mjs     OpenPiano MCP クライアント（stdio / HTTP）
+    │   ├── extract-notes.mjs     抽出結果の表示・JSON 保存
+    │   ├── dump-writes.mjs       APU 書き込みのダンプ（解析用）
+    │   ├── inspect-nsf.mjs       NSF ヘッダ表示
+    │   └── lib/args.mjs          CLI 引数パーサー・パス解決
+    ├── gbs-core/                 GBS コア（gbsplay 由来の C ソース・WASM ビルドスクリプト）
+    ├── vendor/
+    │   ├── gbs-core/             ビルド済み gbs-core.wasm
+    │   └── piano-velocity/       ピアノ表現モジュール（piano-velocity: velocity / pedal / midi）
+    ├── nsffile_sample/           NSF ファイル置き場（サンプル・Git 管理外）
+    └── settings.json / favorites.json   GUI の設定・お気に入り（ローカル・Git 管理外）
 ```
 
-## 制限・注意点
+## <a id="limitations"></a>制限・注意点
 
 - `--loop` なしの場合、抽出は指定した `--seconds` 秒分のぶつ切りです（既定 30 秒）。
   ループさせたい場合は `--loop` を使ってください
@@ -1008,6 +1070,11 @@ nfs2midi/
   （遅延 30 フレーム超・3 音以下のディレイ・同時ユニゾンは対象外です）。
   重なりがないディレイも拾えるようにしたため、全 1,572 NSF の開始曲 10 秒では除去対象が
   69 ファイル・1,221 音から 124 ファイル・2,858 音に増えています（既存の検出が減った曲はありません）。
+- 減衰ディレイ除去（同一チャンネル内）は、3〜45 フレーム後に同じ音をより小さい音量で弾き直すペアが
+  同じ遅延で 2 回以上ある場合に、遅れて鳴る側を除去します。
+  2 フレームの同音連打が 6〜10 フレーム間隔で減衰しながら続く曲（例: Kart Fighter）や、
+  遅延が多様に分散する曲（Ganbare Pennant Race 等）では、意図した連打と機械的に区別できず、除去が残る／過剰になることがあります。
+  意図しない除去がある場合は `--no-remove-decay-echo` か GUI の「減衰ディレイの弾き直しを除去」チェックを OFF にしてください（2ch ディレイの設定とは独立です）。
 - 下降スイープ除去は「矩形波1・2・三角波・隙間なしの連続・各音 2 フレーム以下・1〜2 半音ずつの厳密な下降・3〜16 音」による
   自動判定です。タム・バスドラ以外の下降効果音や、ごく速い下降アルペジオ、三角波のベースの下降も対象になることがあります
   （16 音を超える長い下降グリッサンド・往復アルペジオ・1 段 3 半音以上の急な下降は対象外）。
@@ -1058,3 +1125,10 @@ nfs2midi/
 - フェードアウト有効時、非常に大きな譜面（Ys II 曲1 など）への切り替えで、ブラウザタブとの接続が一時的に切れて
   「No OpenPiano browser tab is connected to the MCP bridge.」になることがありますが、上記の自動復帰（最大 20 秒の再接続待ち）で再生されます。
   フェードアウトは 4 段階・既定 800ms に簡素化しています。
+
+## <a id="license"></a>ライセンス
+
+- このアプリが同梱するライブラリ（@xromdev/nsf・openpiano・html-midi-player・gbsplay ほか）と
+  OpenPiano 内蔵ビューア・アセットのライセンス表記は [`nfs2midi/THIRD-PARTY-NOTICES.md`](nfs2midi/THIRD-PARTY-NOTICES.md) にまとめています
+  （GUI 右上の `L` ボタンからも表示できます）。
+- OpenPiano 本体は別プロジェクトです（このリポジトリには含まれません）。
