@@ -5,6 +5,20 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波と�
 
 ## 【完了したこと】
 
+- **今回の変更: 背面 OpenPiano の自動復旧（Electron デスクトップ版）**
+  - ユーザー報告「起動してから時間が立つと、裏の OpenPiano が消えていることがある」への対策
+  - `nfs2midi/electron/main.mjs`:
+    - 背面ウィンドウの `webPreferences.backgroundThrottling: false`（背面・スリープ復帰後もタイマーや WebSocket の処理が間引かれないようにする）
+    - `render-process-gone`（クラッシュ）・`unresponsive`（応答なし）・`did-fail-load`（本体読み込み失敗）・予期せぬ `closed` を検知し、背面ウィンドウを作り直して開き直す自動復旧 `schedulePianoRecovery` / `recoverPianoWindow`（0.5 秒後、連続時は 3 秒後、5 分に 5 回まで）
+    - 破棄済みの背面ウィンドウへの `openpiano:reload` は作り直して開くよう変更（`reloadPianoWindow` を async 化）。`pianoLastUrl` を保持し、`before-quit` で復旧を止める
+    - `destroyPianoWindow` は破棄中フラグで `closed` を意図的クローズと区別し、復旧タイマーを解除
+  - `nfs2midi/public/app.js`: ネイティブ背面表示中に MCP 接続（`connected`）が 15 秒以上戻らない、かつ `mcp.ready` のとき、自動で背面を再読み込み（クールダウン 30 秒）。`updatePianoDockStatus` から `maybeAutoReloadBackdrop` を呼ぶ
+  - 検証（テスト用 Electron 別インスタンス: `NSF2OP_PORT=5197`・`NSF2OP_MCP_PORT=4181`・`NSF2OP_DATA_DIR=%TEMP%\opencode\fade-electron\data`・`--user-data-dir=...\ud3`・CDP 9334、内蔵ビューア `/openpiano/`、後片付け済み。本番 5180/4177 には触れていない）:
+    - 背面ページに CDP `Page.crash` → ログ「[desktop] 背面 OpenPiano を自動復旧します（render-process-gone: crashed）」→ 約 5.5 秒後に `/openpiano/piece/...` へ再遷移し `connected=true tabs=1`
+    - 背面で `window.close()` → ログ「...（closed）」→ 1 秒以内に再作成・`connected=true tabs=1`（最初は `closed` ハンドラで `pianoWindowShown=false` にしてから予約していたため復旧しなかったのを修正済み）
+    - GUI の再読み込みボタン押下後も `piano=true connected=true tabs=1`
+    - 未検証: GUI の自動再読み込み（`maybeAutoReloadBackdrop`）の実時間 15 秒テスト、スリープ復帰の実機テスト
+  - 本番アプリの再起動が必要（コード変更の反映）。未コミット
 - **今回の変更: README を簡潔化し、詳細を DEVELOPMENT.md、更新履歴を HISTORY.md に分離**
   - `README.md` を概要・インストール・使い方・機能説明だけの簡潔版（131 行）に刷新。旧 README の詳細仕様・制限・注意点などは README から外した
   - 旧 README の詳細版を `DEVELOPMENT.md`（1101 行）として保存（対応フォーマット詳細、GUI の全機能説明、GUI/CLI の全オプション、抽出の仕組み、ループ検出、ピアノ表現、MIDI エクスポート、GUI の表示・補助機能、ファイル構成、制限・注意点）。冒頭に README への案内を追加し、ファイル構成ツリーに README.md / DEVELOPMENT.md / HISTORY.md を反映
@@ -948,6 +962,7 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波と�
   - 残る制約: 初回の OpenPiano タブクリック（自動再生制限）と公開サイト → localhost の LNA 許可はブラウザ版と同じ。コード署名なし（SmartScreen 警告）
 
 ## 【未完了のタスク（次に実行するステップ）】
+- **ユーザーに確認してもらう（背面 OpenPiano 自動復旧）**: 起動中の Electron アプリを閉じて起動し直す（GUI サーバー単体の `start-gui.bat` ではなく Electron 版）。OpenPiano を開いたまま長時間放置し、背景の OpenPiano が消えなくなったか確認。復旧が起きたかは起動元コンソールの `[desktop] 背面 OpenPiano を自動復旧します(...)` で確認できる
 - **ユーザーに確認してもらう（減衰ディレイの弾き直し除去）**: 起動中の GUI サーバー（bat）・Electron は旧コードのため停止して再起動（`start-gui.bat` 等）→ GUI タブをリロード → 「音符整理」に「減衰ディレイの弾き直しを除去」チェック（既定 ON）が増える → DQ4 曲4・Dora Dora Dora などで再生し、OFF との違いと状態カード「減衰ディレイ除去」を確認（設定は GUI で切り替えたときに保存。本番 settings.json は未変更）
 - **ユーザーに確認してもらう（形式別設定）**: GUI タブをリロード → NSF タブと GBS タブで音量・キー・ピアノ表現・音符整理・自動曲送り・フェード等のスライダー/チェックが別々の値になり、変更が保存されることを確認。既存設定は両形式にコピーされた状態から開始（初回変更時に settings.json が `formats` 形式で書き出される）
 - **ユーザーに確認してもらう（再生開始の待ち時間）**: ブラウザの GUI タブをリロードして曲をクリックし、体感を確認。まだ長い場合は `%TEMP%\opencode\gui-server.log` の `[play] ... 変換 Xms / 送信 Yms` を見る（送信 ms が大きければ OpenPiano 側のロード時間。ループ回数削減や送信音符数の見直しを検討）

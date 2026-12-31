@@ -4891,6 +4891,36 @@ function togglePianoDock() {
   else openPianoDock()
 }
 
+// デスクトップ版: 背面 OpenPiano の接続が切れたまま戻らないとき、自動で再読み込みする
+const BACKDROP_AUTO_RELOAD_WAIT_MS = 15000
+const BACKDROP_AUTO_RELOAD_COOLDOWN_MS = 30000
+let backdropDisconnectedSince = 0
+let backdropLastAutoReloadAt = 0
+
+function maybeAutoReloadBackdrop(data) {
+  if (!isNativeBackdrop()) return
+  if (!ui.dockOpen || !ui.dockFrameUrl) {
+    backdropDisconnectedSince = 0
+    return
+  }
+  const mcp = (data && data.mcp) || {}
+  // 接続済み・MCP 起動中・MCP 未準備（サーバーが落ちている）のときは再読み込みしても戻らない
+  if (mcp.connected || mcp.connecting || !mcp.ready) {
+    backdropDisconnectedSince = 0
+    return
+  }
+  const now = Date.now()
+  if (!backdropDisconnectedSince) {
+    backdropDisconnectedSince = now
+    return
+  }
+  if (now - backdropDisconnectedSince < BACKDROP_AUTO_RELOAD_WAIT_MS) return
+  if (now - backdropLastAutoReloadAt < BACKDROP_AUTO_RELOAD_COOLDOWN_MS) return
+  backdropLastAutoReloadAt = now
+  backdropDisconnectedSince = 0
+  window.nsf2opDesktop.reloadPianoBackdrop().catch(() => {})
+}
+
 /** 内蔵ビューアのステータス表示（900ms ごとの状態更新から呼ばれる） */
 function updatePianoDockStatus(data) {
   const el = $('openpiano-dock-status')
@@ -4936,6 +4966,7 @@ function updatePianoDockStatus(data) {
     el.textContent = '接続待ち…'
     el.title = 'OpenPiano を読み込み・接続待ちです'
   }
+  if (data) maybeAutoReloadBackdrop(data)
 }
 
 function bindPianoDock() {

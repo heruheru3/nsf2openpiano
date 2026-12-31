@@ -307,6 +307,17 @@ let pianoWindowShown = false
 let appOriginRef = ''
 /** 背面ウィンドウに最後に読み込んだ URL のオリジン（公開サイト内のページ遷移を許可するため） */
 let pianoBackdropOrigin = ''
+/** 背面ウィンドウに最後に読み込んだ URL（予期せず落ちたときの復旧用） */
+let pianoLastUrl = ''
+/** 背面ウィンドウを破棄中か（closed を予期せぬ終了と誤判定しないため） */
+let destroyingPianoWindow = false
+let appQuitting = false
+/** 背面ウィンドウの自動復旧（長時間放置・スリープ復帰などでのクラッシュ対策） */
+let pianoRecoveryTimer = null
+let pianoRecoveryReason = ''
+let pianoRecoveryTimes = []
+const PIANO_RECOVERY_WINDOW_MS = 5 * 60 * 1000
+const PIANO_RECOVERY_MAX = 5
 
 /**
  * 背面ウィンドウに読み込んでよい URL か。
@@ -334,15 +345,51 @@ function syncPianoWindowBounds() {
 }
 
 function destroyPianoWindow() {
+  if (pianoRecoveryTimer) {
+    clearTimeout(pianoRecoveryTimer)
+    pianoRecoveryTimer = null
+  }
   if (pianoWindow && !pianoWindow.isDestroyed()) {
+    destroyingPianoWindow = true
     try {
       pianoWindow.destroy()
     } catch {
       // 既に閉じている
+    } finally {
+      destroyingPianoWindow = false
     }
   }
   pianoWindow = null
   pianoWindowShown = false
+}
+
+/** 背面 OpenPiano が落ちた・閉じられたときに、少し待って自動で開き直す */
+function schedulePianoRecovery(reason) {
+  if (!pianoWindowShown || appQuitting) return
+  pianoRecoveryReason = reason
+  if (pianoRecoveryTimer) return
+  const delay = pianoRecoveryTimes.length >= 2 ? 3000 : 500
+  pianoRecoveryTimer = setTimeout(() => {
+    pianoRecoveryTimer = null
+    recoverPianoWindow()
+  }, delay)
+}
+
+/** 背面ウィンドウを作り直して開き直す（クラッシュ・読み込み失敗・予期せぬ閉鎖の復旧） */
+function recoverPianoWindow() {
+  if (!pianoWindowShown || appQuitting || !pianoLastUrl) return
+  const now = Date.now()
+  pianoRecoveryTimes = pianoRecoveryTimes.filter((t) => now - t < PIANO_RECOVERY_WINDOW_MS)
+  if (pianoRecoveryTimes.length >= PIANO_RECOVERY_MAX) {
+    console.warn(`[desktop] 背面 OpenPiano の自動復旧が上限に達しました（${pianoRecoveryReason}）`)
+    return
+  }
+  pianoRecoveryTimes.push(now)
+  console.warn(`[desktop] 背面 OpenPiano を自動復旧します（${pianoRecoveryReason}）`)
+  const url = pianoLastUrl
+  destroyPianoWindow()
+  pianoWindowShown = true
+  openPianoWindow(url).catch(() => {})
 }
 
 /** 背面 OpenPiano ウィンドウを用意する（まだ無ければ作る） */
@@ -365,7 +412,8 @@ function ensurePianoWindow() {
     maximizable: false,
     fullscreenable: false,
     backgroundColor: '#000000',
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+    // 背面表示中・スリープ復帰後もタイマーや WebSocket の処理が間引かれないようにする
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false },
   })
   // GUI を背面ウィンドウの子（owned window）にすると Windows のタスクバーから GUI のボタンが
   // 消えてしまうため、親子関係は使わずに、背面がアクティブになるたびに GUI を前面へ戻す。
@@ -405,10 +453,27 @@ function ensurePianoWindow() {
       if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(() => {})
     }
   })
+  // 長時間放置・スリープ復帰などでレンダラが落ちたり固まったりしたら自動で作り直す
+  win.webContents.on('render-process-gone', (_event, details) => {
+    if (details && details.reason === 'clean-exit') return
+    schedulePianoRecovery(`render-process-gone: ${(details && details.reason) || 'unknown'}`)
+  })
+  win.on('unresponsive', () => schedulePianoRecovery('unresponsive'))
+  win.webContents.on('did-fail-load', (_event, code, description, _url, isMainFrame) => {
+    if (!isMainFrame || code === -3) return // -3 は読み込み中のキャンセル
+    schedulePianoRecovery(`did-fail-load: ${code} ${description}`)
+  })
   win.on('closed', () => {
+    if (pianoWindow !== win) return
     pianoWindow = null
+    const unexpected = pianoWindowShown && !destroyingPianoWindow && !appQuitting
     pianoWindowShown = false
     pianoBackdropOrigin = ''
+    if (unexpected) {
+      // 閉じられた背面ウィンドウを開き直す（schedulePianoRecovery は表示中フラグを見る）
+      pianoWindowShown = true
+      schedulePianoRecovery('closed')
+    }
   })
   pianoWindow = win
   return win
@@ -445,6 +510,7 @@ function applyExternalOpenPianoCamera(win) {
 /** 背面ウィンドウで OpenPiano を開く */
 async function openPianoWindow(url) {
   if (!isAllowedBackdropUrl(url) || !mainWindowRef || mainWindowRef.isDestroyed()) return { ok: false }
+  pianoLastUrl = url
   try {
     pianoBackdropOrigin = new URL(url).origin
   } catch {
@@ -471,13 +537,21 @@ async function openPianoWindow(url) {
 
 /** 背面ウィンドウを閉じて GUI を通常のウィンドウに戻す */
 function closePianoWindow() {
+  pianoLastUrl = ''
   pianoWindowShown = false
   destroyPianoWindow()
 }
 
-/** 背面ウィンドウを再読み込みする */
-function reloadPianoWindow() {
-  if (pianoWindow && !pianoWindow.isDestroyed()) pianoWindow.webContents.reload()
+/** 背面ウィンドウを再読み込みする（破棄されていれば作り直して開く） */
+async function reloadPianoWindow() {
+  if (!pianoWindowShown || !pianoLastUrl) return false
+  if (pianoWindow && !pianoWindow.isDestroyed()) {
+    pianoWindow.webContents.reload()
+    return true
+  }
+  pianoWindowShown = true
+  const res = await openPianoWindow(pianoLastUrl)
+  return res.ok === true
 }
 
 // ---- フレームレス・透過ウィンドウの自前リサイズ ----
@@ -702,9 +776,9 @@ async function start() {
     closePianoWindow()
     return { ok: true }
   })
-  ipcMain.handle('openpiano:reload', () => {
-    reloadPianoWindow()
-    return { ok: true }
+  ipcMain.handle('openpiano:reload', async () => {
+    const ok = await reloadPianoWindow()
+    return { ok }
   })
   // GUI の透過部分を OS のウィンドウ形状で切り抜き、背面の OpenPiano を表示・操作できるようにする
   ipcMain.on('openpiano:shape', (_event, rects) => applyWindowShape(rects))
@@ -756,6 +830,7 @@ if (!gotSingleInstanceLock) {
   })
 
   app.on('before-quit', () => {
+    appQuitting = true
     destroyPianoWindow()
     if (serverChild && serverChild.exitCode == null) {
       try {
