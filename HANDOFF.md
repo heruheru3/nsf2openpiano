@@ -5,12 +5,10 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波と�
 
 ## 【完了したこと】
 
-- **今回の変更: README をリポジトリ直下へ移動して整理・更新**
-  - `nfs2midi/README.md` → `README.md`（GitHub のリポジトリトップに表示されるように移動）
-  - 構成を整理: 概要・主な機能・目次 → 対応フォーマット → 動作環境 → セットアップ（クイックスタート表）→ Electron → GUI（ブラウザ版）→ CLI（使い方・オプション）→ 抽出の仕組み → ループ検出 → ピアノ表現 → MIDI エクスポート → GUI の表示・補助機能（GUI 透過・ホバープレビュー・原曲再生・ピアノロール）→ ファイル構成 → 制限・注意点 → ライセンス
-  - 本文中のファイルパスをリポジトリ直下からの相対パス（`nfs2midi/…`）に統一（リンク `vendor/piano-velocity` → `nfs2midi/vendor/piano-velocity` も修正）。セットアップを `git clone` → `cd nfs2openpiano/nfs2midi` → `pnpm install` に更新し、「コマンド例は `nfs2midi/` で実行」と明記。ヘルプ等にあった固定パス `E:\jupy_work\...` を除去
-  - 内容の更新: 概要を NSF / GBS・拡張音源・Electron 対応に合わせて更新し、主な機能と目次（HTML アンカー付き）を追加。原曲再生の説明に GBS（gbs-core）を追記、MIDI エクスポートの適用設定に減衰ディレイを明記、制限・注意点に減衰ディレイ除去の既知の限界（Kart Fighter・Ganbare Pennant Race 等）を追加。ファイル構成ツリーを最新に更新（gbs-core / gbs-extract.mjs / gbs-core.mjs / start-* / vendor/gbs-core・piano-velocity 等）し、ライセンス節を追加
-  - 検証: 見出し・目次アンカーの一致、コードフェンス数、`nfs2midi/…` の二重接頭辞・未更新の固定パスなしをスクリプトで確認
+- **今回の変更: README を簡潔化し、詳細を DEVELOPMENT.md、更新履歴を HISTORY.md に分離**
+  - `README.md` を概要・インストール・使い方・機能説明だけの簡潔版（131 行）に刷新。旧 README の詳細仕様・制限・注意点などは README から外した
+  - 旧 README の詳細版を `DEVELOPMENT.md`（1101 行）として保存（対応フォーマット詳細、GUI の全機能説明、GUI/CLI の全オプション、抽出の仕組み、ループ検出、ピアノ表現、MIDI エクスポート、GUI の表示・補助機能、ファイル構成、制限・注意点）。冒頭に README への案内を追加し、ファイル構成ツリーに README.md / DEVELOPMENT.md / HISTORY.md を反映
+  - `HISTORY.md` を新設し、git 履歴（2026-12-16〜2026-12-31）の主な変更を日付ごとに記載（バージョン 0.2.1）
   - 未コミット
 - **今回の変更: 同一チャンネル内の減衰ディレイ（弾き直し）の除去とスイッチ**
   - ユーザー要望「同一チャンネル内で減衰するディレイを弾き直している音符（DQ4 曲4、Natsume 系など）を抑制する方法を考案・実装。本当に鳴らしたい反復・同音連打と区別し、ON/OFF スイッチを GUI/CLI/API に用意する」
