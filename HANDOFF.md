@@ -5,6 +5,17 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波と�
 
 ## 【完了したこと】
 
+- **今回の変更: スリープ明けの背面 OpenPiano 透明化対策と再読込の作り直し**
+  - ユーザー報告「スリープ明けで裏の OpenPiano が透明になって消えた。OpenPiano を隠す→開くで読み込まれるが、上部の再読込ボタンで OpenPiano 再読み込みも同時に行って」
+  - `nfs2midi/electron/main.mjs`:
+    - `reloadPianoWindow()` を `webContents.reload()` から「ウィンドウを破棄して作り直す」（隠す→開く と同じ）に変更。スリープ明けの描画不具合は同じウィンドウの reload では直らないため
+    - `powerMonitor.on('resume')` を追加し、スリープ復帰時に背面が表示中なら `schedulePianoRecovery('resume')` で自動的に作り直す（`whenReady` 内で登録）
+    - import に `powerMonitor` を追加
+  - GUI のトップバー `⟳ 再読込`（`#openpiano-dock-reload`）は既に `reloadPianoBackdrop()` を呼ぶため、main 側の変更でウィンドウ再作成になる
+  - 検証（テスト用 Electron 別インスタンス: 5197 / 4181 / `fade-electron\ud4` / CDP 9334、後片付け済み・本番 5180/4177 には触れていない）:
+    - 背面接続後に `#openpiano-dock-reload` をクリック → CDP ターゲット ID が変わり（ウィンドウ作り直し）、0.5 秒後に `connected=true tabs=1`
+  - 未検証: 実際のスリープ→復帰での見た目（`powerMonitor` の resume 経路は reload と同じ復旧関数 `recoverPianoWindow` を通る）
+  - 本番アプリの再起動が必要。未コミット
 - **今回の変更: 背面 OpenPiano の自動復旧（Electron デスクトップ版）**
   - ユーザー報告「起動してから時間が立つと、裏の OpenPiano が消えていることがある」への対策
   - `nfs2midi/electron/main.mjs`:
@@ -962,7 +973,7 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波と�
   - 残る制約: 初回の OpenPiano タブクリック（自動再生制限）と公開サイト → localhost の LNA 許可はブラウザ版と同じ。コード署名なし（SmartScreen 警告）
 
 ## 【未完了のタスク（次に実行するステップ）】
-- **ユーザーに確認してもらう（背面 OpenPiano 自動復旧）**: 起動中の Electron アプリを閉じて起動し直す（GUI サーバー単体の `start-gui.bat` ではなく Electron 版）。OpenPiano を開いたまま長時間放置し、背景の OpenPiano が消えなくなったか確認。復旧が起きたかは起動元コンソールの `[desktop] 背面 OpenPiano を自動復旧します(...)` で確認できる
+- **ユーザーに確認してもらう（背面 OpenPiano 自動復旧・スリープ明け対策）**: 起動中の Electron アプリを閉じて起動し直す（GUI サーバー単体の `start-gui.bat` ではなく Electron 版）。OpenPiano を開いたまま長時間放置・スリープ→復帰させ、背景の OpenPiano が透明にならないこと、消えた場合も自動で戻ること、トップバーの「⟳ 再読込」で背面が作り直されて戻ることを確認。復旧が起きたかは起動元コンソールの `[desktop] 背面 OpenPiano を自動復旧します(...)`（スリープ復帰は `resume`）で確認できる
 - **ユーザーに確認してもらう（減衰ディレイの弾き直し除去）**: 起動中の GUI サーバー（bat）・Electron は旧コードのため停止して再起動（`start-gui.bat` 等）→ GUI タブをリロード → 「音符整理」に「減衰ディレイの弾き直しを除去」チェック（既定 ON）が増える → DQ4 曲4・Dora Dora Dora などで再生し、OFF との違いと状態カード「減衰ディレイ除去」を確認（設定は GUI で切り替えたときに保存。本番 settings.json は未変更）
 - **ユーザーに確認してもらう（形式別設定）**: GUI タブをリロード → NSF タブと GBS タブで音量・キー・ピアノ表現・音符整理・自動曲送り・フェード等のスライダー/チェックが別々の値になり、変更が保存されることを確認。既存設定は両形式にコピーされた状態から開始（初回変更時に settings.json が `formats` 形式で書き出される）
 - **ユーザーに確認してもらう（再生開始の待ち時間）**: ブラウザの GUI タブをリロードして曲をクリックし、体感を確認。まだ長い場合は `%TEMP%\opencode\gui-server.log` の `[play] ... 変換 Xms / 送信 Yms` を見る（送信 ms が大きければ OpenPiano 側のロード時間。ループ回数削減や送信音符数の見直しを検討）

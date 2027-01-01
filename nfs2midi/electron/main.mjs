@@ -4,7 +4,7 @@
 //   - 設定・お気に入りはユーザーデータディレクトリ（app.getPath('userData')）に保存する
 //   - 同梱の openpiano（node_modules/openpiano/dist/cli.js）を MCP サーバーとして起動する
 //   - OpenPiano の演奏画面は GUI の「OpenPiano と接続」ボタンを押したときだけ既定のブラウザに開く（自動では開かない）
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, powerMonitor, shell } from 'electron'
 import { spawn } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
@@ -542,15 +542,15 @@ function closePianoWindow() {
   destroyPianoWindow()
 }
 
-/** 背面ウィンドウを再読み込みする（破棄されていれば作り直して開く） */
+/** 背面ウィンドウを再読み込みする（「隠す→開く」と同じくウィンドウ自体を作り直す） */
 async function reloadPianoWindow() {
   if (!pianoWindowShown || !pianoLastUrl) return false
-  if (pianoWindow && !pianoWindow.isDestroyed()) {
-    pianoWindow.webContents.reload()
-    return true
-  }
+  const url = pianoLastUrl
+  // 同じウィンドウの webContents.reload() では、スリープ明けに透明になる描画不具合が
+  // 直らないことがあるため、ウィンドウを破棄して作り直す
+  destroyPianoWindow()
   pianoWindowShown = true
-  const res = await openPianoWindow(pianoLastUrl)
+  const res = await openPianoWindow(url)
   return res.ok === true
 }
 
@@ -817,6 +817,11 @@ if (!gotSingleInstanceLock) {
   })
 
   app.whenReady().then(async () => {
+    // スリープ復帰後は背面ウィンドウの描画が透明になる（消える）ことがあるため、
+    // 表示中ならウィンドウを作り直して読み込み直す
+    powerMonitor.on('resume', () => {
+      if (pianoWindowShown) schedulePianoRecovery('resume')
+    })
     mainWindow = await start()
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0 && mainWindow) {
