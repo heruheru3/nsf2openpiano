@@ -5,6 +5,13 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波と�
 
 ## 【完了したこと】
 
+- **今回の変更: アプリ前面化時に背面 OpenPiano も前面へ持ち上げる**
+  - ユーザー報告「アプリをクリックし前面にしても、なぜか OpenPiano だけ裏面にいる」への対策
+  - `nfs2midi/electron/main.mjs`: `start()` 内の GUI ウィンドウ設定に `raiseBackdropWithWindow` を追加し、`win.on('focus')`・`win.on('show')`・`win.on('restore')` で `pianoWindow.moveTop()` → `win.moveTop()` の順に呼ぶ（背面を先に前面へ出し、直後に GUI を最前面へ戻すことで GUI が最前面・背面がそのすぐ後ろになる）。`restore` は既存処理（`setContentBounds`・`showInactive`）の後に呼ぶ
+  - 検証（テスト用 Electron 別インスタンス: 5197 / 4181 / `fade-electron\ud5` / CDP 9334、後片付け済み・本番 5180/4177 には触れていない）:
+    - Win32 `SetWindowPos(HWND_TOP)` で背面を無理やり最前面へ出した状態（列挙順: 1=背面, 2=GUI）から、`mainWindow.focus()`（second-instance 経由。ユーザーのクリックと同じ `focus` イベント）を発生させると、列挙順が 1=GUI, 2=背面 に戻ることを `EnumWindows` の z-order で確認
+    - テスト環境では `SetForegroundWindow`／CDP `Page.bringToFront` でウィンドウをアクティブ化できなかったため、実際のマウスクリックでの見た目は未検証
+  - 本番アプリの再起動が必要。未コミット
 - **今回の変更: スリープ明けの背面 OpenPiano 透明化対策と再読込の作り直し**
   - ユーザー報告「スリープ明けで裏の OpenPiano が透明になって消えた。OpenPiano を隠す→開くで読み込まれるが、上部の再読込ボタンで OpenPiano 再読み込みも同時に行って」
   - `nfs2midi/electron/main.mjs`:

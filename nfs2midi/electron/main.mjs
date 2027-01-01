@@ -754,12 +754,24 @@ async function start() {
     syncPianoWindowBounds()
     if (!win.isDestroyed()) win.webContents.send('window:maximized', false)
   })
+  // アプリ（GUI）をクリック・Alt+Tab・タスクバーから前面に戻したとき、
+  // 背面 OpenPiano も一緒に前面へ持ち上げる（背面だけ他のウィンドウの後ろに残るのを防ぐ）。
+  // 背面を先に前面へ出し、直後に GUI を前面へ戻すと、GUI が最前面・背面がそのすぐ後ろになる。
+  const raiseBackdropWithWindow = () => {
+    if (!pianoWindowShown || !pianoWindow || pianoWindow.isDestroyed()) return
+    if (!win || win.isDestroyed() || win.isMinimized()) return
+    pianoWindow.moveTop()
+    win.moveTop()
+  }
+  win.on('focus', raiseBackdropWithWindow)
+  win.on('show', raiseBackdropWithWindow)
   win.on('restore', () => {
     syncPianoWindowBounds()
     if (pianoWindowShown && pianoWindow && !pianoWindow.isDestroyed()) {
       pianoWindow.setContentBounds(win.getContentBounds())
       pianoWindow.showInactive()
     }
+    raiseBackdropWithWindow()
     win.focus()
   })
   win.on('minimize', () => {
