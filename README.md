@@ -7,19 +7,7 @@ MCP で接続した **OpenPiano** に送ってピアノで演奏させるアプ�
 
 ## 最新リリース
 
-**[▶ 最新リリースをダウンロード（GitHub Releases）](https://github.com/heruheru3/nsf2openpiano/releases/latest)**
-
-現在の最新版は **v0.2.2（2027-01-01）** です。
-[リリースページ](https://github.com/heruheru3/nsf2openpiano/releases/tag/v0.2.2) から Windows 用ポータブル版 **`nsf2openpiano-0.2.2-portable.exe`** をダウンロードできます（Node.js 不要・インストール不要。ダウンロードしてダブルクリックするだけで起動します）。
-
-### v0.2.2 の主な変更点
-
-- **Electron 版: 背面 OpenPiano の自動復旧** — レンダラのクラッシュ・応答なし・読み込み失敗・予期せぬ閉鎖を検知して背面ウィンドウを作り直し、MCP 接続断が続くときは自動で再読み込みします。背面ウィンドウのバックグラウンド間引きも無効化しました。
-- **Electron 版: スリープ明けに背面 OpenPiano が透明になる問題に対応** — スリープ復帰時に背面ウィンドウを自動で作り直します。トップバーの「⟳ 再読込」もウィンドウ作り直し方式に変更しました。
-- **Electron 版: 前面化時に背面 OpenPiano も前面へ** — アプリをクリック・Alt+Tab・タスクバーから前面に戻したとき、背面 OpenPiano も一緒に前面へ持ち上げるよう修正しました。
-- **ドキュメント整理** — README を概要・インストール・使い方・機能説明中心に刷新し、詳細を [DEVELOPMENT.md](DEVELOPMENT.md)、更新履歴を [HISTORY.md](HISTORY.md) に分離しました。
-
-過去のリリース: [Releases](https://github.com/heruheru3/nsf2openpiano/releases) ／ 更新履歴: [HISTORY.md](HISTORY.md)
+**[▶ 最新リリース（GitHub Releases）](https://github.com/heruheru3/nsf2openpiano/releases/latest)**
 
 ## 対応フォーマット
 
@@ -34,7 +22,7 @@ MCP で接続した **OpenPiano** に送ってピアノで演奏させるアプ�
 
 ### Electron 版（Windows のみ・Node.js 不要）— おすすめ
 
-Windows 用のポータブル版 **`nsf2openpiano-<バージョン>-portable.exe`**（最新は `nsf2openpiano-0.2.2-portable.exe`）を、
+Windows 用のポータブル版 **`nsf2openpiano-<バージョン>-portable.exe`** を、
 [最新リリース](https://github.com/heruheru3/nsf2openpiano/releases/latest) からダウンロードしてダブルクリックするだけで起動できます。
 **Node.js・npx・インストール作業は不要です。**
 
