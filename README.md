@@ -3,6 +3,8 @@
 NES・ゲームボーイの音楽フォーマット **NSF**（`.nsf`）と **GBS**（`.gbs`）から音符を抽出し、
 MCP で接続した **OpenPiano** に送ってピアノで演奏させるアプリです。
 
+**[▶ 最新リリース（GitHub Releases）](https://github.com/heruheru3/nsf2openpiano/releases/latest)**
+
 ## 起動方法
 
 Windows は `nsf2openpiano-0.2.2-portable.exe` を実行。
