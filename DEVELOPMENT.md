@@ -60,14 +60,14 @@ pnpm install
 ## <a id="electron"></a>スタンドアロン版（Electron デスクトップアプリ）
 
 `nfs2midi` の GUI だけを Electron デスクトップアプリにしたスタンドアロン版があります。
-OpenPiano の演奏画面は、開発環境では画面下の背面レイヤーの内蔵ビューア（シネマティック表示）、配布版（ポータブル・インストーラ）では背面ウィンドウで開く公開サイト（`https://openpiano.net/?mcp=<MCPポート>`）で表示します。従来どおり別タブの公開サイト（`https://openpiano.net/?mcp=4177`）でも開けます。
+OpenPiano の演奏画面は、開発環境では画面下の背面レイヤーの内蔵ビューア（シネマティック表示）、配布版（ポータブル版）では背面ウィンドウで開く公開サイト（`https://openpiano.net/?mcp=<MCPポート>`）で表示します。従来どおり別タブの公開サイト（`https://openpiano.net/?mcp=4177`）でも開けます。
 
 ```powershell
 cd nfs2openpiano/nfs2midi
 pnpm install          # 初回のみ（electron / electron-builder / openpiano を取得）
 pnpm start            # 開発モード: Electron ウィンドウで GUI を起動
 start-electron.bat    # ビルドせずに Electron 版を起動（--debug で DevTools、--check で構文確認のみ）
-build-win.bat         # 配布用ビルド（ダブルクリック可）: dist-electron\ に NSIS インストーラと portable exe
+build-win.bat         # 配布用ビルド（ダブルクリック可）: dist-electron\ に portable exe
 ```
 
 既定のウィンドウサイズは 16:9 の **1440×810**（最小 960×540）です。
@@ -76,7 +76,7 @@ build-win.bat         # 配布用ビルド（ダブルクリック可）: dist-e
   - GUI ウィンドウは **フレームレス・透過**（`transparent: true` / `frame: false`）の BrowserWindow です。OS の枠がないので、トップバーがタイトルバー代わり（余白はドラッグ領域）になり、右端に **最小化（−）・最大化（□）・閉じる（×）** の自前コントロールを置きます（`#window-controls`。ブラウザ版では非表示）。
   - **「🎬 OpenPiano を開く」** を押すと、GUI の中に iframe を埋め込むのではなく、**背面の別ウィンドウ**（`frame: false`・`skipTaskbar: true`・タスクバーに出さない）で OpenPiano（`/openpiano/?mcp=...&cinema=1&camera=pov&cinemaAlign=bottom`）を開きます。背面ウィンドウは GUI ウィンドウと同じ内容領域の位置・大きさに同期します（移動・リサイズ・最大化に追従）。
   - **GUI は常に前面に維持しつつ、タスクバーにも表示**: GUI を背面ウィンドウの子（owned window）にすると Windows のタスクバーから GUI のボタンが消えてしまうため、親子関係は使わず別々のウィンドウにしています。背面ウィンドウが `showInactive()` されたときと、背面ウィンドウがアクティブになったとき（透過部分のクリックで操作したとき）に `mainWindow.moveTop()` を呼んで GUI を前面に戻します。タスクバーには GUI のアイコン（`nfs2midi/build/icon.ico`）が表示され、`app.setAppUserModelId('com.nsf2openpiano.desktop')` を設定します。
-  - **背面に開く URL（内蔵ビューア / 公開サイト）**: 開発環境で `openpiano/dist`（OpenPiano Web ビルド）がある場合は、`nfs2midi/gui-server.mjs` が配信する `/openpiano/?mcp=<port>&cinema=1&camera=pov&cinemaAlign=bottom` を背面ウィンドウで開きます。**配布版（ポータブル・インストーラ）は openpiano の Web ビルドを持たない**ため、背面ウィンドウには設定の「OpenPiano と接続する URL」（既定は公開サイト `https://openpiano.net/`）に `?mcp=<MCPブリッジのポート>` を付けた URL を開き、**HTTP(S) で公開サイトに接続**します（MCP ブリッジは同梱の openpiano で起動）。内蔵 dist の有無は `/api/state` の `embeddedViewer.available` で判断し、デスクトップ版では dist が無くても「内蔵ビューア利用不可」にせず公開サイトを開きます（ブラウザ版は従来どおり iframe で、dist が無ければ「内蔵ビューア利用不可」）。公開サイトを背面に開く場合も、背面ウィンドウからは GUI サーバー同一オリジンと背面で開いたサイトの同一オリジン内の遷移だけを許可し、外部サイトへの遷移は既定のブラウザで開きます。
+  - **背面に開く URL（内蔵ビューア / 公開サイト）**: 開発環境で `openpiano/dist`（OpenPiano Web ビルド）がある場合は、`nfs2midi/gui-server.mjs` が配信する `/openpiano/?mcp=<port>&cinema=1&camera=pov&cinemaAlign=bottom` を背面ウィンドウで開きます。**配布版（ポータブル版）は openpiano の Web ビルドを持たない**ため、背面ウィンドウには設定の「OpenPiano と接続する URL」（既定は公開サイト `https://openpiano.net/`）に `?mcp=<MCPブリッジのポート>` を付けた URL を開き、**HTTP(S) で公開サイトに接続**します（MCP ブリッジは同梱の openpiano で起動）。内蔵 dist の有無は `/api/state` の `embeddedViewer.available` で判断し、デスクトップ版では dist が無くても「内蔵ビューア利用不可」にせず公開サイトを開きます（ブラウザ版は従来どおり iframe で、dist が無ければ「内蔵ビューア利用不可」）。公開サイトを背面に開く場合も、背面ウィンドウからは GUI サーバー同一オリジンと背面で開いたサイトの同一オリジン内の遷移だけを許可し、外部サイトへの遷移は既定のブラウザで開きます。
   - **公開サイトの初期カメラ（First person）**: `?camera=pov` などのクエリは OpenPiano の独自パッチなので、公開サイト `openpiano.net` では効きません（未指定と同じ `auto` になります）。そのためデスクトップ版で外部の OpenPiano を背面に開いたときは、読み込み完了後にカメラ切替 UI の **First person**（`#cameras [data-key="pov"]`）を自動で押して初期カメラを合わせます（`applyExternalOpenPianoCamera`。`aria-checked="true"` になるまでリトライ。OpenPiano 側は再生中 `isRendering` の間カメラ切替を無視するため）。ローカルの内蔵ビューア（パッチ入り）は `?camera=pov` で最初から First person です。
   - OpenPiano 表示中はトップバーに不透明な背景を付けます（公開サイトのヘッダーやロゴがトップバーの文字と重なるのを防ぐため。GUI透過モードのときは透ける）。
   - GUI の上半分（トップバー＋4列パネル＋境界ハンドル）は不透明なまま表示され、**それより下の透過部分から背面の OpenPiano がそのまま見えます**。透過部分は **Windows のウィンドウ形状（`BrowserWindow.setShape`）で切り抜いて**いるので（`.topbar`・`.layout`・`#openpiano-boundary`・表示中のヘルプ。ダイアログ表示中は backdrop を含む全画面）、切り抜いた領域は描画されず、**クリックも背面の OpenPiano へそのまま通ります**。GUI 側のボタンやパネル上では通常どおり GUI がクリックを受けます。
@@ -86,7 +86,7 @@ build-win.bat         # 配布用ビルド（ダブルクリック可）: dist-e
   - ブラウザ版（`http://127.0.0.1:5180/` をブラウザで開く場合）は従来どおり iframe 方式です。デスクトップ版で main が 2 ウィンドウ方式に未対応のまま GUI だけリロードした場合は、自動で iframe 方式にフォールバックします。
   - 主な実装: `nfs2midi/electron/main.mjs`（透明ウィンドウ・背面ウィンドウ・`setShape`・親子関係・IPC）、`nfs2midi/electron/preload.cjs`（`isNativeWindow` / `openPianoBackdrop` などの API）、`nfs2midi/public/app.js`（`isNativeBackdrop`・`windowShapeRects`・`syncWindowShape`・`bindNativeWindow`）、`nfs2midi/public/style.css`（`body.desktop-app` のドラッグ領域・ウィンドウコントロール）、`nfs2midi/public/index.html`（`#window-controls`）。
 - 配布用のビルドは **`build-win.bat`**（ダブルクリック）で行います。中身は `pnpm run build:win`（electron-builder）で、
-  出力は `dist-electron\` の `nsf2openpiano Setup <版>.exe`（NSIS インストーラ）と `nsf2openpiano-<版>-portable.exe`。
+  出力は `dist-electron\` の `nsf2openpiano-<版>-portable.exe`（ポータブル版）です。
   7z の圧縮レベルは bat が既定で `1`（高速・約 131MB）に設定します（`ELECTRON_BUILDER_COMPRESSION_LEVEL`、0〜9）。
   配布用に小さくしたい場合は、事前に `set ELECTRON_BUILDER_COMPRESSION_LEVEL=9` を設定してから実行してください（約 107MB・約 4 分）。
   0 は無圧縮（約 373MB）です。
@@ -107,7 +107,7 @@ build-win.bat         # 配布用ビルド（ダブルクリック可）: dist-e
 - 設定・お気に入りはユーザーデータディレクトリ（`%APPDATA%\nsf2openpiano\`）に保存します。
   開発モード（`pnpm start`）で旧来の `nfs2midi\nfs2midi/settings.json` / `nfs2midi/favorites.json` がある場合は、初回起動時にコピーして引き継ぎます
   （引き継いだ設定の MCP 起動方法が未設定または `npx` の場合は `embedded`（同梱）に変更）。
-  配布版（インストーラ / portable）には個人設定を含めないため、旧設定を引き継ぐ場合は `%APPDATA%\nsf2openpiano\` へコピーしてください。
+  配布版（portable）には個人設定を含めないため、旧設定を引き継ぐ場合は `%APPDATA%\nsf2openpiano\` へコピーしてください。
 - 設定ダイアログの「起動方法（stdio）」に **同梱の OpenPiano（`embedded`）** が加わり、デスクトップ版の既定になっています。
   環境変数 `NSF2OP_DATA_DIR`・`NSF2OP_MCP_PORT`・`NSF2OP_PORT` でデータ保存先・MCP ポート・GUI ポートを上書きできます（テスト・併用起動用）。
 - GUI の「読込」ボタンは Electron のネイティブなフォルダ選択ダイアログを開きます（ブラウザ版は従来どおり PowerShell 経由）。

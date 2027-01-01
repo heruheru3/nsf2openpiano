@@ -34,7 +34,7 @@ pnpm install
 
 ### Electron 版（Node.js 不要）
 
-配布用の `nsf2openpiano.exe`（ポータブル / インストーラ）は Node.js も npx も不要です。
+配布用の `nsf2openpiano.exe`（ポータブル版）は Node.js も npx も不要です。
 ソースから起動・ビルドする場合:
 
 ```powershell
@@ -42,7 +42,7 @@ cd nfs2midi
 pnpm install        # 初回のみ
 pnpm start          # Electron 版を起動
 pnpm run pack       # 配布用パッケージを dist-electron\ に作成（unpacked のみ）
-build-win.bat       # インストーラと portable exe をビルド
+build-win.bat       # ポータブル exe をビルド
 ```
 
 ## 使い方

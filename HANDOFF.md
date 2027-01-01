@@ -5,6 +5,12 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波と�
 
 ## 【完了したこと】
 
+- **今回の変更: 配布ビルドをポータブル版のみに変更（NSIS インストーラを廃止）**
+  - ユーザー要望「インストール版っていらなくね？ポータブル版だけでいい気がする」
+  - `nfs2midi/package.json`: `build.win.target` を `portable`（x64）のみにし、`nsis` 設定を削除
+  - `nfs2midi/build-win.bat`・`README.md`・`DEVELOPMENT.md`: 「NSIS インストーラと portable exe」の記述を portable exe のみに更新
+  - `HISTORY.md`: `## 未リリース` に追記（`v0.2.2` タグは設定変更前に打ち済みのため。ビルドは作業ツリーの最新設定で行うと portable のみになる）
+  - 未検証: 新設定での `build-win.bat` 実行（実行すると `dist-electron` に portable exe のみ出力されるはず。既存の NSIS exe は古いビルドの残り）
 - **0.2.2 リリース（2027-01-01）**: `nfs2midi/package.json` を 0.2.2 に更新（コミット b08e881 はユーザー）。`HISTORY.md` に 0.2.2 の更新内容を追加（ef8aaa1）。タグ `v0.2.2` を HEAD（ef8aaa1）に作成・push、GitHub Release `v0.2.2` を作成済み（https://github.com/heruheru3/nsf2openpiano/releases/tag/v0.2.2）
 - **今回の変更: アプリ前面化時に背面 OpenPiano も前面へ持ち上げる**
   - ユーザー報告「アプリをクリックし前面にしても、なぜか OpenPiano だけ裏面にいる」への対策

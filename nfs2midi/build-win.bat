@@ -9,7 +9,7 @@ rem   0 = 無圧縮（最速 0.7 秒・約 373MB）、1 = 高速（約 2 秒・�
 rem 配布用に小さくしたい場合は、事前に set ELECTRON_BUILDER_COMPRESSION_LEVEL=9 を設定してから実行する。
 if not defined ELECTRON_BUILDER_COMPRESSION_LEVEL set ELECTRON_BUILDER_COMPRESSION_LEVEL=1
 
-rem Electron スタンドアロン版（NSIS インストーラ + portable exe）をビルドするバッチ。
+rem Electron スタンドアロン版（portable exe）をビルドするバッチ。
 rem   - ダブルクリックで実行（またはコマンドラインから build-win.bat）
 rem   - 引数は electron-builder にそのまま渡される（例: build-win.bat --win portable）
 rem   - 出力先: dist-electron\
@@ -47,7 +47,7 @@ if not exist "build\icon.ico" (
 )
 
 echo.
-echo nsf2openpiano をビルドします（NSIS インストーラ + portable exe）...
+echo nsf2openpiano をビルドします（portable exe）...
 echo 出力先: dist-electron\
 echo ビルドには数分かかります（portable の圧縮が長め）。
 echo.
