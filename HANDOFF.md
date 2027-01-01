@@ -5,6 +5,7 @@ NSF（NES 音楽フォーマット）の矩形波1・矩形波2・三角波と�
 
 ## 【完了したこと】
 
+- **0.2.2 リリース（2027-01-01）**: `nfs2midi/package.json` を 0.2.2 に更新（コミット b08e881 はユーザー）。`HISTORY.md` に 0.2.2 の更新内容を追加（ef8aaa1）。タグ `v0.2.2` を HEAD（ef8aaa1）に作成・push、GitHub Release `v0.2.2` を作成済み（https://github.com/heruheru3/nsf2openpiano/releases/tag/v0.2.2）
 - **今回の変更: アプリ前面化時に背面 OpenPiano も前面へ持ち上げる**
   - ユーザー報告「アプリをクリックし前面にしても、なぜか OpenPiano だけ裏面にいる」への対策
   - `nfs2midi/electron/main.mjs`: `start()` 内の GUI ウィンドウ設定に `raiseBackdropWithWindow` を追加し、`win.on('focus')`・`win.on('show')`・`win.on('restore')` で `pianoWindow.moveTop()` → `win.moveTop()` の順に呼ぶ（背面を先に前面へ出し、直後に GUI を最前面へ戻すことで GUI が最前面・背面がそのすぐ後ろになる）。`restore` は既存処理（`setContentBounds`・`showInactive`）の後に呼ぶ
