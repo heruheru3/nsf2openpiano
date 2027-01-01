@@ -3,6 +3,23 @@
 NES・ゲームボーイの音楽フォーマット **NSF**（`.nsf`）と **GBS**（`.gbs`）から音符を抽出し、
 MCP で接続した **OpenPiano** に送ってピアノで演奏させるアプリです。
 ブラウザ GUI・Electron デスクトップアプリ・コマンドライン CLI の 3 通りで使えます。
+（Electron デスクトップ版は **Windows のみ** 対応です）
+
+## 最新リリース
+
+**[▶ 最新リリースをダウンロード（GitHub Releases）](https://github.com/heruheru3/nsf2openpiano/releases/latest)**
+
+現在の最新版は **v0.2.2（2027-01-01）** です。
+[リリースページ](https://github.com/heruheru3/nsf2openpiano/releases/tag/v0.2.2) から Windows 用ポータブル版 **`nsf2openpiano-0.2.2-portable.exe`** をダウンロードできます（Node.js 不要・インストール不要。ダウンロードしてダブルクリックするだけで起動します）。
+
+### v0.2.2 の主な変更点
+
+- **Electron 版: 背面 OpenPiano の自動復旧** — レンダラのクラッシュ・応答なし・読み込み失敗・予期せぬ閉鎖を検知して背面ウィンドウを作り直し、MCP 接続断が続くときは自動で再読み込みします。背面ウィンドウのバックグラウンド間引きも無効化しました。
+- **Electron 版: スリープ明けに背面 OpenPiano が透明になる問題に対応** — スリープ復帰時に背面ウィンドウを自動で作り直します。トップバーの「⟳ 再読込」もウィンドウ作り直し方式に変更しました。
+- **Electron 版: 前面化時に背面 OpenPiano も前面へ** — アプリをクリック・Alt+Tab・タスクバーから前面に戻したとき、背面 OpenPiano も一緒に前面へ持ち上げるよう修正しました。
+- **ドキュメント整理** — README を概要・インストール・使い方・機能説明中心に刷新し、詳細を [DEVELOPMENT.md](DEVELOPMENT.md)、更新履歴を [HISTORY.md](HISTORY.md) に分離しました。
+
+過去のリリース: [Releases](https://github.com/heruheru3/nsf2openpiano/releases) ／ 更新履歴: [HISTORY.md](HISTORY.md)
 
 ## 対応フォーマット
 
@@ -15,27 +32,17 @@ MCP で接続した **OpenPiano** に送ってピアノで演奏させるアプ�
 
 ## インストール
 
-### 必要なもの
+### Electron 版（Windows のみ・Node.js 不要）— おすすめ
 
-- **Node.js 22.12+ / npx**（ブラウザ GUI・CLI で使用）
-- **pnpm**（任意。`pnpm` コマンドを使う場合）
-- **OpenPiano を開くブラウザ**（公開サイト `https://openpiano.net/?mcp=4177` またはローカル `http://127.0.0.1:5173/`）
-  - MCP サーバーは既定で `npx -y openpiano` を自動起動するため、OpenPiano リポジトリの clone は不要です
+Windows 用のポータブル版 **`nsf2openpiano-<バージョン>-portable.exe`**（最新は `nsf2openpiano-0.2.2-portable.exe`）を、
+[最新リリース](https://github.com/heruheru3/nsf2openpiano/releases/latest) からダウンロードしてダブルクリックするだけで起動できます。
+**Node.js・npx・インストール作業は不要です。**
 
-### セットアップ
+- **Windows のみ対応**（x64）。単体の exe として動作するポータブル版です（インストール作業は不要）。
+- 設定は `%APPDATA%\nsf2openpiano\` に保存されます。
+- OpenPiano はアプリが自動で起動・背面表示します。
 
-```powershell
-git clone https://github.com/heruheru3/nsf2openpiano.git
-cd nfs2openpiano/nfs2midi
-pnpm install
-```
-
-以降のコマンド例は `nfs2midi/` ディレクトリで実行します。
-
-### Electron 版（Node.js 不要）
-
-配布用の `nsf2openpiano.exe`（ポータブル版）は Node.js も npx も不要です。
-ソースから起動・ビルドする場合:
+ソースから起動・ビルドする場合（開発者向け・Node.js 22.12+ と pnpm が必要）:
 
 ```powershell
 cd nfs2midi
@@ -44,6 +51,25 @@ pnpm start          # Electron 版を起動
 pnpm run pack       # 配布用パッケージを dist-electron\ に作成（unpacked のみ）
 build-win.bat       # ポータブル exe をビルド
 ```
+
+### ブラウザ GUI・CLI 版（Node.js が必要）
+
+#### 必要なもの
+
+- **Node.js 22.12+ / npx**（ブラウザ GUI・CLI で使用）
+- **pnpm**（任意。`pnpm` コマンドを使う場合）
+- **OpenPiano を開くブラウザ**（公開サイト `https://openpiano.net/?mcp=4177` またはローカル `http://127.0.0.1:5173/`）
+  - MCP サーバーは既定で `npx -y openpiano` を自動起動するため、OpenPiano リポジトリの clone は不要です
+
+#### セットアップ
+
+```powershell
+git clone https://github.com/heruheru3/nsf2openpiano.git
+cd nfs2openpiano/nfs2midi
+pnpm install
+```
+
+以降のコマンド例は `nfs2midi/` ディレクトリで実行します。
 
 ## 使い方
 
@@ -62,7 +88,10 @@ pnpm gui            # または start-gui.bat
 
 再生パネルでは再生／一時停止・停止・前へ／次へ・自動曲送り・シャッフル再生、テンポやキー、音量、ピアノ表現、音符整理、MIDI 出力などの設定を操作できます。
 
-### Electron デスクトップ版
+### Electron デスクトップ版（Windows のみ）
+
+配布版のポータブル exe はダブルクリックで起動できます（Node.js 不要）。
+ソースから起動する場合:
 
 ```powershell
 cd nfs2midi
